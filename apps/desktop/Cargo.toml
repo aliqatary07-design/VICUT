@@ -1,0 +1,15 @@
+[package]
+name = "vicut-desktop"
+description = "VICUT desktop app, built with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vicut-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { workspace = true }
+vicut-core = { path = "../../crates/core" }
+serde_json = "1"

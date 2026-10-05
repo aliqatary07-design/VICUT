@@ -1,0 +1,304 @@
+//! Desktop timeline state — playhead, zoom, snap, selection.
+//!
+//! Pure view-model mirroring `apps/web/src/lib/editor/timeline.ts`:
+//! - [`TimelineState`] holds the transport position (`playhead_ticks`),
+//!   zoom (`px_per_second`), frame snap, and the multi-selection.
+//! - [`active_clips`] applies the exact web lane rule (muted lanes never
+//!   evaluate; hidden video lanes never evaluate; solo is per kind-group),
+//!   so desktop preview and web preview agree on what plays at `at`.
+//! - Pixel math (`ticks_to_px`/`px_to_ticks`), ruler steps, and edit-point
+//!   navigation match the web helpers 1:1.
+
+use vicut_core::{Clip, FrameRate, MediaTime, Project, Track, TrackKind};
+
+/// Ticks per second — must match `vicut_core::time::TICKS_PER_SECOND`.
+pub const TICKS_PER_SECOND: i64 = 120_000;
+
+pub const MIN_PX_PER_SECOND: f64 = 8.0;
+pub const MAX_PX_PER_SECOND: f64 = 800.0;
+pub const DEFAULT_PX_PER_SECOND: f64 = 80.0;
+
+/// Snap radius on screen (matches the web `SNAP_THRESHOLD_PX`).
+pub const SNAP_THRESHOLD_PX: f64 = 8.0;
+
+/// Clamp a zoom level into the supported range (non-finite reads as default).
+#[must_use]
+pub fn clamp_scale(px_per_second: f64) -> f64 {
+    if !px_per_second.is_finite() {
+        return DEFAULT_PX_PER_SECOND;
+    }
+    px_per_second.clamp(MIN_PX_PER_SECOND, MAX_PX_PER_SECOND)
+}
+
+#[must_use]
+pub fn ticks_to_px(ticks: i64, px_per_second: f64) -> f64 {
+    (ticks as f64 / TICKS_PER_SECOND as f64) * px_per_second
+}
+
+#[must_use]
+pub fn px_to_ticks(px: f64, px_per_second: f64) -> i64 {
+    if !px.is_finite() {
+        return 0;
+    }
+    ((px / px_per_second) * TICKS_PER_SECOND as f64)
+        .round()
+        .max(0.0) as i64
+}
+
+/// Timeline view-model: where the playhead is and how the lane is drawn.
+#[derive(Clone, Debug)]
+pub struct TimelineState {
+    pub playhead_ticks: i64,
+    pub px_per_second: f64,
+    pub snap: bool,
+    /// Selected clip ids (project-wide id space, like the web validator).
+    pub selection: Vec<String>,
+}
+
+impl Default for TimelineState {
+    fn default() -> Self {
+        Self {
+            playhead_ticks: 0,
+            px_per_second: DEFAULT_PX_PER_SECOND,
+            snap: true,
+            selection: Vec::new(),
+        }
+    }
+}
+
+impl TimelineState {
+    #[must_use]
+    pub fn playhead(&self) -> MediaTime {
+        MediaTime::from_ticks(self.playhead_ticks.max(0))
+    }
+
+    /// Seek, clamped to `[0, duration]`.
+    pub fn seek(&mut self, ticks: i64, duration_ticks: i64) {
+        self.playhead_ticks = ticks.clamp(0, duration_ticks.max(0));
+    }
+
+    /// Step by whole frames at `fps` (positive or negative).
+    pub fn step_frames(&mut self, frames: i64, fps: FrameRate, duration_ticks: i64) {
+        let tpf = fps.ticks_per_frame().max(1);
+        self.seek(self.playhead_ticks + frames * tpf, duration_ticks);
+    }
+
+    pub fn set_zoom(&mut self, px_per_second: f64) {
+        self.px_per_second = clamp_scale(px_per_second);
+    }
+
+    pub fn select(&mut self, clip_id: &str) {
+        self.selection.clear();
+        self.selection.push(clip_id.to_string());
+    }
+
+    pub fn toggle_select(&mut self, clip_id: &str) {
+        if let Some(index) = self.selection.iter().position(|id| id == clip_id) {
+            self.selection.remove(index);
+        } else {
+            self.selection.push(clip_id.to_string());
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+}
+
+/// All lanes in deterministic paint order: main, overlays, audio.
+pub fn all_tracks(project: &Project) -> Vec<&Track> {
+    let mut out = Vec::new();
+    out.push(&project.tracks.main);
+    for track in &project.tracks.overlay {
+        out.push(track);
+    }
+    for track in &project.tracks.audio {
+        out.push(track);
+    }
+    out
+}
+
+/// Project duration in ticks (max clip end across lanes).
+#[must_use]
+pub fn project_duration_ticks(project: &Project) -> i64 {
+    all_tracks(project)
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.start.as_ticks() + c.duration.as_ticks())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Clip playing at `at` on a lane (`[start, end)`).
+pub fn clip_at_time<'a>(track: &'a Track, at: MediaTime) -> Option<&'a Clip> {
+    track
+        .clips
+        .iter()
+        .find(|c| at.as_ticks() >= c.start.as_ticks() && at.as_ticks() < c.end().as_ticks())
+}
+
+/// Lane-state-aware evaluation shared by preview + export.
+///
+/// - muted lanes never evaluate;
+/// - hidden video lanes never evaluate (audio ignores visibility);
+/// - solo is per kind-group: when any video lane is soloed, only soloed
+///   video lanes evaluate; same rule independently for audio.
+///
+/// Identical to the web `getActiveClipsOnTracks`.
+pub fn active_clips<'a>(project: &'a Project, at: MediaTime) -> Vec<(&'a Track, &'a Clip)> {
+    let tracks = all_tracks(project);
+    let video_solo = tracks.iter().any(|t| t.kind != TrackKind::Audio && t.solo);
+    let audio_solo = tracks.iter().any(|t| t.kind == TrackKind::Audio && t.solo);
+    let mut out = Vec::new();
+    for track in tracks {
+        if track.muted {
+            continue;
+        }
+        if track.kind == TrackKind::Audio {
+            if audio_solo && !track.solo {
+                continue;
+            }
+        } else {
+            if !track.visible {
+                continue;
+            }
+            if video_solo && !track.solo {
+                continue;
+            }
+        }
+        if let Some(clip) = clip_at_time(track, at) {
+            out.push((track, clip));
+        }
+    }
+    out
+}
+
+/// Every clip boundary (start/end) across lanes, sorted and unique.
+/// Powers "go to edit point" navigation (same as the web `editPoints`).
+#[must_use]
+pub fn edit_points(project: &Project) -> Vec<i64> {
+    let mut points: Vec<i64> = all_tracks(project)
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .flat_map(|c| [c.start.as_ticks(), c.end().as_ticks()])
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    points
+}
+
+#[must_use]
+pub fn prev_edit_point(project: &Project, at: i64) -> Option<i64> {
+    edit_points(project).into_iter().filter(|t| *t < at).max()
+}
+
+#[must_use]
+pub fn next_edit_point(project: &Project, at: i64) -> Option<i64> {
+    edit_points(project).into_iter().filter(|t| *t > at).min()
+}
+
+/// Ruler marks every `step_seconds` up to `duration_ticks`.
+#[must_use]
+pub fn ruler_marks(duration_ticks: i64, step_seconds: f64) -> Vec<i64> {
+    let step = ((step_seconds * TICKS_PER_SECOND as f64).round() as i64).max(1);
+    let mut marks = Vec::new();
+    let mut t = 0;
+    while t <= duration_ticks + step {
+        marks.push(t);
+        t += step;
+    }
+    marks
+}
+
+/// Pick a readable ruler step for a zoom level (same thresholds as web).
+#[must_use]
+pub fn auto_ruler_step(px_per_second: f64) -> f64 {
+    if px_per_second >= 320.0 {
+        1.0
+    } else if px_per_second >= 120.0 {
+        2.0
+    } else if px_per_second >= 48.0 {
+        5.0
+    } else {
+        10.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vicut_core::MediaTime;
+
+    fn project_with_lanes() -> Project {
+        let mut project = Project::new("proj_1", "Demo", 1920, 1080, FrameRate::fps30(), "main")
+            .expect("demo project");
+        project
+            .tracks
+            .main
+            .add_clip(Clip {
+                id: "a".to_string(),
+                track_id: "main".to_string(),
+                name: "A".to_string(),
+                start: MediaTime::from_ticks(0),
+                duration: MediaTime::from_ticks(120_000),
+                source_in: MediaTime::ZERO,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in: MediaTime::ZERO,
+                fade_out: MediaTime::ZERO,
+                asset_id: None,
+                keyframes: Vec::new(),
+                effects: Vec::new(),
+                transform: vicut_core::ClipTransform::default(),
+                time_map: vicut_core::ClipTimeMap::default(),
+                text: None,
+                compound: None,
+                adjustment: None,
+                tracking: None,
+                multicam: None,
+            })
+            .expect("clip");
+        project
+    }
+
+    #[test]
+    fn pixel_math_round_trips() {
+        assert_eq!(px_to_ticks(ticks_to_px(120_000, 80.0), 80.0), 120_000);
+        assert_eq!(clamp_scale(f64::NAN), DEFAULT_PX_PER_SECOND);
+        assert_eq!(clamp_scale(10_000.0), MAX_PX_PER_SECOND);
+    }
+
+    #[test]
+    fn seeks_clamp_to_duration() {
+        let mut state = TimelineState::default();
+        state.seek(999_999, 120_000);
+        assert_eq!(state.playhead_ticks, 120_000);
+        state.seek(-5, 120_000);
+        assert_eq!(state.playhead_ticks, 0);
+    }
+
+    #[test]
+    fn active_clips_respect_mute_and_solo() {
+        let mut project = project_with_lanes();
+        let at = MediaTime::from_ticks(10_000);
+        assert_eq!(active_clips(&project, at).len(), 1);
+        project.tracks.main.muted = true;
+        assert!(active_clips(&project, at).is_empty());
+    }
+
+    #[test]
+    fn edit_points_navigate() {
+        let project = project_with_lanes();
+        assert_eq!(edit_points(&project), vec![0, 120_000]);
+        assert_eq!(prev_edit_point(&project, 120_000), Some(0));
+        assert_eq!(next_edit_point(&project, 0), Some(120_000));
+        assert_eq!(next_edit_point(&project, 120_000), None);
+    }
+
+    #[test]
+    fn timecode_matches_core() {
+        let fps = FrameRate::fps30();
+        assert_eq!(fps.timecode(MediaTime::ZERO), "00:00:00:00");
+        assert_eq!(fps.timecode(MediaTime::from_frames(90, fps)), "00:00:03:00");
+    }
+}

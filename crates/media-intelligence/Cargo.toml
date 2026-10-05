@@ -1,0 +1,41 @@
+[package]
+name = "vicut-media-intelligence"
+description = "VICUT optional media intelligence layer — AI/ML analysis capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_media_intelligence"
+path = "src/lib.rs"
+
+[dependencies]
+vicut-core = { path = "../core" }
+vicut-plugin = { path = "../plugin" }
+vicut-media = { path = "../media" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+ndarray = "0.15"
+image = "0.24"
+ort = { version = "1", optional = true, features = ["load-dynamic"] }
+candle-core = { version = "0.4", optional = true }
+candle-nn = { version = "0.4", optional = true }
+candle-transformers = { version = "0.4", optional = true }
+tokenizers = { version = "0.15", optional = true }
+rubato = "0.13"
+hound = "3.5"
+ffmpeg-next = { version = "8", optional = true }
+
+[features]
+default = []
+onnx = ["ort"]
+candle = ["candle-core", "candle-nn", "candle-transformers", "tokenizers"]
+ffmpeg = ["ffmpeg-next"]
+full = ["onnx", "candle", "ffmpeg"]
+
+[workspace]

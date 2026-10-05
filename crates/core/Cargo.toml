@@ -1,0 +1,10 @@
+[package]
+name = "vicut-core"
+description = "VICUT shared editor core: time + project model (Phase 0)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_core"
+path = "src/lib.rs"

@@ -1,0 +1,34 @@
+node_modules/
+dist/
+target/
+.env
+.env.*
+!.env.example
+docs/
+# Mission 32 deliverable: the UI/UX audit must be trackable (docs/ stays ignored
+# for scratch/working notes).
+# MISSION 40 (release process): mission deliverables must be committable.
+!docs/
+!docs/UI-UX-AUDIT.md
+!docs/UI-CORE-INTEGRATION-AUDIT.md
+!docs/E2E-STRESS-TEST-REPORT.md
+!docs/RELEASE-CANDIDATE-REPORT.md
+!docs/VICUT-REPOSITORY-SEPARATION.md
+
+# moon runtime cache
+.moon/cache/
+
+# Local Cloudflare / router / coverage artifacts (app-level .gitignore files
+# also cover these; the root entries keep `git status` clean for tooling that
+# runs outside the app directories).
+.wrangler/
+.tanstack/
+coverage/
+*.tsbuildinfo
+.DS_Store
+
+# Mission scratch notes (MISSION 41 repository separation): these stay on disk
+# as working history but are not part of the published VICUT repository.
+# See docs/VICUT-REPOSITORY-SEPARATION.md.
+MISSION*.md
+PHASE*.md
