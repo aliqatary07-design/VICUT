@@ -18,8 +18,6 @@
 //! carries every input those stages need, and the Export panel writes both
 //! artifacts to disk today.
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 use vicut_core::{Background, CaptionCue, Clip, ClipTransition, FrameRate, Project, TrackKind};
 
@@ -845,7 +843,7 @@ mod tests {
     fn export_spec_adapter_resolves_assets_and_rejects_missing() {
         let project = demo_project();
         // demo clips reference asset_1, which is not in the session bin yet.
-        let err = build_export_spec(&project, &[], PathBuf::from("out.mp4"))
+        let err = build_export_spec(&project, &[], std::path::PathBuf::from("out.mp4"))
             .expect_err("missing asset must fail the adapter");
         assert!(err.contains("asset_1"), "error names the asset: {err}");
 
@@ -855,7 +853,7 @@ mod tests {
             kind: crate::media::MediaKind::Video,
             mime_type: "video/mp4".to_string(),
             size_bytes: 10,
-            path: PathBuf::from("clip.mp4"),
+            path: std::path::PathBuf::from("clip.mp4"),
             duration_ticks: 120_000,
             width: None,
             height: None,
@@ -867,7 +865,7 @@ mod tests {
             waveform: None,
             missing: false,
         }];
-        let spec = build_export_spec(&project, &assets, PathBuf::from("out.mp4"))
+        let spec = build_export_spec(&project, &assets, std::path::PathBuf::from("out.mp4"))
             .expect("resolved assets build a spec");
         assert_eq!(spec.total_duration_ticks, 120_000);
         assert_eq!(spec.settings.width, 1920);

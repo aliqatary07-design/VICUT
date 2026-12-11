@@ -392,24 +392,26 @@ impl Render for TimelinePanel {
                                 .bg(handle_bg)
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |panel, event, _window, cx| {
-                                        cx.stop_propagation();
-                                        let x: f32 = event.position.x.into();
-                                        panel.drag = Some(DragState {
-                                            kind: DragKind::TrimStart,
-                                            clip_id: start_id.clone(),
-                                            track_id: start_track.clone(),
-                                            anchor_x: x,
-                                            orig_start: start_orig,
-                                            orig_end: start_end,
-                                            preview_start: start_orig,
-                                            preview_end: start_end,
-                                        });
-                                        panel.editor.update(cx, |editor, cx| {
-                                            editor.timeline.select(&start_id);
-                                            cx.notify();
-                                        });
-                                    }),
+                                    cx.listener(
+                                        move |panel, event: &gpui::MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            let x: f32 = event.position.x.into();
+                                            panel.drag = Some(DragState {
+                                                kind: DragKind::TrimStart,
+                                                clip_id: start_id.clone(),
+                                                track_id: start_track.clone(),
+                                                anchor_x: x,
+                                                orig_start: start_orig,
+                                                orig_end: start_end,
+                                                preview_start: start_orig,
+                                                preview_end: start_end,
+                                            });
+                                            panel.editor.update(cx, |editor, cx| {
+                                                editor.timeline.select(&start_id);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 ),
                         )
                         .child(
@@ -422,29 +424,31 @@ impl Render for TimelinePanel {
                                 .bg(handle_bg)
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |panel, event, _window, cx| {
-                                        cx.stop_propagation();
-                                        let x: f32 = event.position.x.into();
-                                        panel.drag = Some(DragState {
-                                            kind: DragKind::TrimEnd,
-                                            clip_id: end_id.clone(),
-                                            track_id: end_track.clone(),
-                                            anchor_x: x,
-                                            orig_start: end_orig_start,
-                                            orig_end: end_orig,
-                                            preview_start: end_orig_start,
-                                            preview_end: end_orig,
-                                        });
-                                        panel.editor.update(cx, |editor, cx| {
-                                            editor.timeline.select(&end_id);
-                                            cx.notify();
-                                        });
-                                    }),
+                                    cx.listener(
+                                        move |panel, event: &gpui::MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            let x: f32 = event.position.x.into();
+                                            panel.drag = Some(DragState {
+                                                kind: DragKind::TrimEnd,
+                                                clip_id: end_id.clone(),
+                                                track_id: end_track.clone(),
+                                                anchor_x: x,
+                                                orig_start: end_orig_start,
+                                                orig_end: end_orig,
+                                                preview_start: end_orig_start,
+                                                preview_end: end_orig,
+                                            });
+                                            panel.editor.update(cx, |editor, cx| {
+                                                editor.timeline.select(&end_id);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 ),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |panel, event, _window, cx| {
+                            cx.listener(move |panel, event: &gpui::MouseDownEvent, _window, cx| {
                                 // Selecting/dragging a clip must not also
                                 // seek via the lane handler underneath.
                                 cx.stop_propagation();
@@ -482,7 +486,7 @@ impl Render for TimelinePanel {
             .bg(colors.muted)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|panel, event, _window, cx| {
+                cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
                     let x: f32 = event.position.x.into();
                     panel.seek_to_window_x(x, cx);
                 }),
@@ -636,9 +640,11 @@ impl Render for TimelinePanel {
                         .min_w_0()
                         .overflow_scroll()
                         .track_scroll(&self.scroll_handle)
-                        .on_mouse_move(cx.listener(|panel, event, _window, cx| {
-                            panel.update_drag(event, cx);
-                        }))
+                        .on_mouse_move(cx.listener(
+                            |panel, event: &gpui::MouseMoveEvent, _window, cx| {
+                                panel.update_drag(event, cx);
+                            },
+                        ))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|panel, _event, _window, cx| {
