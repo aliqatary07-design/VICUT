@@ -11,8 +11,8 @@
 //!   click-to-seek converts through the scroll handle's bounds + offset.
 
 use gpui::{
-    Context, Entity, MouseButton, MouseMoveEvent, ScrollHandle, Subscription, Window, div,
-    prelude::*, px,
+    Context, Entity, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Subscription, Window,
+    div, prelude::*, px,
 };
 
 use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label};
@@ -134,25 +134,23 @@ impl TimelinePanel {
         if !drag.moved() {
             return;
         }
-        self.editor
-            .update(cx, |editor, cx| {
-                let result = match drag.kind {
-                    DragKind::Move => {
-                        editor.move_clip(&drag.track_id, &drag.clip_id, drag.preview_start)
-                    }
-                    DragKind::TrimStart => {
-                        editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
-                    }
-                    DragKind::TrimEnd => {
-                        editor.trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
-                    }
-                };
-                if let Err(message) = result {
-                    editor.status = message;
+        self.editor.update(cx, |editor, cx| {
+            let result = match drag.kind {
+                DragKind::Move => {
+                    editor.move_clip(&drag.track_id, &drag.clip_id, drag.preview_start)
                 }
-                cx.notify();
-            })
-            .ok();
+                DragKind::TrimStart => {
+                    editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                }
+                DragKind::TrimEnd => {
+                    editor.trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
+                }
+            };
+            if let Err(message) = result {
+                editor.status = message;
+            }
+            cx.notify();
+        });
     }
 
     /// Seek from a window-space click x, accounting for the scroll
@@ -169,14 +167,12 @@ impl TimelinePanel {
         };
         let offset_x: f32 = self.scroll_handle.offset().x.into();
         let content_px = (window_x - origin_x - offset_x) as f64;
-        self.editor
-            .update(cx, |editor, cx| {
-                let ticks = timeline_state::px_to_ticks(content_px, editor.timeline.px_per_second);
-                editor.seek(ticks);
-                editor.after_playhead_move(cx);
-                cx.notify();
-            })
-            .ok();
+        self.editor.update(cx, |editor, cx| {
+            let ticks = timeline_state::px_to_ticks(content_px, editor.timeline.px_per_second);
+            editor.seek(ticks);
+            editor.after_playhead_move(cx);
+            cx.notify();
+        });
     }
 }
 
@@ -270,7 +266,7 @@ impl Render for TimelinePanel {
             headers = headers.child(header);
 
             let mut lane = div()
-                .id(format!("lane-{}", track.id))
+                .id(SharedString::from(format!("lane-{}", track.id)))
                 .relative()
                 .flex_none()
                 .h(px(LANE_H))
@@ -357,7 +353,7 @@ impl Render for TimelinePanel {
                             div()
                                 .flex_none()
                                 .w(px(2.0))
-                                .h(px((f64::from(peak.clamp(0.0, 1.0)) * 12.0).max(1.0)))
+                                .h(px((peak.clamp(0.0, 1.0) * 12.0).max(1.0)))
                                 .bg(bar_bg)
                         })
                         .collect();
@@ -366,7 +362,7 @@ impl Render for TimelinePanel {
 
                 lane = lane.child(
                     div()
-                        .id(format!("clip-{clip_id}"))
+                        .id(SharedString::from(format!("clip-{clip_id}")))
                         .absolute()
                         .left(px(left))
                         .top(px(4.0))
@@ -409,13 +405,10 @@ impl Render for TimelinePanel {
                                             preview_start: start_orig,
                                             preview_end: start_end,
                                         });
-                                        panel
-                                            .editor
-                                            .update(cx, |editor, cx| {
-                                                editor.timeline.select(&start_id);
-                                                cx.notify();
-                                            })
-                                            .ok();
+                                        panel.editor.update(cx, |editor, cx| {
+                                            editor.timeline.select(&start_id);
+                                            cx.notify();
+                                        });
                                     }),
                                 ),
                         )
@@ -442,13 +435,10 @@ impl Render for TimelinePanel {
                                             preview_start: end_orig_start,
                                             preview_end: end_orig,
                                         });
-                                        panel
-                                            .editor
-                                            .update(cx, |editor, cx| {
-                                                editor.timeline.select(&end_id);
-                                                cx.notify();
-                                            })
-                                            .ok();
+                                        panel.editor.update(cx, |editor, cx| {
+                                            editor.timeline.select(&end_id);
+                                            cx.notify();
+                                        });
                                     }),
                                 ),
                         )
@@ -469,13 +459,10 @@ impl Render for TimelinePanel {
                                     preview_start: body_start,
                                     preview_end: body_end,
                                 });
-                                panel
-                                    .editor
-                                    .update(cx, |editor, cx| {
-                                        editor.timeline.select(&body_id);
-                                        cx.notify();
-                                    })
-                                    .ok();
+                                panel.editor.update(cx, |editor, cx| {
+                                    editor.timeline.select(&body_id);
+                                    cx.notify();
+                                });
                             }),
                         ),
                 );

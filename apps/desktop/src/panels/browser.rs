@@ -81,6 +81,7 @@ impl Render for Browser {
             .flex_1()
             .min_h_0()
             .gap_1()
+            .id("browser-scroll")
             .overflow_y_scroll();
         if assets.is_empty() {
             list = list.child(

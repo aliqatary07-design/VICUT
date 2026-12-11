@@ -132,7 +132,7 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
             return;
         };
         let outcome = editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 if dirty_blocks_open(editor.dirty) {
                     editor.status = UNSAVED_CHANGES_MSG.to_string();
                     cx.notify();
@@ -155,7 +155,7 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
         };
         if let Err(message) = result {
             editor
-                .update(&mut cx, |editor, cx| {
+                .update(cx, |editor, cx| {
                     editor.status = message;
                     cx.notify();
                 })
@@ -174,7 +174,7 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
         }
         if missing_count > 0 {
             editor
-                .update(&mut cx, |editor, cx| {
+                .update(cx, |editor, cx| {
                     editor.status = format!(
                         "Opened project — {missing_count} media asset(s) missing; relink from the Browser panel."
                     );
@@ -221,7 +221,7 @@ pub fn save_project_dialog(editor: Entity<EditorState>, save_as: bool, cx: &mut 
         };
         let path = ensure_project_extension(path);
         let failure = editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 let result = editor.save_file(&path);
                 cx.notify();
                 result
@@ -230,7 +230,7 @@ pub fn save_project_dialog(editor: Entity<EditorState>, save_as: bool, cx: &mut 
             .and_then(|result| result.err());
         if let Some(message) = failure {
             editor
-                .update(&mut cx, |editor, cx| {
+                .update(cx, |editor, cx| {
                     editor.status = message;
                     cx.notify();
                 })
@@ -253,7 +253,7 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
             return;
         };
         let outcome = editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 let outcome = editor.import_paths(&paths);
                 cx.notify();
                 outcome
@@ -296,7 +296,7 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                 match probe.await {
                     Ok(info) => {
                         editor
-                            .update(&mut cx, |editor, cx| {
+                            .update(cx, |editor, cx| {
                                 editor.apply_probe_result(&asset_id, &info);
                                 editor.status = format!(
                                     "Probed {name}: {:.1}s, {}x{}.",
@@ -311,7 +311,7 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                     }
                     Err(message) => {
                         editor
-                            .update(&mut cx, |editor, cx| {
+                            .update(cx, |editor, cx| {
                                 editor.status = format!(
                                     "Imported {name} (probe failed: {message}; using 5s placeholder)."
                                 );
@@ -344,7 +344,7 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                 if let Ok(frame) = thumbnail.await {
                     let thumb_id = asset_id.clone();
                     editor
-                        .update(&mut cx, |editor, cx| {
+                        .update(cx, |editor, cx| {
                             editor.apply_thumbnail_result(&thumb_id, frame);
                             cx.notify();
                         })
@@ -373,7 +373,7 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                 if let Ok(peaks) = waveform.await {
                     let wave_id = asset_id.clone();
                     editor
-                        .update(&mut cx, |editor, cx| {
+                        .update(cx, |editor, cx| {
                             editor.apply_waveform_result(&wave_id, peaks);
                             cx.notify();
                         })
@@ -403,7 +403,7 @@ pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &m
             return;
         };
         let outcome = editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 let result = editor.relink_asset(&asset_id, path);
                 let asset = match &result {
                     Ok(()) => editor.assets.iter().find(|a| a.id == asset_id).cloned(),
@@ -424,7 +424,7 @@ pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &m
             }
             Err(message) => {
                 editor
-                    .update(&mut cx, |editor, cx| {
+                    .update(cx, |editor, cx| {
                         editor.status = message;
                         cx.notify();
                     })
@@ -454,7 +454,7 @@ pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
         };
         let outcome = write_text_file(&path, &text);
         editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 editor.status = match outcome {
                     Ok(()) => format!("Exported {kind_label} to {}.", path.display()),
                     Err(message) => message,
@@ -492,7 +492,7 @@ pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
         };
         let path = ensure_mp4_extension(path);
         editor
-            .update(&mut cx, |editor, cx| {
+            .update(cx, |editor, cx| {
                 if let Err(message) = editor.start_mp4_export(&path, cx) {
                     editor.status = message;
                 }

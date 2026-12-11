@@ -187,7 +187,7 @@ fn main() {
                 let elapsed = now.duration_since(last);
                 last = now;
                 let dt_ticks = (elapsed.as_secs_f64() * 120_000.0).round() as i64;
-                let updated = editor.update(&mut cx, |editor, cx| {
+                let updated = editor.update(cx, |editor, cx| {
                     if editor.playing {
                         editor.advance(dt_ticks);
                         editor.request_preview_decode(cx);

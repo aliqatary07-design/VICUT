@@ -1,7 +1,7 @@
 //! Inspector: document summary, lane flags, markers, and interactive
 //! editing controls for the selected clip (split/delete/speed/volume/fades).
 
-use gpui::{Context, Entity, Subscription, Window, div, prelude::*};
+use gpui::{Context, Entity, SharedString, Subscription, Window, div, prelude::*};
 
 use crate::components::{Badge, Button, ButtonSize, Label};
 use crate::editor::EditorState;
@@ -54,7 +54,7 @@ fn insp_button(
     clip_id: String,
     apply: impl Fn(&mut EditorState, &str, &str) -> Result<(), String> + 'static,
 ) -> Button {
-    Button::new(id, label)
+    Button::new(SharedString::from(id), label)
         .size(ButtonSize::XSmall)
         .on_click(move |_, _, cx| {
             editor.update(cx, |editor, cx| {
@@ -113,7 +113,7 @@ impl Render for Inspector {
                     .child(Label::new(format!("{} ({:?})", track.name, track.kind)))
                     .child(
                         Button::new(
-                            format!("track-mute-{}", track_id),
+                            SharedString::from(format!("track-mute-{}", track_id)),
                             if muted { "Unmute" } else { "Mute" },
                         )
                         .size(ButtonSize::XSmall)
@@ -138,7 +138,7 @@ impl Render for Inspector {
                     )
                     .child(
                         Button::new(
-                            format!("track-lock-{}", track_id),
+                            SharedString::from(format!("track-lock-{}", track_id)),
                             if locked { "Unlock" } else { "Lock" },
                         )
                         .size(ButtonSize::XSmall)
@@ -164,7 +164,7 @@ impl Render for Inspector {
                     .when(track.kind != vicut_core::TrackKind::Audio, |this| {
                         this.child(
                             Button::new(
-                                format!("track-vis-{}", track_id),
+                                SharedString::from(format!("track-vis-{}", track_id)),
                                 if visible { "Hide" } else { "Show" },
                             )
                             .size(ButtonSize::XSmall)
@@ -347,6 +347,7 @@ impl Render for Inspector {
                     .flex_1()
                     .min_h_0()
                     .p_3()
+                    .id("inspector-scroll")
                     .overflow_y_scroll()
                     .child(Label::new(format!(
                         "{} — {}x{} @ {}/{}",

@@ -6,9 +6,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use vicut_core::{
-    Clip, ClipTimeMap, ClipTransform, FrameRate, MediaTime, Project, Track, TrackKind,
-};
+use vicut_core::{Clip, ClipTimeMap, ClipTransform, FrameRate, MediaTime, Project, TrackKind};
 
 /// Minimal std-only temp directory. Replaces the `tempfile` dev-dependency,
 /// whose `getrandom`/`windows-sys` chain requires MinGW `dlltool.exe` to link
@@ -222,7 +220,7 @@ fn test_cli_validate_invalid_project() {
     let project_path = temp_dir.path().join("invalid_project.json");
     write_test_project(&project, &project_path);
 
-    let (status, stdout, stderr) = run_cli(&["validate", project_path.to_str().unwrap()]);
+    let (status, _stdout, stderr) = run_cli(&["validate", project_path.to_str().unwrap()]);
     assert_ne!(status, 0, "CLI validate should fail for invalid project");
     assert!(stderr.contains("NEGATIVE_START") || stderr.contains("validation failed"));
 }
@@ -388,7 +386,7 @@ fn test_cli_new_project_defaults() {
     let temp_dir = TestTempDir::new();
     let output_path = temp_dir.path().join("default_project.json");
 
-    let (status, stdout, stderr) = run_cli(&["new", "--output", output_path.to_str().unwrap()]);
+    let (status, _stdout, stderr) = run_cli(&["new", "--output", output_path.to_str().unwrap()]);
     assert_eq!(status, 0, "CLI new failed: {}", stderr);
     assert!(output_path.exists());
 
@@ -400,7 +398,7 @@ fn test_cli_new_project_defaults() {
 
 #[test]
 fn test_cli_help() {
-    let (status, stdout, stderr) = run_cli(&["--help"]);
+    let (status, stdout, _stderr) = run_cli(&["--help"]);
     assert_eq!(status, 0);
     assert!(stdout.contains("VICUT headless CLI"));
     assert!(stdout.contains("validate"));
@@ -413,7 +411,7 @@ fn test_cli_help() {
 
 #[test]
 fn test_cli_subcommand_help() {
-    let (status, stdout, stderr) = run_cli(&["validate", "--help"]);
+    let (status, stdout, _stderr) = run_cli(&["validate", "--help"]);
     assert_eq!(status, 0);
     assert!(stdout.contains("validate"));
     assert!(stdout.contains("--format"));

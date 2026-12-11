@@ -8,6 +8,7 @@ waveforms, audio playback, and MP4 export via FFmpeg). No Electron, no
 webview — just Rust.
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue?style=flat)](LICENSE)
+[![Telegram](https://img.shields.io/badge/Telegram-VICUT_OFFICIAL-2AABEE?style=flat&logo=telegram&logoColor=white)](https://t.me/VICUT_OFFICIAL)
 
 ## Workspace
 
@@ -57,6 +58,12 @@ executable → `PATH` → dev fallback (`apps/web/node_modules/ffmpeg-static/`).
 For a release build, simply place `ffmpeg.exe` next to `vicut-desktop.exe`
 (or anywhere on `PATH`) and preview, thumbnails, waveforms, audio, and MP4
 export all work.
+
+## Community
+
+Join the official VICUT community on Telegram:
+[t.me/VICUT_OFFICIAL](https://t.me/VICUT_OFFICIAL) — project updates,
+discussion, and support.
 
 ## License
 

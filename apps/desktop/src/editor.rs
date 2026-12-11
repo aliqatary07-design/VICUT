@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{AppContext, Context, RenderImage};
+use gpui::{AsyncApp, Context, RenderImage, WeakEntity};
 use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
 use vicut_media::{
@@ -1153,9 +1153,13 @@ impl EditorState {
                 })
                 .collect();
         }
-        let (asset_id, source_in) = match vicut_core::resolve_multicam_source(clip, clip.start) {
-            Some(angle) => match angle.asset_id {
-                Some(id) => (id, angle.source_in),
+        let (asset_id, source_in) = match clip
+            .multicam
+            .as_ref()
+            .and_then(vicut_core::resolve_multicam_source)
+        {
+            Some(angle) => match &angle.asset_id {
+                Some(id) => (id.clone(), angle.source_in),
                 None => return Vec::new(),
             },
             None => match &clip.asset_id {
@@ -1238,7 +1242,7 @@ impl EditorState {
                 AUDIO_SAMPLE_RATE,
             ))
         });
-        cx.spawn(|weak, cx| async move {
+        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
             let result = bg.await;
             weak.update(cx, |editor, _cx| {
                 if editor.audio_gen != play_gen || !editor.playing {
@@ -1374,7 +1378,7 @@ impl EditorState {
                     Vec::with_capacity(layers.len());
                 let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
                 for (path, source_tick, opacity, z_index) in &layers {
-                    let key = FrameKey::new(path.clone(), *source_tick, PREVIEW_MAX_WIDTH);
+                    let key = FrameKey::new(path.as_path(), *source_tick, PREVIEW_MAX_WIDTH);
                     let cached = cache
                         .lock()
                         .ok()
@@ -1422,7 +1426,7 @@ impl EditorState {
                 vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
                     .map_err(|err| err.to_string())
             });
-        cx.spawn(|weak, cx| async move {
+        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
             let result = bg.await;
             weak.update(cx, |editor, cx| {
                 editor.preview_decode_pending = false;
@@ -1491,7 +1495,7 @@ impl EditorState {
             }
             done.store(true, Ordering::Relaxed);
         });
-        cx.spawn(|weak, cx| async move {
+        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))

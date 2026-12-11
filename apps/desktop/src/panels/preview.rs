@@ -48,24 +48,25 @@ impl Render for Preview {
         if state.preview_decode_key().is_some() {
             let decode_editor = editor.clone();
             window.on_next_frame(move |_window, cx| {
-                decode_editor
-                    .update(cx, |editor, cx| editor.request_preview_decode(cx))
-                    .ok();
+                decode_editor.update(cx, |editor, cx| editor.request_preview_decode(cx));
             });
         }
         if let Some(previous) = state.prev_frame_to_drop.clone() {
             let drop_editor = editor.clone();
             window.on_next_frame(move |_window, cx| {
                 cx.drop_image(previous.clone(), None);
-                drop_editor
-                    .update(cx, |editor, _cx| {
-                        editor.prev_frame_to_drop = None;
-                    })
-                    .ok();
+                drop_editor.update(cx, |editor, _cx| {
+                    editor.prev_frame_to_drop = None;
+                });
             });
         }
 
-        let mut layers = div().flex().flex_col().gap_1().overflow_y_scroll();
+        let mut layers = div()
+            .id("preview-layers-scroll")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .overflow_y_scroll();
         if frame.layers.is_empty() {
             layers = layers.child(
                 div()
@@ -267,6 +268,7 @@ impl Render for Preview {
                     .flex_col()
                     .gap_2()
                     .p_3()
+                    .id("preview-body-scroll")
                     .overflow_y_scroll()
                     .child(
                         div()

@@ -483,7 +483,7 @@ fn attach_track_extras(doc_obj: &mut Map<String, Value>, extras: &DocExtras) {
     let Some(tracks) = doc_obj.get_mut("tracks").and_then(Value::as_object_mut) else {
         return;
     };
-    let mut visit = |track: &mut Value| {
+    let visit = |track: &mut Value| {
         let Some(obj) = track.as_object_mut() else {
             return;
         };
@@ -517,7 +517,7 @@ fn attach_clip_extras(doc_obj: &mut Map<String, Value>, extras: &DocExtras) {
     let Some(tracks) = doc_obj.get_mut("tracks").and_then(Value::as_object_mut) else {
         return;
     };
-    let mut visit_track = |track: &mut Value| {
+    let visit_track = |track: &mut Value| {
         let Some(clips) = track.get_mut("clips").and_then(Value::as_array_mut) else {
             return;
         };
