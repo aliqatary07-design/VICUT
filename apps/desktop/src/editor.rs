@@ -1242,7 +1242,7 @@ impl EditorState {
                 AUDIO_SAMPLE_RATE,
             ))
         });
-        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |editor, _cx| {
                 if editor.audio_gen != play_gen || !editor.playing {
@@ -1426,7 +1426,7 @@ impl EditorState {
                 vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
                     .map_err(|err| err.to_string())
             });
-        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |editor, cx| {
                 editor.preview_decode_pending = false;
@@ -1495,7 +1495,7 @@ impl EditorState {
             }
             done.store(true, Ordering::Relaxed);
         });
-        cx.spawn(|weak: WeakEntity<Self>, cx: &mut AsyncApp| async move {
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))

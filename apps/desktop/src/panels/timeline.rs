@@ -277,7 +277,7 @@ impl Render for TimelinePanel {
                 .opacity(muted_style)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|panel, event, _window, cx| {
+                    cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
                         // Click empty lane space: seek the playhead.
                         let x: f32 = event.position.x.into();
                         panel.seek_to_window_x(x, cx);

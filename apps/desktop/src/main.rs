@@ -179,7 +179,7 @@ fn main() {
         // Transport ticker: advance the playhead by real elapsed time
         // (~30fps wakeups), stopping cleanly at the project end via
         // `advance`, and exit the loop if the editor entity is dropped.
-        cx.spawn(async move |mut cx| {
+        cx.spawn(async move |cx| {
             let mut last = std::time::Instant::now();
             loop {
                 gpui::Timer::after(std::time::Duration::from_millis(33)).await;

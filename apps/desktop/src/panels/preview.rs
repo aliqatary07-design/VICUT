@@ -111,7 +111,7 @@ impl Render for Preview {
             let _ = index;
         }
 
-        let transport = |id: &'static str, label: &str, action: fn(&mut EditorState)| {
+        let transport = |id: &'static str, label: &'static str, action: fn(&mut EditorState)| {
             let editor = editor.clone();
             Button::new(id, label)
                 .size(ButtonSize::Small)

@@ -215,7 +215,7 @@ pub fn save_project_dialog(editor: Entity<EditorState>, save_as: bool, cx: &mut 
         )
     };
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
-    cx.spawn(async move |mut cx| {
+    cx.spawn(async move |cx| {
         let Ok(Ok(Some(path))) = receiver.await else {
             return;
         };
@@ -275,7 +275,7 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
 /// silent (the fallback badge surfaces them); probe failures report on
 /// the status line.
 pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Vec<DesktopAsset>) {
-    cx.spawn(async move |mut cx| {
+    cx.spawn(async move |cx| {
         for asset in assets {
             let is_image = matches!(asset.kind, MediaKind::Image);
             let asset_id = asset.id.clone();
@@ -448,7 +448,7 @@ pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
     drop(state);
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     let kind_label = if kind == "edl" { "EDL" } else { "render plan" }.to_string();
-    cx.spawn(async move |mut cx| {
+    cx.spawn(async move |cx| {
         let Ok(Ok(Some(path))) = receiver.await else {
             return;
         };
@@ -486,7 +486,7 @@ pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
     let dir = default_dir(state.file_path.as_deref());
     drop(state);
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
-    cx.spawn(async move |mut cx| {
+    cx.spawn(async move |cx| {
         let Ok(Ok(Some(path))) = receiver.await else {
             return;
         };
