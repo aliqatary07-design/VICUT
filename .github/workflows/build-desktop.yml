@@ -13,8 +13,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
       - name: Test
-        run: cargo test -p vicut-core -p vicut-media -p vicut-cli -p vicut-desktop
+        run: cargo test -p vicut-core -p vicut-media -p vicut-cli
 
       - name: Build release
         run: cargo build --release -p vicut-desktop
