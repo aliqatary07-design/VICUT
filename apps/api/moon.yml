@@ -20,5 +20,7 @@ tasks:
 
   deploy:
     command: 'bun run deploy'
+    options:
+      runInCI: false  # skipped in CI: no wrangler deploy on push
     deps:
       - '~:build'

@@ -260,10 +260,7 @@ pub fn build_render_plan(project: &Project) -> RenderPlan {
         tracks,
         segments,
         captions,
-        caption_style: project
-            .caption_style
-            .as_ref()
-            .map(caption_style_to_json),
+        caption_style: project.caption_style.as_ref().map(caption_style_to_json),
         transitions,
         adjustments,
     }
@@ -302,7 +299,7 @@ fn segment_for(
         end_ticks: clip.start.as_ticks() + duration,
         duration_ticks: duration,
         source_in_ticks: source_in,
-        source_out_ticks: (source_in as f32 + duration as f32 * clip.speed).round() as i64,
+        source_out_ticks: (source_in as f64 + duration as f64 * clip.speed as f64).round() as i64,
         speed: clip.speed,
         volume: clip.volume,
         fade_in_ticks: clip.fade_in.as_ticks(),
@@ -312,17 +309,10 @@ fn segment_for(
         compound_name: compound.as_ref().map(|(_, name)| name.clone()),
         multicam,
         keyframes: Value::Object(keyframes_to_json(&clip.keyframes)),
-        effects: clip
-            .effects
-            .iter()
-            .map(effect_to_json)
-            .collect(),
+        effects: clip.effects.iter().map(effect_to_json).collect(),
         transform: transform_to_json(&clip.transform),
         time_map: time_map_to_json(&clip.time_map),
-        text: clip
-            .text
-            .as_ref()
-            .map(text_style_to_json),
+        text: clip.text.as_ref().map(text_style_to_json),
     }
 }
 
@@ -559,7 +549,12 @@ pub fn render_plan_to_edl(plan: &RenderPlan) -> String {
 
 fn project_duration_ticks(project: &Project) -> i64 {
     let mut max = project.tracks.main.duration().as_ticks();
-    for t in project.tracks.overlay.iter().chain(project.tracks.audio.iter()) {
+    for t in project
+        .tracks
+        .overlay
+        .iter()
+        .chain(project.tracks.audio.iter())
+    {
         max = max.max(t.duration().as_ticks());
     }
     max
@@ -581,7 +576,9 @@ fn keyframes_to_json(keyframes: &[vicut_core::motion::Keyframe]) -> serde_json::
             vicut_core::motion::AnimProp::AnchorX => "anchorX",
             vicut_core::motion::AnimProp::AnchorY => "anchorY",
         };
-        let entry = map.entry(prop_str.to_string()).or_insert_with(|| serde_json::json!([]));
+        let entry = map
+            .entry(prop_str.to_string())
+            .or_insert_with(|| serde_json::json!([]));
         if let Some(arr) = entry.as_array_mut() {
             let easing_str = match &kf.easing {
                 vicut_core::motion::Easing::Linear => "linear",
@@ -603,7 +600,7 @@ fn keyframes_to_json(keyframes: &[vicut_core::motion::Keyframe]) -> serde_json::
                     });
                     arr.push(obj);
                     continue;
-                },
+                }
             };
             arr.push(serde_json::json!({
                 "id": kf.id,
@@ -685,11 +682,14 @@ fn effect_params_to_json(params: &vicut_core::EffectParams) -> Value {
         obj.insert("lutPreset".to_string(), serde_json::json!(lut_preset));
     }
     if let Some(lut) = &params.lut {
-        obj.insert("lut".to_string(), serde_json::json!({
-            "size": lut.size,
-            "table": lut.table,
-            "title": lut.title,
-        }));
+        obj.insert(
+            "lut".to_string(),
+            serde_json::json!({
+                "size": lut.size,
+                "table": lut.table,
+                "title": lut.title,
+            }),
+        );
     }
     if let Some(curve) = &params.curve {
         let mut curve_obj = serde_json::Map::new();
@@ -710,18 +710,26 @@ fn effect_params_to_json(params: &vicut_core::EffectParams) -> Value {
         }
     }
     if let Some(wheels) = &params.wheels {
-        obj.insert("wheels".to_string(), serde_json::json!({
-            "lift": wheels.lift,
-            "gamma": wheels.gamma,
-            "gain": wheels.gain,
-        }));
+        obj.insert(
+            "wheels".to_string(),
+            serde_json::json!({
+                "lift": wheels.lift,
+                "gamma": wheels.gamma,
+                "gain": wheels.gain,
+            }),
+        );
     }
 
     serde_json::Value::Object(obj)
 }
 
 fn curve_points_to_json(points: &[vicut_core::CurvePoint]) -> Value {
-    Value::Array(points.iter().map(|p| serde_json::json!({ "x": p.x, "y": p.y })).collect())
+    Value::Array(
+        points
+            .iter()
+            .map(|p| serde_json::json!({ "x": p.x, "y": p.y }))
+            .collect(),
+    )
 }
 
 fn transform_to_json(transform: &vicut_core::ClipTransform) -> Option<Value> {
@@ -748,49 +756,93 @@ fn transform_to_json(transform: &vicut_core::ClipTransform) -> Option<Value> {
     opt!("cropTop", transform.crop_top);
     opt!("cropRight", transform.crop_right);
     opt!("cropBottom", transform.crop_bottom);
-    if transform.flip_h { obj.insert("flipH".to_string(), serde_json::json!(true)); has_any = true; }
-    if transform.flip_v { obj.insert("flipV".to_string(), serde_json::json!(true)); has_any = true; }
-    if transform.blend != vicut_core::BlendMode::Normal {
-        obj.insert("blend".to_string(), serde_json::json!(match transform.blend {
-            vicut_core::BlendMode::Normal => "normal",
-            vicut_core::BlendMode::Multiply => "multiply",
-            vicut_core::BlendMode::Screen => "screen",
-            vicut_core::BlendMode::Overlay => "overlay",
-            vicut_core::BlendMode::Darken => "darken",
-            vicut_core::BlendMode::Lighten => "lighten",
-            vicut_core::BlendMode::Difference => "difference",
-        }));
+    if transform.flip_h {
+        obj.insert("flipH".to_string(), serde_json::json!(true));
         has_any = true;
     }
-    if has_any { Some(Value::Object(obj)) } else { None }
+    if transform.flip_v {
+        obj.insert("flipV".to_string(), serde_json::json!(true));
+        has_any = true;
+    }
+    if transform.blend != vicut_core::BlendMode::Normal {
+        obj.insert(
+            "blend".to_string(),
+            serde_json::json!(match transform.blend {
+                vicut_core::BlendMode::Normal => "normal",
+                vicut_core::BlendMode::Multiply => "multiply",
+                vicut_core::BlendMode::Screen => "screen",
+                vicut_core::BlendMode::Overlay => "overlay",
+                vicut_core::BlendMode::Darken => "darken",
+                vicut_core::BlendMode::Lighten => "lighten",
+                vicut_core::BlendMode::Difference => "difference",
+            }),
+        );
+        has_any = true;
+    }
+    if has_any {
+        Some(Value::Object(obj))
+    } else {
+        None
+    }
 }
 
 fn time_map_to_json(time_map: &vicut_core::ClipTimeMap) -> Option<Value> {
     let mut obj = serde_json::Map::new();
     let mut has_any = false;
-    if time_map.reverse { obj.insert("reverse".to_string(), serde_json::json!(true)); has_any = true; }
-    if time_map.freeze { obj.insert("freeze".to_string(), serde_json::json!(true)); has_any = true; }
+    if time_map.reverse {
+        obj.insert("reverse".to_string(), serde_json::json!(true));
+        has_any = true;
+    }
+    if time_map.freeze {
+        obj.insert("freeze".to_string(), serde_json::json!(true));
+        has_any = true;
+    }
     if let Some(freeze_offset) = time_map.freeze_offset {
-        obj.insert("freezeOffset".to_string(), serde_json::json!(freeze_offset.as_ticks()));
+        obj.insert(
+            "freezeOffset".to_string(),
+            serde_json::json!(freeze_offset.as_ticks()),
+        );
         has_any = true;
     }
     if !time_map.speed_keys.is_empty() {
-        obj.insert("speedKeys".to_string(), Value::Array(
-            time_map.speed_keys.iter().map(|k| serde_json::json!({
-                "id": k.id, "time": k.time.as_ticks(), "speed": k.speed,
-            })).collect()
-        ));
+        obj.insert(
+            "speedKeys".to_string(),
+            Value::Array(
+                time_map
+                    .speed_keys
+                    .iter()
+                    .map(|k| {
+                        serde_json::json!({
+                            "id": k.id, "time": k.time.as_ticks(), "speed": k.speed,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
         has_any = true;
     }
     if !time_map.remap_keys.is_empty() {
-        obj.insert("remapKeys".to_string(), Value::Array(
-            time_map.remap_keys.iter().map(|k| serde_json::json!({
-                "id": k.id, "time": k.time.as_ticks(), "source": k.source.as_ticks(),
-            })).collect()
-        ));
+        obj.insert(
+            "remapKeys".to_string(),
+            Value::Array(
+                time_map
+                    .remap_keys
+                    .iter()
+                    .map(|k| {
+                        serde_json::json!({
+                            "id": k.id, "time": k.time.as_ticks(), "source": k.source.as_ticks(),
+                        })
+                    })
+                    .collect(),
+            ),
+        );
         has_any = true;
     }
-    if has_any { Some(Value::Object(obj)) } else { None }
+    if has_any {
+        Some(Value::Object(obj))
+    } else {
+        None
+    }
 }
 
 fn text_style_to_json(text: &vicut_core::TextStyle) -> Value {

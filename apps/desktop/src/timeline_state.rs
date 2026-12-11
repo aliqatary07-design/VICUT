@@ -197,6 +197,34 @@ pub fn next_edit_point(project: &Project, at: i64) -> Option<i64> {
     edit_points(project).into_iter().filter(|t| *t > at).min()
 }
 
+/// Snap `value` to the closest candidate within `SNAP_THRESHOLD_PX`
+/// on screen at `px_per_second`; unchanged when nothing is close enough.
+#[must_use]
+pub fn snap_ticks(value: i64, candidates: &[i64], px_per_second: f64) -> i64 {
+    if !px_per_second.is_finite() || px_per_second <= 0.0 {
+        return value;
+    }
+    let threshold_ticks =
+        ((SNAP_THRESHOLD_PX / px_per_second) * TICKS_PER_SECOND as f64).round() as i64;
+    let mut best = value;
+    let mut best_distance = i64::MAX;
+    for &candidate in candidates {
+        let distance = (value - candidate).abs();
+        if distance <= threshold_ticks && distance < best_distance {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+/// Clean `MM:SS` ruler label for a tick position (minutes may exceed 59).
+#[must_use]
+pub fn format_ruler_label(ticks: i64) -> String {
+    let total_seconds = ticks.max(0) / TICKS_PER_SECOND;
+    format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
 /// Ruler marks every `step_seconds` up to `duration_ticks`.
 #[must_use]
 pub fn ruler_marks(duration_ticks: i64, step_seconds: f64) -> Vec<i64> {
@@ -293,6 +321,25 @@ mod tests {
         assert_eq!(prev_edit_point(&project, 120_000), Some(0));
         assert_eq!(next_edit_point(&project, 0), Some(120_000));
         assert_eq!(next_edit_point(&project, 120_000), None);
+    }
+
+    #[test]
+    fn snap_picks_closest_within_threshold() {
+        // At 80px/s the 8px threshold is 12_000 ticks.
+        assert_eq!(snap_ticks(106_000, &[100_000], 80.0), 100_000);
+        assert_eq!(snap_ticks(130_000, &[100_000], 80.0), 130_000);
+        // Equidistant candidates keep the first (stable choice).
+        assert_eq!(snap_ticks(105_000, &[100_000, 110_000], 80.0), 100_000);
+        assert_eq!(snap_ticks(5, &[], 80.0), 5);
+        assert_eq!(snap_ticks(1_000, &[0], f64::NAN), 1_000);
+    }
+
+    #[test]
+    fn ruler_labels_are_mm_ss() {
+        assert_eq!(format_ruler_label(0), "00:00");
+        assert_eq!(format_ruler_label(61 * 120_000 + 120_000), "01:02");
+        assert_eq!(format_ruler_label(3_661 * 120_000), "61:01");
+        assert_eq!(format_ruler_label(-1), "00:00");
     }
 
     #[test]

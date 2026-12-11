@@ -79,8 +79,10 @@ check("chrome components use lucide icons, not emoji glyphs", () => {
   // The chrome files must not contain pictographic emoji. A few semantic glyphs
   // remain in long-lived editing surfaces (timeline markers/diamonds) because
   // they are data marks, not chrome icons.
+  // Test the normalized relative path, not the raw OS path: on Windows the
+  // raw path uses backslashes, so /\/shell\// would never match (Linux CI bug).
   const chrome = editorFiles.filter((f) =>
-    /\/shell\/|\/preview\/|\/design\/|PreviewPanel\.tsx$|InspectorDock\.tsx$|RailPanel\.tsx$/.test(f),
+    /\/shell\/|\/preview\/|\/design\/|PreviewPanel\.tsx$|InspectorDock\.tsx$|RailPanel\.tsx$/.test(relOf(f)),
   );
   assert.ok(chrome.length > 0, "expected chrome components");
   const offenders = [];

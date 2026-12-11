@@ -1,14 +1,21 @@
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use vicut_core::{Project, FrameRate, MediaTime};
-use vicut_core::project::{SceneTracks, Track, TrackKind, Clip, ClipTransform, ClipTimeMap, Background, CaptionCue, Marker, ClipTransition, TransitionType};
-use anyhow::{Result, Context};
+use vicut_core::{
+    Background, CaptionCue, Clip, ClipTimeMap, ClipTransform, ClipTransition, Marker, Track,
+    TrackKind, TransitionDirection, TransitionType,
+};
+use vicut_core::{FrameRate, Project};
 
 mod commands;
-mod render;
 mod project_io;
+mod render;
 
-use commands::{validate, inspect, render_plan, edl, export};
+use commands::edl::edl;
+use commands::export::export;
+use commands::inspect::inspect;
+use commands::render_plan::render_plan;
+use commands::validate::validate;
 use project_io::load_project;
 
 #[derive(Parser, Debug)]
@@ -101,6 +108,10 @@ enum Commands {
         /// Audio bitrate in kbps
         #[arg(long, default_value = "128")]
         audio_bitrate: u32,
+
+        /// Only write the render plan (.plan.json) and EDL sidecars; do not encode MP4
+        #[arg(long)]
+        plan_only: bool,
     },
 
     /// Create a new project file
@@ -135,14 +146,43 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Validate { file, format } => validate(file, &format),
-        Commands::Inspect { file, format } => inspect(file, &format),
-        Commands::RenderPlan { file, output, format } => render_plan(file, output.as_deref(), &format),
-        Commands::Edl { file, output } => edl(file, output.as_deref()),
-        Commands::Export { file, output, codec, resolution, fps, bitrate, audio_codec, audio_bitrate } => {
-            export(file, output, codec, resolution, fps, bitrate, audio_codec, audio_bitrate)
-        }
-        Commands::New { output, name, width, height, fps, main_track } => new_project(output, name, width, height, fps, main_track),
+        Commands::Validate { file, format } => validate(&file, &format),
+        Commands::Inspect { file, format } => inspect(&file, &format),
+        Commands::RenderPlan {
+            file,
+            output,
+            format,
+        } => render_plan(&file, output.as_deref(), &format),
+        Commands::Edl { file, output } => edl(&file, output.as_deref()),
+        Commands::Export {
+            file,
+            output,
+            codec,
+            resolution,
+            fps,
+            bitrate,
+            audio_codec,
+            audio_bitrate,
+            plan_only,
+        } => export(
+            &file,
+            output,
+            codec,
+            resolution,
+            fps,
+            bitrate,
+            audio_codec,
+            audio_bitrate,
+            plan_only,
+        ),
+        Commands::New {
+            output,
+            name,
+            width,
+            height,
+            fps,
+            main_track,
+        } => new_project(output, name, width, height, fps, main_track),
     }
 }
 
@@ -154,8 +194,8 @@ fn new_project(
     fps_str: String,
     main_track: String,
 ) -> Result<()> {
-    let fps = parse_frame_rate(&fps_str)
-        .with_context(|| format!("invalid frame rate: {fps_str}"))?;
+    let fps =
+        parse_frame_rate(&fps_str).with_context(|| format!("invalid frame rate: {fps_str}"))?;
 
     let project = Project::new("proj_1", name, width, height, fps, main_track)
         .context("failed to create project")?;
@@ -163,7 +203,8 @@ fn new_project(
     let json = serde_json::to_string_pretty(&serde_json::json!({
         "version": 4,
         "project": project_to_json(&project),
-    })).context("failed to serialize project")?;
+    }))
+    .context("failed to serialize project")?;
 
     std::fs::write(&output, json)
         .with_context(|| format!("failed to write project to {}", output.display()))?;
@@ -276,7 +317,9 @@ fn keyframes_to_json(keyframes: &[vicut_core::motion::Keyframe]) -> serde_json::
             vicut_core::motion::AnimProp::AnchorX => "anchorX",
             vicut_core::motion::AnimProp::AnchorY => "anchorY",
         };
-        let entry = map.entry(prop_str.to_string()).or_insert_with(|| serde_json::json!([]));
+        let entry = map
+            .entry(prop_str.to_string())
+            .or_insert_with(|| serde_json::json!([]));
         if let Some(arr) = entry.as_array_mut() {
             let easing_str = match &kf.easing {
                 vicut_core::motion::Easing::Linear => "linear",
@@ -298,7 +341,7 @@ fn keyframes_to_json(keyframes: &[vicut_core::motion::Keyframe]) -> serde_json::
                     });
                     arr.push(obj);
                     continue;
-                },
+                }
             };
             arr.push(serde_json::json!({
                 "id": kf.id,
@@ -380,11 +423,14 @@ fn effect_params_to_json(params: &vicut_core::EffectParams) -> serde_json::Value
         obj.insert("lutPreset".to_string(), serde_json::json!(lut_preset));
     }
     if let Some(lut) = &params.lut {
-        obj.insert("lut".to_string(), serde_json::json!({
-            "size": lut.size,
-            "table": lut.table,
-            "title": lut.title,
-        }));
+        obj.insert(
+            "lut".to_string(),
+            serde_json::json!({
+                "size": lut.size,
+                "table": lut.table,
+                "title": lut.title,
+            }),
+        );
     }
     if let Some(curve) = &params.curve {
         let mut curve_obj = serde_json::Map::new();
@@ -405,75 +451,141 @@ fn effect_params_to_json(params: &vicut_core::EffectParams) -> serde_json::Value
         }
     }
     if let Some(wheels) = &params.wheels {
-        obj.insert("wheels".to_string(), serde_json::json!({
-            "lift": wheels.lift,
-            "gamma": wheels.gamma,
-            "gain": wheels.gain,
-        }));
+        obj.insert(
+            "wheels".to_string(),
+            serde_json::json!({
+                "lift": wheels.lift,
+                "gamma": wheels.gamma,
+                "gain": wheels.gain,
+            }),
+        );
     }
 
     serde_json::Value::Object(obj)
 }
 
 fn curve_points_to_json(points: &[vicut_core::CurvePoint]) -> serde_json::Value {
-    serde_json::Value::Array(points.iter().map(|p| serde_json::json!({ "x": p.x, "y": p.y })).collect())
+    serde_json::Value::Array(
+        points
+            .iter()
+            .map(|p| serde_json::json!({ "x": p.x, "y": p.y }))
+            .collect(),
+    )
 }
 
 fn transform_to_json(transform: &ClipTransform) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
-    if let Some(x) = transform.x { obj.insert("x".to_string(), serde_json::json!(x)); }
-    if let Some(y) = transform.y { obj.insert("y".to_string(), serde_json::json!(y)); }
-    if let Some(scale) = transform.scale { obj.insert("scale".to_string(), serde_json::json!(scale)); }
-    if let Some(scale_x) = transform.scale_x { obj.insert("scaleX".to_string(), serde_json::json!(scale_x)); }
-    if let Some(scale_y) = transform.scale_y { obj.insert("scaleY".to_string(), serde_json::json!(scale_y)); }
-    if let Some(rotation) = transform.rotation { obj.insert("rotation".to_string(), serde_json::json!(rotation)); }
-    if let Some(anchor_x) = transform.anchor_x { obj.insert("anchorX".to_string(), serde_json::json!(anchor_x)); }
-    if let Some(anchor_y) = transform.anchor_y { obj.insert("anchorY".to_string(), serde_json::json!(anchor_y)); }
-    if let Some(opacity) = transform.opacity { obj.insert("opacity".to_string(), serde_json::json!(opacity)); }
-    if let Some(crop_left) = transform.crop_left { obj.insert("cropLeft".to_string(), serde_json::json!(crop_left)); }
-    if let Some(crop_top) = transform.crop_top { obj.insert("cropTop".to_string(), serde_json::json!(crop_top)); }
-    if let Some(crop_right) = transform.crop_right { obj.insert("cropRight".to_string(), serde_json::json!(crop_right)); }
-    if let Some(crop_bottom) = transform.crop_bottom { obj.insert("cropBottom".to_string(), serde_json::json!(crop_bottom)); }
-    if transform.flip_h { obj.insert("flipH".to_string(), serde_json::json!(true)); }
-    if transform.flip_v { obj.insert("flipV".to_string(), serde_json::json!(true)); }
+    if let Some(x) = transform.x {
+        obj.insert("x".to_string(), serde_json::json!(x));
+    }
+    if let Some(y) = transform.y {
+        obj.insert("y".to_string(), serde_json::json!(y));
+    }
+    if let Some(scale) = transform.scale {
+        obj.insert("scale".to_string(), serde_json::json!(scale));
+    }
+    if let Some(scale_x) = transform.scale_x {
+        obj.insert("scaleX".to_string(), serde_json::json!(scale_x));
+    }
+    if let Some(scale_y) = transform.scale_y {
+        obj.insert("scaleY".to_string(), serde_json::json!(scale_y));
+    }
+    if let Some(rotation) = transform.rotation {
+        obj.insert("rotation".to_string(), serde_json::json!(rotation));
+    }
+    if let Some(anchor_x) = transform.anchor_x {
+        obj.insert("anchorX".to_string(), serde_json::json!(anchor_x));
+    }
+    if let Some(anchor_y) = transform.anchor_y {
+        obj.insert("anchorY".to_string(), serde_json::json!(anchor_y));
+    }
+    if let Some(opacity) = transform.opacity {
+        obj.insert("opacity".to_string(), serde_json::json!(opacity));
+    }
+    if let Some(crop_left) = transform.crop_left {
+        obj.insert("cropLeft".to_string(), serde_json::json!(crop_left));
+    }
+    if let Some(crop_top) = transform.crop_top {
+        obj.insert("cropTop".to_string(), serde_json::json!(crop_top));
+    }
+    if let Some(crop_right) = transform.crop_right {
+        obj.insert("cropRight".to_string(), serde_json::json!(crop_right));
+    }
+    if let Some(crop_bottom) = transform.crop_bottom {
+        obj.insert("cropBottom".to_string(), serde_json::json!(crop_bottom));
+    }
+    if transform.flip_h {
+        obj.insert("flipH".to_string(), serde_json::json!(true));
+    }
+    if transform.flip_v {
+        obj.insert("flipV".to_string(), serde_json::json!(true));
+    }
     if transform.blend != vicut_core::BlendMode::Normal {
-        obj.insert("blend".to_string(), serde_json::json!(match transform.blend {
-            vicut_core::BlendMode::Normal => "normal",
-            vicut_core::BlendMode::Multiply => "multiply",
-            vicut_core::BlendMode::Screen => "screen",
-            vicut_core::BlendMode::Overlay => "overlay",
-            vicut_core::BlendMode::Darken => "darken",
-            vicut_core::BlendMode::Lighten => "lighten",
-            vicut_core::BlendMode::Difference => "difference",
-        }));
+        obj.insert(
+            "blend".to_string(),
+            serde_json::json!(match transform.blend {
+                vicut_core::BlendMode::Normal => "normal",
+                vicut_core::BlendMode::Multiply => "multiply",
+                vicut_core::BlendMode::Screen => "screen",
+                vicut_core::BlendMode::Overlay => "overlay",
+                vicut_core::BlendMode::Darken => "darken",
+                vicut_core::BlendMode::Lighten => "lighten",
+                vicut_core::BlendMode::Difference => "difference",
+            }),
+        );
     }
     serde_json::Value::Object(obj)
 }
 
 fn time_map_to_json(time_map: &ClipTimeMap) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
-    if time_map.reverse { obj.insert("reverse".to_string(), serde_json::json!(true)); }
-    if time_map.freeze { obj.insert("freeze".to_string(), serde_json::json!(true)); }
+    if time_map.reverse {
+        obj.insert("reverse".to_string(), serde_json::json!(true));
+    }
+    if time_map.freeze {
+        obj.insert("freeze".to_string(), serde_json::json!(true));
+    }
     if let Some(freeze_offset) = time_map.freeze_offset {
-        obj.insert("freezeOffset".to_string(), serde_json::json!(freeze_offset.as_ticks()));
+        obj.insert(
+            "freezeOffset".to_string(),
+            serde_json::json!(freeze_offset.as_ticks()),
+        );
     }
     if !time_map.speed_keys.is_empty() {
-        obj.insert("speedKeys".to_string(), serde_json::Value::Array(
-            time_map.speed_keys.iter().map(|k| serde_json::json!({
-                "id": k.id,
-                "time": k.time.as_ticks(),
-                "speed": k.speed,
-            })).collect()
-        ));
+        obj.insert(
+            "speedKeys".to_string(),
+            serde_json::Value::Array(
+                time_map
+                    .speed_keys
+                    .iter()
+                    .map(|k| {
+                        serde_json::json!({
+                            "id": k.id,
+                            "time": k.time.as_ticks(),
+                            "speed": k.speed,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
     }
     if !time_map.remap_keys.is_empty() {
-        obj.insert("remapKeys".to_string(), serde_json::Value::Array(
-            time_map.remap_keys.iter().map(|k| serde_json::json!({
-                "id": k.id,
-                "time": k.time.as_ticks(),
-                "source": k.source.as_ticks(),
-            })).collect()
-        ));
+        obj.insert(
+            "remapKeys".to_string(),
+            serde_json::Value::Array(
+                time_map
+                    .remap_keys
+                    .iter()
+                    .map(|k| {
+                        serde_json::json!({
+                            "id": k.id,
+                            "time": k.time.as_ticks(),
+                            "source": k.source.as_ticks(),
+                        })
+                    })
+                    .collect(),
+            ),
+        );
     }
     serde_json::Value::Object(obj)
 }
@@ -579,14 +691,17 @@ fn transition_to_json(transition: &ClipTransition) -> serde_json::Value {
         "duration": transition.duration.as_ticks(),
         "kind": match transition.kind {
             TransitionType::CrossDissolve => "crossDissolve",
+            TransitionType::Fade => "fade",
             TransitionType::Wipe => "wipe",
             TransitionType::Slide => "slide",
             TransitionType::Zoom => "zoom",
             TransitionType::Blur => "blur",
         },
         "direction": transition.direction.map(|d| match d {
-            vicut_core::transitions::TransitionDirection::Forward => "forward",
-            vicut_core::transitions::TransitionDirection::Reverse => "reverse",
+            TransitionDirection::Left => "left",
+            TransitionDirection::Right => "right",
+            TransitionDirection::Up => "up",
+            TransitionDirection::Down => "down",
         }),
     })
 }
@@ -623,8 +738,8 @@ fn tracking_to_json(tracking: &vicut_core::advanced::MotionTrack) -> serde_json:
             "y": s.y,
         })).collect::<Vec<_>>(),
         "source": match tracking.source {
-            vicut_core::advanced::TrackSource::Manual => "manual",
-            vicut_core::advanced::TrackSource::Auto => "auto",
+            vicut_core::TrackSource::Manual => "manual",
+            vicut_core::TrackSource::Detector => "detector",
         },
     })
 }

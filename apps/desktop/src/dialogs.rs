@@ -8,9 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, Entity, PathPromptOptions};
+use gpui::{App, AsyncApp, Entity, PathPromptOptions};
 
 use crate::editor::EditorState;
+use crate::media::{DesktopAsset, MediaKind};
 
 /// Project file extension (also the save-dialog default).
 pub const PROJECT_EXTENSION: &str = "vicut";
@@ -42,6 +43,7 @@ pub fn suggested_export_name(project_name: &str, kind: &str) -> String {
     let stem = base.strip_suffix(".vicut").unwrap_or(&base);
     match kind {
         "edl" => format!("{stem}.edl"),
+        "mp4" => format!("{stem}.mp4"),
         _ => format!("{stem}.render-plan.json"),
     }
 }
@@ -93,9 +95,29 @@ pub fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Shown (and closing is vetoed) when there are unsaved changes.
+pub const UNSAVED_CHANGES_MSG: &str =
+    "Unsaved changes — save before opening another project or closing VICUT.";
+
+/// Pure guard predicate: opening/closing with unsaved changes is blocked.
+#[must_use]
+pub fn dirty_blocks_open(dirty: bool) -> bool {
+    dirty
+}
+
 /// Open-project flow: native picker → [`EditorState::load_file`].
 /// Cancellation is silent; failures land on the status line (never silent).
+/// Unsaved changes block the open (before the picker and again after it,
+/// in case edits happened while the picker was up) so work is never
+/// silently discarded.
 pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    if dirty_blocks_open(editor.read(cx).dirty) {
+        editor.update(cx, |editor, cx| {
+            editor.status = UNSAVED_CHANGES_MSG.to_string();
+            cx.notify();
+        });
+        return;
+    }
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -109,18 +131,53 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
         let Some(path) = paths.into_iter().next() else {
             return;
         };
-        let failure = editor
+        let outcome = editor
             .update(&mut cx, |editor, cx| {
+                if dirty_blocks_open(editor.dirty) {
+                    editor.status = UNSAVED_CHANGES_MSG.to_string();
+                    cx.notify();
+                    return (Err(UNSAVED_CHANGES_MSG.to_string()), Vec::new(), 0);
+                }
                 let result = editor.load_file(&path);
+                let (assets, missing) = match &result {
+                    Ok(()) => (
+                        editor.assets.clone(),
+                        editor.assets.iter().filter(|a| a.missing).count(),
+                    ),
+                    Err(_) => (Vec::new(), 0),
+                };
                 cx.notify();
-                result
+                (result, assets, missing)
             })
-            .ok()
-            .and_then(|result| result.err());
-        if let Some(message) = failure {
+            .ok();
+        let Some((result, restored, missing_count)) = outcome else {
+            return;
+        };
+        if let Err(message) = result {
             editor
                 .update(&mut cx, |editor, cx| {
                     editor.status = message;
+                    cx.notify();
+                })
+                .ok();
+            return;
+        }
+        // Reconnect the persisted bin: re-probe + thumbnail + waveform for
+        // every asset whose file is present, so preview/export work right
+        // after reopening. Missing files stay flagged for the relink flow.
+        let present: Vec<DesktopAsset> = restored
+            .into_iter()
+            .filter(|a| !a.missing)
+            .collect();
+        if !present.is_empty() {
+            hydrate_assets(editor.clone(), &mut cx, present);
+        }
+        if missing_count > 0 {
+            editor
+                .update(&mut cx, |editor, cx| {
+                    editor.status = format!(
+                        "Opened project — {missing_count} media asset(s) missing; relink from the Browser panel."
+                    );
                     cx.notify();
                 })
                 .ok();
@@ -195,12 +252,185 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
         let Ok(Ok(Some(paths))) = receiver.await else {
             return;
         };
-        editor
+        let outcome = editor
             .update(&mut cx, |editor, cx| {
-                editor.import_paths(&paths);
+                let outcome = editor.import_paths(&paths);
                 cx.notify();
+                outcome
             })
             .ok();
+        let Some((assets, _failures)) = outcome else {
+            return;
+        };
+        hydrate_assets(editor.clone(), &mut cx, assets);
+    })
+    .detach();
+}
+
+/// Background enrichment shared by import, project-open hydration, and
+/// asset relink: probe A/V metadata, then decode a bin thumbnail (video
+/// frame / still) and waveform peaks (audio-bearing media) per asset,
+/// sequentially so statuses stay ordered. Stills skip the probe — they
+/// keep the 5s hold by policy. Thumbnail/waveform decode failures are
+/// silent (the fallback badge surfaces them); probe failures report on
+/// the status line.
+pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Vec<DesktopAsset>) {
+    cx.spawn(async move |mut cx| {
+        for asset in assets {
+            let is_image = matches!(asset.kind, MediaKind::Image);
+            let asset_id = asset.id.clone();
+            let name = asset.name.clone();
+            let path = asset.path.clone();
+
+            let mut probed: Option<vicut_media::MediaInfo> = None;
+            if !is_image {
+                let probe_path = path.clone();
+                let probe = cx.background_executor().spawn(async move {
+                    vicut_media::MediaBinaries::discover()
+                        .map_err(|error| error.to_string())
+                        .and_then(|bins| {
+                            vicut_media::probe_media(&bins, &probe_path)
+                                .map_err(|error| error.to_string())
+                        })
+                });
+                match probe.await {
+                    Ok(info) => {
+                        editor
+                            .update(&mut cx, |editor, cx| {
+                                editor.apply_probe_result(&asset_id, &info);
+                                editor.status = format!(
+                                    "Probed {name}: {:.1}s, {}x{}.",
+                                    info.duration_ticks as f64 / 120_000.0,
+                                    info.width,
+                                    info.height
+                                );
+                                cx.notify();
+                            })
+                            .ok();
+                        probed = Some(info);
+                    }
+                    Err(message) => {
+                        editor
+                            .update(&mut cx, |editor, cx| {
+                                editor.status = format!(
+                                    "Imported {name} (probe failed: {message}; using 5s placeholder)."
+                                );
+                                cx.notify();
+                            })
+                            .ok();
+                    }
+                }
+            }
+
+            // Thumbnail: stills always; video when the probe saw a stream.
+            // Decoded via the same scaled BGRA frame path as the preview
+            // monitor (no PNG round-trip, no extra `image` features).
+            let want_thumbnail = is_image || probed.as_ref().is_some_and(|info| info.has_video);
+            if want_thumbnail {
+                let thumb_path = path.clone();
+                let tick = probed.as_ref().map_or(0, |info| (info.duration_ticks / 4).max(0));
+                let thumbnail = cx.background_executor().spawn(async move {
+                    let bins = vicut_media::MediaBinaries::discover()
+                        .map_err(|error| error.to_string())?;
+                    let mut source = vicut_media::FfmpegFrameSource::new(bins);
+                    vicut_media::FrameSource::frame_at(
+                        &mut source,
+                        &thumb_path,
+                        tick,
+                        Some(crate::media::THUMBNAIL_MAX_WIDTH),
+                    )
+                    .map_err(|error| error.to_string())
+                });
+                if let Ok(frame) = thumbnail.await {
+                    let thumb_id = asset_id.clone();
+                    editor
+                        .update(&mut cx, |editor, cx| {
+                            editor.apply_thumbnail_result(&thumb_id, frame);
+                            cx.notify();
+                        })
+                        .ok();
+                }
+            }
+
+            // Waveform peaks for timeline strips (audio-bearing media only).
+            if probed.as_ref().is_some_and(|info| info.has_audio) {
+                let wave_path = path.clone();
+                let duration =
+                    probed
+                        .as_ref()
+                        .and_then(|info| (info.duration_ticks > 0).then_some(info.duration_ticks));
+                let waveform = cx.background_executor().spawn(async move {
+                    let bins = vicut_media::MediaBinaries::discover()
+                        .map_err(|error| error.to_string())?;
+                    vicut_media::waveform_peaks(
+                        &bins,
+                        &wave_path,
+                        crate::media::WAVEFORM_BUCKETS,
+                        duration,
+                    )
+                    .map_err(|error| error.to_string())
+                });
+                if let Ok(peaks) = waveform.await {
+                    let wave_id = asset_id.clone();
+                    editor
+                        .update(&mut cx, |editor, cx| {
+                            editor.apply_waveform_result(&wave_id, peaks);
+                            cx.notify();
+                        })
+                        .ok();
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Relink flow: native single-file picker → [`EditorState::relink_asset`],
+/// then background hydration (probe/thumbnail/waveform) for the reconnected
+/// asset. Failures land on the status line (never silent).
+pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &mut App) {
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Relink media file".into()),
+    });
+    cx.spawn(async move |mut cx| {
+        let Ok(Ok(Some(paths))) = receiver.await else {
+            return;
+        };
+        let Some(path) = paths.into_iter().next() else {
+            return;
+        };
+        let outcome = editor
+            .update(&mut cx, |editor, cx| {
+                let result = editor.relink_asset(&asset_id, path);
+                let asset = match &result {
+                    Ok(()) => editor.assets.iter().find(|a| a.id == asset_id).cloned(),
+                    Err(_) => None,
+                };
+                cx.notify();
+                (result, asset)
+            })
+            .ok();
+        let Some((result, asset)) = outcome else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                if let Some(asset) = asset {
+                    hydrate_assets(editor.clone(), &mut cx, vec![asset]);
+                }
+            }
+            Err(message) => {
+                editor
+                    .update(&mut cx, |editor, cx| {
+                        editor.status = message;
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        }
     })
     .detach();
 }
@@ -236,6 +466,43 @@ pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
     .detach();
 }
 
+/// Ensure a chosen export path ends in `.mp4`.
+pub fn ensure_mp4_extension(path: PathBuf) -> PathBuf {
+    let has_mp4 = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"));
+    if has_mp4 {
+        path
+    } else {
+        path.with_extension("mp4")
+    }
+}
+
+/// MP4 export flow: ask where to write, then hand off to
+/// [`EditorState::start_mp4_export`] which encodes on a background thread.
+pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    let state = editor.read(cx);
+    let suggested = suggested_export_name(&state.project.name, "mp4");
+    let dir = default_dir(state.file_path.as_deref());
+    drop(state);
+    let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
+    cx.spawn(async move |mut cx| {
+        let Ok(Ok(Some(path))) = receiver.await else {
+            return;
+        };
+        let path = ensure_mp4_extension(path);
+        editor
+            .update(&mut cx, |editor, cx| {
+                if let Err(message) = editor.start_mp4_export(&path, cx) {
+                    editor.status = message;
+                }
+                cx.notify();
+            })
+            .ok();
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +530,12 @@ mod tests {
             ensure_project_extension(PathBuf::from("cut.vicut")),
             PathBuf::from("cut.vicut")
         );
+    }
+
+    #[test]
+    fn dirty_guard_blocks_open_and_close() {
+        assert!(dirty_blocks_open(true));
+        assert!(!dirty_blocks_open(false));
     }
 
     #[test]

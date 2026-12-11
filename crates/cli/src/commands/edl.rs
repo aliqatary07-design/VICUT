@@ -1,7 +1,7 @@
-use anyhow::{Result, Context};
+use crate::load_project;
+use crate::render::{build_render_plan, render_plan_to_edl};
+use anyhow::{Context, Result};
 use std::path::Path;
-use vicut_core::Project;
-use crate::{load_project, render_plan::build_render_plan, render_plan::render_plan_to_edl};
 
 pub fn edl(file: &Path, output: Option<&Path>) -> Result<()> {
     let loaded = load_project(file)?;

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   'apps/desktop',
   'crates/core',
+  'crates/media',
   'crates/cli',
   'crates/plugin',
 ]

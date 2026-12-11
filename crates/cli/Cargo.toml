@@ -11,11 +11,11 @@ path = "src/main.rs"
 
 [dependencies]
 vicut-core = { path = "../core" }
-clap = { version = "4", features = ["derive", "env"] }
+vicut-media = { path = "../media" }
+# default-features off + no "color": clap's color support pulls anstream ->
+# windows-sys, which needs MinGW dlltool.exe to link on Windows. Everything
+# else (help/usage/errors/suggestions) is kept.
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-tempfile = "3"
-
-[dev-dependencies]
-tempfile = "3"

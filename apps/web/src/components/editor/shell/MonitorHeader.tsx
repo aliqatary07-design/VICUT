@@ -82,12 +82,11 @@ export function MonitorHeader({
               <TooltipTrigger
                 render={
                   <IconButton
+                    icon={MonitorPlay}
                     label="Set 4:3 (1440×1080)"
                     size="icon-xs"
                     onClick={() => onSetAspect(1440, 1080)}
-                  >
-                    📺
-                  </IconButton>
+                  />
                 }
               />
               <TooltipContent side="bottom" sideOffset={6}>4:3 (1440×1080)</TooltipContent>

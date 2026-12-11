@@ -6,14 +6,16 @@
 //!   same value as the web's `STILL_HOLD_TICKS`),
 //! - video goes to picture lanes, audio to audio lanes.
 //!
-//! What the desktop does NOT do yet: decode/probe bytes (duration, width,
-//! height, fps stay unknown until the media crate grows a decoder). Clips
-//! placed from A/V assets therefore default to the still hold and can be
-//! trimmed to the real duration once probing lands. The limitation is
-//! surfaced in the UI, never silent.
+//! A/V durations, dimensions, and fps are probed asynchronously after
+//! import via `vicut-media` (ffprobe, with an ffmpeg-stderr fallback);
+//! only stills keep the 5s hold. Probe failures keep the hold and are
+//! surfaced in the UI status, never silent.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::RenderImage;
 
 /// Ticks per second — must match `vicut_core::time::TICKS_PER_SECOND`.
 pub const TICKS_PER_SECOND: i64 = 120_000;
@@ -21,6 +23,12 @@ pub const TICKS_PER_SECOND: i64 = 120_000;
 /// Default hold for stills placed on the timeline (5s editorial policy).
 /// Same value as the web's `STILL_HOLD_TICKS`.
 pub const STILL_HOLD_TICKS: i64 = 600_000;
+
+/// Pixel width cap for bin thumbnails (aspect preserved, never upscaled).
+pub const THUMBNAIL_MAX_WIDTH: u32 = 160;
+
+/// Peak buckets decoded per asset for timeline waveform strips.
+pub const WAVEFORM_BUCKETS: usize = 64;
 
 /// Kind of an imported file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,6 +48,17 @@ impl MediaKind {
         }
     }
 
+    /// Inverse of [`Self::as_str`] (persisted asset records store the name).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "video" => Some(Self::Video),
+            "image" => Some(Self::Image),
+            "audio" => Some(Self::Audio),
+            _ => None,
+        }
+    }
+
     /// Picture lanes (`main`/`overlay`) take video + stills; audio takes audio.
     #[must_use]
     pub fn preferred_lane(self) -> &'static str {
@@ -52,10 +71,12 @@ impl MediaKind {
 
 /// One imported file in the session bin.
 ///
-/// Assets are session-local (like the web bin): the project file stores
-/// clips with `assetId` references, never bytes. `path` is the absolute
-/// source path for relinking.
-#[derive(Clone, Debug, PartialEq)]
+/// The bin persists with the project file (see [`AssetRecord`]): clips keep
+/// referring to asset ids, and `path` is the absolute source path so a
+/// reopened project reconnects immediately. `missing` is set when the file
+/// is not found on disk (on open, or after a failed relink target check);
+/// the Browser panel offers a relink flow for those.
+#[derive(Clone, PartialEq)]
 pub struct DesktopAsset {
     pub id: String,
     pub name: String,
@@ -63,8 +84,55 @@ pub struct DesktopAsset {
     pub mime_type: String,
     pub size_bytes: u64,
     pub path: PathBuf,
-    /// Probed media duration in ticks; 0 = unknown (decoder not wired yet).
+    /// Probed media duration in ticks; 0 = unknown (not yet probed, or a
+    /// still image — placement uses [`Self::placement_duration`] fallback).
     pub duration_ticks: i64,
+    /// Probed pixel width (video only; `None` until probed).
+    pub width: Option<u32>,
+    /// Probed pixel height (video only; `None` until probed).
+    pub height: Option<u32>,
+    /// Probed frame-rate numerator (video only).
+    pub fps_num: Option<u32>,
+    /// Probed frame-rate denominator (video only).
+    pub fps_den: Option<u32>,
+    /// Probe found a video stream.
+    pub has_video: bool,
+    /// Probe found an audio stream.
+    pub has_audio: bool,
+    /// Decoded bin thumbnail (video frames + stills), generated asynchronously
+    /// after probe. `None` while loading / on decode failure (fallback badge).
+    pub thumbnail: Option<Arc<RenderImage>>,
+    /// Peak buckets in `0.0..=1.0` for timeline waveform strips (audio-bearing
+    /// assets only). `None` until decoded.
+    pub waveform: Option<Vec<f32>>,
+    /// True when the source file could not be found on disk (checked on
+    /// project open). Preview reports Missing; MP4 export refuses loudly.
+    pub missing: bool,
+}
+
+// Manual `Debug`: `RenderImage` has no `Debug` impl, so the derive cannot be
+// used with the thumbnail field present.
+impl std::fmt::Debug for DesktopAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopAsset")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("mime_type", &self.mime_type)
+            .field("size_bytes", &self.size_bytes)
+            .field("path", &self.path)
+            .field("duration_ticks", &self.duration_ticks)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps_num", &self.fps_num)
+            .field("fps_den", &self.fps_den)
+            .field("has_video", &self.has_video)
+            .field("has_audio", &self.has_audio)
+            .field("thumbnail", &self.thumbnail.as_ref().map(|_| "<image>"))
+            .field("waveform", &self.waveform)
+            .field("missing", &self.missing)
+            .finish()
+    }
 }
 
 impl DesktopAsset {
@@ -78,6 +146,82 @@ impl DesktopAsset {
             MediaKind::Video | MediaKind::Audio => STILL_HOLD_TICKS,
         }
     }
+
+    /// Record a successful [`vicut_media::probe_media`] result. Duration is
+    /// replaced only when the probe measured one; stills keep `0` (their
+    /// placement falls back to the hold).
+    pub fn apply_probe(&mut self, info: &vicut_media::MediaInfo) {
+        if info.duration_ticks > 0 {
+            self.duration_ticks = info.duration_ticks;
+        }
+        if info.width > 0 {
+            self.width = Some(info.width);
+        }
+        if info.height > 0 {
+            self.height = Some(info.height);
+        }
+        if info.fps_num > 0 {
+            self.fps_num = Some(info.fps_num);
+            self.fps_den = Some(info.fps_den.max(1));
+        }
+        self.has_video = info.has_video;
+        self.has_audio = info.has_audio;
+    }
+
+    /// Snapshot this asset as its persisted record (written into the
+    /// `.vicut` envelope's `desktopAssets` array on save).
+    #[must_use]
+    pub fn record(&self) -> AssetRecord {
+        AssetRecord {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            mime_type: self.mime_type.clone(),
+            size_bytes: self.size_bytes,
+            path: self.path.clone(),
+            duration_ticks: self.duration_ticks,
+        }
+    }
+
+    /// Rebuild a session asset from its persisted record. Probe-derived
+    /// fields start empty (background hydration re-measures them) and
+    /// `missing` reflects whether the file exists right now.
+    #[must_use]
+    pub fn from_record(record: AssetRecord) -> Self {
+        let missing = !record.path.exists();
+        Self {
+            id: record.id,
+            name: record.name,
+            kind: record.kind,
+            mime_type: record.mime_type,
+            size_bytes: record.size_bytes,
+            path: record.path,
+            duration_ticks: record.duration_ticks,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing,
+        }
+    }
+}
+
+/// The persisted form of a [`DesktopAsset`]: plain metadata only (no decoded
+/// thumbnail/waveform — those regenerate on open). Stored under the
+/// envelope's `desktopAssets` key; web files without it open with an empty bin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: MediaKind,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub path: PathBuf,
+    pub duration_ticks: i64,
 }
 
 /// A file the importer refused, with the reason.
@@ -209,8 +353,17 @@ fn import_one(path: &Path, taken: &HashSet<String>) -> Result<DesktopAsset, Stri
         mime_type: mime.to_string(),
         size_bytes: metadata.len(),
         path: path.to_path_buf(),
-        // No decoder yet: durations probe later (see module docs).
+        // Probed asynchronously after import (see `dialogs`); 0 = unknown.
         duration_ticks: 0,
+        width: None,
+        height: None,
+        fps_num: None,
+        fps_den: None,
+        has_video: false,
+        has_audio: false,
+        thumbnail: None,
+        waveform: None,
+        missing: false,
     })
 }
 
@@ -251,6 +404,15 @@ mod tests {
             size_bytes: 10,
             path: PathBuf::from("a.png"),
             duration_ticks: 0,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: false,
         };
         assert_eq!(asset.placement_duration(), STILL_HOLD_TICKS);
     }

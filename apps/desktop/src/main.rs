@@ -4,6 +4,7 @@ use gpui::{
 };
 
 mod actions;
+mod audio;
 mod components;
 mod dialogs;
 mod editor;
@@ -30,6 +31,9 @@ fn with_editor(cx: &mut App, mut f: impl FnMut(&mut EditorState)) {
     let editor = cx.global::<ActiveEditor>().0.clone();
     editor.update(cx, |editor, cx| {
         f(editor);
+        // Transport actions that moved the playhead while playing restart
+        // the live mix from the new position (no-op when paused).
+        editor.after_playhead_move(cx);
         cx.notify();
     });
 }
@@ -71,6 +75,8 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Export EDL…", ExportEdl),
                     MenuItem::action("Export Render Plan…", ExportPlanJson),
+                    MenuItem::action("Export MP4…", ExportMp4),
+                    MenuItem::action("Cancel MP4 Export", CancelExport),
                 ],
             },
             Menu {
@@ -106,22 +112,30 @@ fn main() {
             },
         ]);
 
+        // `secondary-` is cmd on macOS and ctrl on Windows/Linux
+        // (GPUI keystroke parsing), so shortcuts work on every platform.
         cx.bind_keys([
-            KeyBinding::new("cmd-o", OpenProject, None),
-            KeyBinding::new("cmd-s", SaveProject, None),
-            KeyBinding::new("cmd-shift-s", SaveProjectAs, None),
-            KeyBinding::new("cmd-i", ImportMedia, None),
-            KeyBinding::new("cmd-e", ExportEdl, None),
-            KeyBinding::new("cmd-shift-e", ExportPlanJson, None),
+            KeyBinding::new("secondary-o", OpenProject, None),
+            KeyBinding::new("secondary-s", SaveProject, None),
+            KeyBinding::new("secondary-shift-s", SaveProjectAs, None),
+            KeyBinding::new("secondary-i", ImportMedia, None),
+            KeyBinding::new("secondary-e", ExportEdl, None),
+            KeyBinding::new("secondary-shift-e", ExportPlanJson, None),
             KeyBinding::new("space", PlayPause, None),
-            KeyBinding::new("cmd-z", Undo, None),
-            KeyBinding::new("cmd-shift-z", Redo, None),
+            KeyBinding::new("secondary-z", Undo, None),
+            KeyBinding::new("secondary-shift-z", Redo, None),
             KeyBinding::new("s", SplitAtPlayhead, None),
+            KeyBinding::new("secondary-b", SplitAtPlayhead, None),
             KeyBinding::new("delete", DeleteSelected, None),
+            KeyBinding::new("backspace", DeleteSelected, None),
             KeyBinding::new("up", PrevEdit, None),
             KeyBinding::new("down", NextEdit, None),
             KeyBinding::new("left", StepBack, None),
             KeyBinding::new("right", StepForward, None),
+            KeyBinding::new("shift-left", SeekBackSecond, None),
+            KeyBinding::new("shift-right", SeekForwardSecond, None),
+            KeyBinding::new("secondary-=", ZoomIn, None),
+            KeyBinding::new("secondary--", ZoomOut, None),
             KeyBinding::new("home", SeekStart, None),
             KeyBinding::new("end", SeekEnd, None),
             KeyBinding::new("m", AddMarker, None),
@@ -142,26 +156,47 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    cx.observe_window_appearance(window, |_, window, _| window.refresh())
+                    window
+                        .observe_window_appearance(|window, _cx| window.refresh())
                         .detach();
+                    // Veto closing while unsaved changes would be lost.
+                    let close_editor = editor.clone();
+                    window.on_window_should_close(cx, move |_window, cx| {
+                        let dirty = close_editor.read(cx).dirty;
+                        if dirty {
+                            close_editor.update(cx, |editor, cx| {
+                                editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                                cx.notify();
+                            });
+                        }
+                        !dirty
+                    });
                     cx.new(|cx| Shell::new(editor.clone(), cx))
                 },
             )
             .expect("failed to open main window");
 
-        // Transport ticker: drive playhead advance while playing. ~30fps.
+        // Transport ticker: advance the playhead by real elapsed time
+        // (~30fps wakeups), stopping cleanly at the project end via
+        // `advance`, and exit the loop if the editor entity is dropped.
         cx.spawn(async move |mut cx| {
+            let mut last = std::time::Instant::now();
             loop {
                 gpui::Timer::after(std::time::Duration::from_millis(33)).await;
-                if let Some(()) = editor
-                    .update(&mut cx, |editor, cx| {
-                        if editor.playing {
-                            editor.advance(4_000);
-                            cx.notify();
-                        }
-                    })
-                    .ok()
-                {}
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(last);
+                last = now;
+                let dt_ticks = (elapsed.as_secs_f64() * 120_000.0).round() as i64;
+                let updated = editor.update(&mut cx, |editor, cx| {
+                    if editor.playing {
+                        editor.advance(dt_ticks);
+                        editor.request_preview_decode(cx);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -196,6 +231,11 @@ fn register_action_handlers(cx: &mut App) {
         let editor = cx.global::<ActiveEditor>().0.clone();
         dialogs::export_dialog(editor, "plan", cx);
     });
+    cx.on_action::<ExportMp4>(|_, cx| {
+        let editor = cx.global::<ActiveEditor>().0.clone();
+        dialogs::export_mp4_dialog(editor, cx);
+    });
+    cx.on_action::<CancelExport>(|_, cx| with_editor(cx, |e| e.cancel_export()));
     cx.on_action::<PlayPause>(|_, cx| with_editor(cx, |e| e.toggle_play()));
     cx.on_action::<Stop>(|_, cx| with_editor(cx, |e| e.stop()));
     cx.on_action::<SplitAtPlayhead>(|_, cx| {
@@ -226,6 +266,8 @@ fn register_action_handlers(cx: &mut App) {
     cx.on_action::<SeekEnd>(|_, cx| with_editor(cx, |e| e.seek_to_end()));
     cx.on_action::<StepBack>(|_, cx| with_editor(cx, |e| e.step_frames(-1)));
     cx.on_action::<StepForward>(|_, cx| with_editor(cx, |e| e.step_frames(1)));
+    cx.on_action::<SeekBackSecond>(|_, cx| with_editor(cx, |e| e.seek_by_seconds(-1)));
+    cx.on_action::<SeekForwardSecond>(|_, cx| with_editor(cx, |e| e.seek_by_seconds(1)));
     cx.on_action::<PrevEdit>(|_, cx| with_editor(cx, |e| e.go_to_prev_edit()));
     cx.on_action::<NextEdit>(|_, cx| with_editor(cx, |e| e.go_to_next_edit()));
     cx.on_action::<AddMarker>(|_, cx| with_editor(cx, |e| e.add_marker_at_playhead(None)));

@@ -250,6 +250,20 @@ pub fn validate_effect(effect: &Effect) -> bool {
             }
         }
     }
+    // Data-driven grades are bypassed at amount 0; above 0 the grade data
+    // IS the effect, so it must be present (validity checked above).
+    if effect.amount != 0.0 {
+        let params = effect.params.as_ref();
+        let has_data = match effect.effect_type {
+            EffectType::Curves => params.and_then(|p| p.curve.as_ref()).is_some(),
+            EffectType::Wheels => params.and_then(|p| p.wheels.as_ref()).is_some(),
+            EffectType::Lut => params.is_some_and(|p| p.lut_preset.is_some() || p.lut.is_some()),
+            _ => true,
+        };
+        if !has_data {
+            return false;
+        }
+    }
     true
 }
 

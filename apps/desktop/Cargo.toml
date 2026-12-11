@@ -12,4 +12,12 @@ path = "src/main.rs"
 [dependencies]
 gpui = { workspace = true }
 vicut-core = { path = "../../crates/core" }
+vicut-media = { path = "../../crates/media" }
+image = { version = "0.25", default-features = false }
 serde_json = "1"
+# Playback only: vicut-media decodes via ffmpeg, so rodio needs no symphonia
+# mp3/vorbis/flac decoders. In rodio 0.20 the cpal backend is unconditional
+# (not a feature) and decoders are the optional features — so
+# default-features=false yields OutputStream/Sink/SamplesBuffer with no
+# symphonia decoder stack.
+rodio = { version = "0.20", default-features = false }

@@ -1,10 +1,11 @@
 //! Media-bin panel: import files, place them on the timeline, remove them.
 //!
-//! The bin is session state (like the web `bin` slice): clips keep referring
-//! to asset ids, so removing an asset leaves a loud Missing link instead of
-//! silently retiming anything.
+//! The bin persists with the project file (see `desktopAssets` in
+//! `project_file`): clips keep referring to asset ids, so removing an asset
+//! — or a file going missing on disk — leaves a loud Missing link (relink
+//! flow) instead of silently retiming anything.
 
-use gpui::{Context, Entity, Subscription, Window, div, prelude::*};
+use gpui::{Context, Entity, ObjectFit, Subscription, Window, div, img, prelude::*, px};
 
 use crate::components::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Label};
 use crate::dialogs;
@@ -42,6 +43,24 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Probe-aware metadata line: mime · size · WxH · fps · duration (fields
+/// appear only once the background probe has measured them).
+fn asset_meta(asset: &crate::media::DesktopAsset) -> String {
+    let mut parts = vec![asset.mime_type.clone(), format_bytes(asset.size_bytes)];
+    if let (Some(width), Some(height)) = (asset.width, asset.height) {
+        parts.push(format!("{width}×{height}"));
+        if let (Some(num), Some(den)) = (asset.fps_num, asset.fps_den)
+            && den > 0
+        {
+            parts.push(format!("{:.2} fps", f64::from(num) / f64::from(den)));
+        }
+    }
+    if asset.duration_ticks > 0 {
+        parts.push(format!("{:.1}s", asset.duration_ticks as f64 / 120_000.0));
+    }
+    parts.join(" · ")
+}
+
 fn kind_badge(kind: MediaKind) -> Badge {
     match kind {
         MediaKind::Video => Badge::new("video"),
@@ -77,60 +96,91 @@ impl Render for Browser {
             let place_id = asset.id.clone();
             let editor = self.editor.clone();
             let remove_editor = self.editor.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(window.theme().radius)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.card)
-                    .child(kind_badge(asset.kind))
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(window.theme().radius)
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.card)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(48.0))
+                        .h(px(28.0))
+                        .rounded(window.theme().radius)
+                        .overflow_hidden()
+                        .bg(colors.muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(match &asset.thumbnail {
+                            Some(image) => img(image.clone())
+                                .object_fit(ObjectFit::Cover)
+                                .w_full()
+                                .h_full()
+                                .into_any_element(),
+                            // Fallback badge while the thumbnail decodes
+                            // (and permanently for audio-only assets).
+                            None => kind_badge(asset.kind).into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(Label::new(asset.name.clone()))
+                        .child(Label::new(asset_meta(asset)).muted()),
+                );
+            if asset.missing {
+                let relink_editor = self.editor.clone();
+                let relink_id = asset.id.clone();
+                row = row
+                    .child(Badge::new("Missing").variant(BadgeVariant::Destructive))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(Label::new(asset.name.clone()))
-                            .child(
-                                Label::new(format!(
-                                    "{} · {}",
-                                    asset.mime_type,
-                                    format_bytes(asset.size_bytes)
-                                ))
-                                .muted(),
-                            ),
-                    )
-                    .child(
-                        Button::new(("browser-place", index), "Place")
+                        Button::new(("browser-relink", index), "Relink…")
                             .size(ButtonSize::Small)
                             .on_click(move |_, _, cx| {
-                                let id = place_id.clone();
-                                editor.update(cx, |editor, cx| {
-                                    if let Err(message) = editor.add_clip_for_asset(&id) {
-                                        editor.status = message;
-                                    }
-                                    cx.notify();
-                                });
+                                dialogs::relink_asset_dialog(
+                                    relink_editor.clone(),
+                                    relink_id.clone(),
+                                    cx,
+                                );
                             }),
-                    )
-                    .child(
-                        Button::new(("browser-remove", index), "✕")
-                            .size(ButtonSize::Small)
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(move |_, _, cx| {
-                                let id = asset_id.clone();
-                                remove_editor.update(cx, |editor, cx| {
-                                    editor.remove_asset(&id);
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-            );
+                    );
+            }
+            row = row
+                .child(
+                    Button::new(("browser-place", index), "Place")
+                        .size(ButtonSize::Small)
+                        .on_click(move |_, _, cx| {
+                            let id = place_id.clone();
+                            editor.update(cx, |editor, cx| {
+                                if let Err(message) = editor.add_clip_for_asset(&id) {
+                                    editor.status = message;
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new(("browser-remove", index), "✕")
+                        .size(ButtonSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            let id = asset_id.clone();
+                            remove_editor.update(cx, |editor, cx| {
+                                editor.remove_asset(&id);
+                                cx.notify();
+                            });
+                        }),
+                );
+            list = list.child(row);
         }
 
         let import_editor = self.editor.clone();

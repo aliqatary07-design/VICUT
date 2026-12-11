@@ -13,17 +13,54 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use gpui::{AppContext, Context, RenderImage};
+use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
+use vicut_media::{
+    AudioCache, AudioMixSegment, DecodedAudio, FfmpegFrameSource, FrameCache, FrameKey,
+    FrameSource, MediaBinaries, MediaInfo, decode_audio_pcm, mix_audio_window,
+};
 
+use crate::audio::DesktopAudioEngine;
 use crate::media::{self, DesktopAsset, ImportFailure, MediaKind};
-use crate::preview_model::{PreviewFrame, compose_preview};
+use crate::preview_model::{LayerStatus, PreviewFrame, compose_preview};
 use crate::project_file::{self, DocExtras, LoadedProject, ProjectFileError};
 use crate::render_plan::{RenderPlan, build_render_plan, render_plan_to_edl, render_plan_to_json};
 use crate::timeline_state::{TimelineState, project_duration_ticks};
 
 /// Undo depth (matches the web history cap policy of "plenty, not infinite").
 const HISTORY_CAP: usize = 100;
+
+/// Preview decode width cap (960px keeps scrubbing snappy; the monitor
+/// letterboxes via `ObjectFit::Contain`).
+const PREVIEW_MAX_WIDTH: u32 = 960;
+
+/// Live playback mix rate (matches the MP4 export default sample rate).
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+
+/// Byte budget for decoded-audio caching (~5.5 minutes of stereo f32 at
+/// 48 kHz), so scrubbing/replaying rarely re-decodes.
+const AUDIO_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// How far ahead of the playhead each live mix is rendered (120 seconds in
+/// ticks at 120_000 ticks/second).
+const AUDIO_LOOKAHEAD_TICKS: i64 = 120 * 120_000;
+
+/// Live MP4 export handle: cancellation flag, progress atomics, and the
+/// finished result, shared between the export thread, the UI poller, and
+/// the cancel action.
+struct ExportState {
+    cancel: Arc<AtomicBool>,
+    processed_ticks: Arc<AtomicI64>,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<(), String>>>>,
+    total_ticks: i64,
+    output_path: PathBuf,
+}
 
 /// The whole editable session: document + bin + transport + history.
 pub struct EditorState {
@@ -35,6 +72,34 @@ pub struct EditorState {
     pub file_path: Option<PathBuf>,
     pub dirty: bool,
     pub status: String,
+    /// Revision counter bumped on every project/asset mutation; keys the
+    /// decoded preview frame so stale decodes can be discarded.
+    pub rev: u64,
+    /// Last decoded preview frame: (playhead tick, rev, GPU image).
+    pub preview_image: Option<(i64, u64, Arc<RenderImage>)>,
+    /// Canvas size of the last composited preview frame (for the HUD).
+    pub preview_canvas_size: (u32, u32),
+    /// Previous preview image awaiting `drop_image` on the next frame
+    /// (keeps sprite-atlas entries from leaking).
+    pub prev_frame_to_drop: Option<Arc<RenderImage>>,
+    pub preview_decode_pending: bool,
+    /// Lazily created decode source (FFmpeg discovery happens on first use).
+    preview_source: Option<Arc<Mutex<FfmpegFrameSource>>>,
+    preview_cache: Arc<Mutex<FrameCache>>,
+    pub export_state: Option<ExportState>,
+    /// Live audio output (rodio/cpal); a graceful no-op with no device.
+    pub audio_engine: DesktopAudioEngine,
+    /// Decoded-PCM memo shared with background mix tasks.
+    pub audio_cache: Arc<Mutex<AudioCache>>,
+    /// Playback generation: bumped on every stop/restart so mixes decoded
+    /// for a stale playhead are discarded instead of playing late.
+    pub audio_gen: u64,
+    /// Playhead tick the current/last mix was rendered from.
+    last_audio_tick: i64,
+    /// Document snapshot at the last save/open. `dirty` is recomputed
+    /// against it on undo/redo, so returning to the saved state clears the
+    /// unsaved dot instead of leaving it stuck on.
+    saved_snapshot: Option<(Project, DocExtras)>,
     past: Vec<(Project, DocExtras)>,
     future: Vec<(Project, DocExtras)>,
     id_counter: u64,
@@ -53,6 +118,7 @@ impl EditorState {
             "main-track",
         )
         .expect("demo project constants are valid");
+        let saved_snapshot = Some((project.clone(), DocExtras::default()));
         Self {
             project,
             extras: DocExtras::default(),
@@ -62,6 +128,19 @@ impl EditorState {
             file_path: None,
             dirty: false,
             status: "Ready — open a .vicut project or import media.".to_string(),
+            rev: 0,
+            preview_image: None,
+            preview_canvas_size: (0, 0),
+            prev_frame_to_drop: None,
+            preview_decode_pending: false,
+            preview_source: None,
+            preview_cache: Arc::new(Mutex::new(FrameCache::new(32))),
+            export_state: None,
+            audio_engine: DesktopAudioEngine::new(),
+            audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
+            audio_gen: 0,
+            last_audio_tick: i64::MIN,
+            saved_snapshot,
             past: Vec::new(),
             future: Vec::new(),
             id_counter: 1,
@@ -117,12 +196,43 @@ impl EditorState {
 
     // -- history ------------------------------------------------------------
 
-    fn checkpoint(&mut self) {
+    fn bump_rev(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Recompute `dirty` against the last saved/opened snapshot. Used by
+    /// undo/redo so walking back to the saved state clears the unsaved dot.
+    fn refresh_dirty(&mut self) {
+        self.dirty = match &self.saved_snapshot {
+            Some((project, extras)) => !(self.project == *project && self.extras == *extras),
+            None => true,
+        };
+    }
+
+    /// Journal the current state before an edit and clear the redo stack.
+    /// Returns the cleared redo stack so a failed edit can restore it via
+    /// [`Self::rollback`] — a failed edit must never wipe redo history.
+    fn checkpoint(&mut self) -> Vec<(Project, DocExtras)> {
+        // Any journaled edit while playing stops the live mix (the timeline
+        // it was rendered from no longer exists).
+        if self.playing {
+            self.stop_audio_playback();
+        }
+        let saved_future = std::mem::take(&mut self.future);
         self.past.push((self.project.clone(), self.extras.clone()));
         if self.past.len() > HISTORY_CAP {
             self.past.remove(0);
         }
-        self.future.clear();
+        self.bump_rev();
+        saved_future
+    }
+
+    /// Undo a [`Self::checkpoint`] whose edit failed: pop the journal entry
+    /// AND restore the redo stack the checkpoint cleared.
+    fn rollback(&mut self, saved_future: Vec<(Project, DocExtras)>) {
+        self.past.pop();
+        self.future = saved_future;
+        self.bump_rev();
     }
 
     #[must_use]
@@ -145,7 +255,8 @@ impl EditorState {
         self.project = project;
         self.extras = extras;
         self.timeline.clear_selection();
-        self.dirty = true;
+        self.refresh_dirty();
+        self.bump_rev();
         self.status = "Undone.".to_string();
         true
     }
@@ -159,7 +270,8 @@ impl EditorState {
         self.project = project;
         self.extras = extras;
         self.timeline.clear_selection();
-        self.dirty = true;
+        self.refresh_dirty();
+        self.bump_rev();
         self.status = "Redone.".to_string();
         true
     }
@@ -168,13 +280,25 @@ impl EditorState {
 
     /// Replace the session with a parsed project file.
     pub fn open_json(&mut self, text: &str, path: Option<PathBuf>) -> Result<(), ProjectFileError> {
-        let LoadedProject { project, extras } = project_file::load_json(text)?;
+        let LoadedProject {
+            project,
+            extras,
+            assets,
+        } = project_file::load_json(text)?;
         self.project = project;
         self.extras = extras;
-        // Bins never mix across projects (same rule as the web store): the
-        // old session assets are gone; clips referencing them report Missing
-        // until their files are reimported.
-        self.assets.clear();
+        // Restore the persisted media bin (empty for web-written files).
+        // `missing` was computed against disk at load; the open dialog
+        // triggers background probe/thumbnail/waveform hydration for the
+        // assets that are present.
+        self.assets = assets;
+        self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
+        if let Some(old) = self.preview_image.take() {
+            self.prev_frame_to_drop = Some(old.2);
+        }
+        self.preview_decode_pending = false;
+        self.stop_audio_playback();
+        self.bump_rev();
         self.timeline = TimelineState::default();
         self.playing = false;
         self.past.clear();
@@ -194,13 +318,36 @@ impl EditorState {
 
     #[must_use]
     pub fn to_json(&self) -> String {
-        project_file::save_json(&self.project, &self.extras)
+        let records: Vec<media::AssetRecord> = self.assets.iter().map(|a| a.record()).collect();
+        project_file::save_json_with_assets(&self.project, &self.extras, &records)
     }
 
     pub fn save_file(&mut self, path: &Path) -> Result<(), String> {
+        // Refuse to persist an invalid project; saving it would make the
+        // on-disk file unloadable. The destination is untouched on error.
+        if let Err(err) = self.project.validate() {
+            return Err(format!(
+                "cannot save invalid project {}: {}",
+                path.display(),
+                Self::validation_message(err)
+            ));
+        }
         let text = self.to_json();
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        // Atomic save: write a temp file in the same directory, then
+        // rename over the destination. A crash/disk-full mid-write can
+        // never truncate the previous good file.
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| format!("cannot write {}: missing file name", path.display()))?;
+        let tmp_path = path.with_file_name(format!(".{}.tmp", file_name.to_string_lossy()));
+        std::fs::write(&tmp_path, &text)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("cannot write {}: {e}", path.display()));
+        }
         self.file_path = Some(path.to_path_buf());
+        self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
         self.dirty = false;
         self.status = format!("Saved {}.", path.display());
         Ok(())
@@ -215,6 +362,7 @@ impl EditorState {
         let count = assets.len();
         self.assets.extend(assets.clone());
         if count > 0 {
+            self.bump_rev();
             self.status = format!("Imported {count} file(s).");
         }
         if !failures.is_empty() {
@@ -224,13 +372,193 @@ impl EditorState {
     }
 
     pub fn remove_asset(&mut self, asset_id: &str) -> bool {
+        let removed_path = self
+            .assets
+            .iter()
+            .find(|a| a.id == asset_id)
+            .map(|a| a.path.clone());
         let before = self.assets.len();
         self.assets.retain(|a| a.id != asset_id);
         let removed = self.assets.len() != before;
         if removed {
+            if let Some(path) = &removed_path {
+                if let Ok(mut cache) = self.audio_cache.lock() {
+                    cache.invalidate_path(path);
+                }
+            }
+            if self.playing {
+                self.stop_audio_playback();
+            }
+            self.bump_rev();
             self.status = format!("Removed asset {asset_id} (clips keep a Missing link).");
         }
         removed
+    }
+
+    /// Point a (missing) asset at a new file on disk. Clips reference assets
+    /// by id, so every clip using this asset reconnects immediately:
+    /// `missing` clears, stale decode-cache entries under the old path are
+    /// invalidated, and `rev` bumps so the preview composite re-keys. The
+    /// relink dialog re-runs probe/thumbnail/waveform hydration afterwards.
+    pub fn relink_asset(&mut self, asset_id: &str, new_path: PathBuf) -> Result<(), String> {
+        let (kind, mime) = media::infer_kind(&new_path)?;
+        let metadata = std::fs::metadata(&new_path)
+            .map_err(|e| format!("cannot read {}: {e}", new_path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", new_path.display()));
+        }
+        let name = new_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("media")
+            .to_string();
+        let Some(asset) = self.assets.iter_mut().find(|a| a.id == asset_id) else {
+            return Err(format!("asset {asset_id} not found"));
+        };
+        let old_path = std::mem::replace(&mut asset.path, new_path.clone());
+        asset.name = name.clone();
+        asset.kind = kind;
+        asset.mime_type = mime.to_string();
+        asset.size_bytes = metadata.len();
+        asset.missing = false;
+        // Probe-derived state belonged to the old file; hydration re-fills it.
+        asset.duration_ticks = 0;
+        asset.width = None;
+        asset.height = None;
+        asset.fps_num = None;
+        asset.fps_den = None;
+        asset.has_video = false;
+        asset.has_audio = false;
+        asset.thumbnail = None;
+        asset.waveform = None;
+        if let Ok(mut cache) = self.preview_cache.lock() {
+            cache.invalidate_path(&old_path);
+        }
+        if let Ok(mut cache) = self.audio_cache.lock() {
+            cache.invalidate_path(&old_path);
+        }
+        if self.playing {
+            self.stop_audio_playback();
+        }
+        self.dirty = true;
+        self.bump_rev();
+        self.status = format!("Relinked {name} → {}.", new_path.display());
+        Ok(())
+    }
+
+    /// Append a new overlay (video) lane. Journaled (undoable).
+    pub fn add_overlay_track(&mut self) -> Result<String, String> {
+        self.add_track_of_kind(vicut_core::TrackKind::Overlay, "Video")
+    }
+
+    /// Append a new audio lane. Journaled (undoable).
+    pub fn add_audio_track(&mut self) -> Result<String, String> {
+        self.add_track_of_kind(vicut_core::TrackKind::Audio, "Audio")
+    }
+
+    fn add_track_of_kind(
+        &mut self,
+        kind: vicut_core::TrackKind,
+        label: &str,
+    ) -> Result<String, String> {
+        let id = self.next_id("track");
+        let count = match kind {
+            vicut_core::TrackKind::Overlay => self.project.tracks.overlay.len(),
+            vicut_core::TrackKind::Audio => self.project.tracks.audio.len(),
+            vicut_core::TrackKind::Main => 0,
+        };
+        let name = format!("{label} {}", count + 1);
+        let saved_future = self.checkpoint();
+        match self.project.add_track(id.clone(), kind, name) {
+            Ok(()) => {
+                self.dirty = true;
+                self.status = format!("Added {label} track {id}.");
+                Ok(id)
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Remove a lane and its clips. The main track is structural and refuses;
+    /// core also refuses locked lanes and drops the lane's transitions.
+    /// Selection entries pointing at removed clips are pruned, and the
+    /// track's sidecar extras go with it. Journaled (undoable).
+    pub fn remove_track(&mut self, track_id: &str) -> Result<(), String> {
+        if track_id == self.project.tracks.main.id {
+            return Err("the main track cannot be removed".to_string());
+        }
+        let removed_clip_ids: Vec<String> = self
+            .project
+            .tracks
+            .find_track(track_id)
+            .map(|track| track.clips.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        let saved_future = self.checkpoint();
+        match self.project.remove_track(track_id) {
+            Ok(()) => {
+                self.extras.drop_track(track_id);
+                self.timeline
+                    .selection
+                    .retain(|id| !removed_clip_ids.contains(id));
+                self.dirty = true;
+                self.status = format!("Removed track {track_id}.");
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Fold a background-probe result into the session asset table
+    /// (real duration/dimensions replace the import-time placeholders).
+    pub fn apply_probe_result(&mut self, asset_id: &str, info: &MediaInfo) -> bool {
+        let Some(asset) = self.assets.iter_mut().find(|a| a.id == asset_id) else {
+            return false;
+        };
+        asset.apply_probe(info);
+        self.bump_rev();
+        true
+    }
+
+    /// Convert one decoded BGRA frame into a GPUI `RenderImage`. GPUI stores
+    /// frames as BGRA internally, so the decoder's bytes pass through
+    /// unchanged (no channel swap).
+    fn decoded_to_image(frame: vicut_media::DecodedFrame) -> Option<Arc<RenderImage>> {
+        let buffer = ImageBuffer::from_raw(frame.width, frame.height, frame.bgra)?;
+        Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])))
+    }
+
+    /// Fold a background-decoded thumbnail into the asset table. Display-only
+    /// (bin preview): deliberately does NOT bump `rev`, which keys the
+    /// decoded preview composite on `(playhead, rev)` — thumbnails don't affect it.
+    pub fn apply_thumbnail_result(
+        &mut self,
+        asset_id: &str,
+        frame: vicut_media::DecodedFrame,
+    ) -> bool {
+        let Some(image) = Self::decoded_to_image(frame) else {
+            return false;
+        };
+        let Some(asset) = self.assets.iter_mut().find(|a| a.id == asset_id) else {
+            return false;
+        };
+        asset.thumbnail = Some(image);
+        true
+    }
+
+    /// Fold background-decoded waveform peaks into the asset table.
+    /// Display-only (timeline strips); no `rev` bump, see above.
+    pub fn apply_waveform_result(&mut self, asset_id: &str, peaks: Vec<f32>) -> bool {
+        let Some(asset) = self.assets.iter_mut().find(|a| a.id == asset_id) else {
+            return false;
+        };
+        asset.waveform = Some(peaks);
+        true
     }
 
     #[must_use]
@@ -261,53 +589,67 @@ impl EditorState {
                 .map(|t| t.id.clone())
                 .unwrap_or_default(),
         };
-        self.checkpoint();
-        let track_id = if track_id.is_empty() {
-            let id = self.next_id("track");
+        let saved_future = self.checkpoint();
+        // Both fallible steps run inside one outcome so any failure rolls
+        // the checkpoint back (past AND redo stack), never journaling a
+        // phantom entry for an edit that did not happen.
+        let outcome = (|| -> Result<String, String> {
+            let track_id = if track_id.is_empty() {
+                let id = self.next_id("track");
+                self.project
+                    .add_track(id.clone(), TrackKind::Audio, "Audio")
+                    .map_err(Self::validation_message)?;
+                id
+            } else {
+                track_id
+            };
+            let start = self
+                .project
+                .tracks
+                .find_track(&track_id)
+                .map(|t| t.duration().as_ticks())
+                .unwrap_or(0);
+            let clip_id = self.next_id("clip");
+            let clip = vicut_core::Clip {
+                id: clip_id.clone(),
+                track_id,
+                name: asset.name.clone(),
+                start: MediaTime::from_ticks(start),
+                duration: MediaTime::from_ticks(asset.placement_duration()),
+                source_in: MediaTime::ZERO,
+                speed: 1.0,
+                volume: 1.0,
+                fade_in: MediaTime::ZERO,
+                fade_out: MediaTime::ZERO,
+                asset_id: Some(asset.id.clone()),
+                keyframes: Vec::new(),
+                effects: Vec::new(),
+                transform: vicut_core::ClipTransform::default(),
+                time_map: vicut_core::ClipTimeMap::default(),
+                text: None,
+                compound: None,
+                adjustment: None,
+                tracking: None,
+                multicam: None,
+            };
+            // add_clip validates (overlap can only happen on corrupt lanes).
             self.project
-                .add_track(id.clone(), TrackKind::Audio, "Audio")
+                .add_clip(clip)
                 .map_err(Self::validation_message)?;
-            id
-        } else {
-            track_id
-        };
-        let start = self
-            .project
-            .tracks
-            .find_track(&track_id)
-            .map(|t| t.duration().as_ticks())
-            .unwrap_or(0);
-        let clip_id = self.next_id("clip");
-        let clip = vicut_core::Clip {
-            id: clip_id.clone(),
-            track_id: track_id.clone(),
-            name: asset.name.clone(),
-            start: MediaTime::from_ticks(start),
-            duration: MediaTime::from_ticks(asset.placement_duration()),
-            source_in: MediaTime::ZERO,
-            speed: 1.0,
-            volume: 1.0,
-            fade_in: MediaTime::ZERO,
-            fade_out: MediaTime::ZERO,
-            asset_id: Some(asset.id.clone()),
-            keyframes: Vec::new(),
-            effects: Vec::new(),
-            transform: vicut_core::ClipTransform::default(),
-            time_map: vicut_core::ClipTimeMap::default(),
-            text: None,
-            compound: None,
-            adjustment: None,
-            tracking: None,
-            multicam: None,
-        };
-        // add_clip validates (overlap can only happen on corrupt lanes).
-        self.project
-            .add_clip(clip)
-            .map_err(Self::validation_message)?;
-        self.timeline.select(&clip_id);
-        self.dirty = true;
-        self.status = format!("Placed {} on the timeline.", asset.name);
-        Ok(clip_id)
+            Ok(clip_id)
+        })();
+        match outcome {
+            Ok(clip_id) => {
+                self.timeline.select(&clip_id);
+                self.dirty = true;
+                self.status = format!("Placed {} on the timeline.", asset.name);
+                Ok(clip_id)
+            }
+            Err(message) => {
+                self.rollback(saved_future);
+                Err(message)
+            }
+        }
     }
 
     pub fn split_clip_at(
@@ -317,7 +659,7 @@ impl EditorState {
         at_ticks: i64,
     ) -> Result<String, String> {
         let second_id = self.next_id("clip");
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self.project.split_clip(
             track_id,
             clip_id,
@@ -333,7 +675,7 @@ impl EditorState {
                 Ok(second_id)
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
@@ -377,7 +719,7 @@ impl EditorState {
         clip_id: &str,
         new_start_ticks: i64,
     ) -> Result<(), String> {
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self
             .project
             .move_clip(track_id, clip_id, MediaTime::from_ticks(new_start_ticks))
@@ -388,7 +730,7 @@ impl EditorState {
                 Ok(())
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
@@ -400,7 +742,7 @@ impl EditorState {
         clip_id: &str,
         new_start_ticks: i64,
     ) -> Result<(), String> {
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self.project.trim_clip_start(
             track_id,
             clip_id,
@@ -411,7 +753,7 @@ impl EditorState {
                 Ok(())
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
@@ -423,7 +765,7 @@ impl EditorState {
         clip_id: &str,
         new_end_ticks: i64,
     ) -> Result<(), String> {
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self
             .project
             .trim_clip_end(track_id, clip_id, MediaTime::from_ticks(new_end_ticks))
@@ -433,7 +775,7 @@ impl EditorState {
                 Ok(())
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
@@ -455,7 +797,7 @@ impl EditorState {
                     .collect()
             })
             .unwrap_or_default();
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self.project.remove_clip(track_id, clip_id) {
             Ok(()) => {
                 self.extras.drop_clip(clip_id);
@@ -468,10 +810,133 @@ impl EditorState {
                 Ok(())
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
+    }
+
+    /// Clone-modify-validate-commit one clip property (inspector edits).
+    ///
+    /// The edit is applied to a clone and committed through
+    /// `Track::update_clip`, which re-validates the clip against its siblings
+    /// before replacing it — so an invalid combo (e.g. fades on a compound
+    /// parent) rolls the undo checkpoint back instead of corrupting state.
+    /// Locked tracks are refused before any checkpoint is taken. The closure
+    /// returns whether anything actually changed; no-op edits are not
+    /// journaled.
+    fn mutate_clip(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        success_status: String,
+        mutate: impl FnOnce(&mut vicut_core::Clip) -> bool,
+    ) -> Result<(), String> {
+        let track = self
+            .project
+            .tracks
+            .find_track(track_id)
+            .ok_or_else(|| format!("track {track_id} not found"))?;
+        if track.locked {
+            return Err(format!("track '{}' is locked", track.name));
+        }
+        let mut updated = track
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .cloned()
+            .ok_or_else(|| format!("clip {clip_id} not found"))?;
+        if !mutate(&mut updated) {
+            return Ok(());
+        }
+        let saved_future = self.checkpoint();
+        let result = self
+            .project
+            .tracks
+            .find_track_mut(track_id)
+            .ok_or_else(|| format!("track {track_id} not found"))
+            .and_then(|track| track.update_clip(updated).map_err(Self::validation_message));
+        match result {
+            Ok(()) => {
+                self.dirty = true;
+                self.status = success_status;
+                Ok(())
+            }
+            Err(message) => {
+                self.rollback(saved_future);
+                Err(message)
+            }
+        }
+    }
+
+    /// Set clip speed (core-valid range `(0, 100]`, UI-clamped to `[0.05, 100]`).
+    pub fn set_clip_speed(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        speed: f32,
+    ) -> Result<(), String> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err("speed must be a positive number".to_string());
+        }
+        let speed = speed.clamp(0.05, 100.0);
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            format!("Speed set to {speed:.2}×."),
+            move |clip| {
+                let changed = (clip.speed - speed).abs() > f32::EPSILON;
+                clip.speed = speed;
+                changed
+            },
+        )
+    }
+
+    /// Set clip volume (core-valid range `[0, 2]` = 0%..=200%).
+    pub fn set_clip_volume(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        volume: f32,
+    ) -> Result<(), String> {
+        if !volume.is_finite() {
+            return Err("volume must be a finite number".to_string());
+        }
+        let volume = volume.clamp(0.0, 2.0);
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            format!("Volume set to {}%.", (volume * 100.0).round() as i64),
+            move |clip| {
+                let changed = (clip.volume - volume).abs() > f32::EPSILON;
+                clip.volume = volume;
+                changed
+            },
+        )
+    }
+
+    /// Set clip fade-in/fade-out (each clamped to `[0, clip duration]`).
+    pub fn set_clip_fades(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        fade_in_ticks: i64,
+        fade_out_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "Fades updated.".to_string(),
+            move |clip| {
+                let duration = clip.duration.as_ticks();
+                let fade_in = MediaTime::from_ticks(fade_in_ticks.clamp(0, duration));
+                let fade_out = MediaTime::from_ticks(fade_out_ticks.clamp(0, duration));
+                let changed = clip.fade_in != fade_in || clip.fade_out != fade_out;
+                clip.fade_in = fade_in;
+                clip.fade_out = fade_out;
+                changed
+            },
+        )
     }
 
     pub fn remove_selected(&mut self) -> Result<usize, String> {
@@ -505,7 +970,7 @@ impl EditorState {
         visible: Option<bool>,
         solo: Option<bool>,
     ) -> Result<(), String> {
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self
             .project
             .set_track_flags(track_id, muted, locked, visible, solo)
@@ -515,7 +980,7 @@ impl EditorState {
                 Ok(())
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 Err(Self::validation_message(err))
             }
         }
@@ -527,7 +992,8 @@ impl EditorState {
             self.status = "Project name must not be empty.".to_string();
             return;
         }
-        self.checkpoint();
+        // Renaming cannot fail after the empty-name guard above.
+        let _saved_future = self.checkpoint();
         self.project.name = name.to_string();
         self.dirty = true;
     }
@@ -535,14 +1001,14 @@ impl EditorState {
     pub fn add_marker_at_playhead(&mut self, name: Option<String>) {
         let id = self.next_id("marker");
         let at = MediaTime::from_ticks(self.timeline.playhead_ticks);
-        self.checkpoint();
+        let saved_future = self.checkpoint();
         match self.project.add_marker(id.clone(), at, name) {
             Ok(()) => {
                 self.dirty = true;
                 self.status = format!("Marker {id} added.");
             }
             Err(err) => {
-                self.past.pop();
+                self.rollback(saved_future);
                 self.status = Self::validation_message(err);
             }
         }
@@ -558,6 +1024,11 @@ impl EditorState {
     pub fn seek(&mut self, ticks: i64) {
         let duration = self.duration_ticks();
         self.timeline.seek(ticks, duration);
+    }
+
+    /// Jump ±1 second (transport shortcut; clamped to the timeline).
+    pub fn seek_by_seconds(&mut self, seconds: i64) {
+        self.seek(self.timeline.playhead_ticks + seconds * 120_000);
     }
 
     pub fn step_frames(&mut self, frames: i64) {
@@ -580,6 +1051,9 @@ impl EditorState {
             return;
         }
         self.playing = !self.playing;
+        if !self.playing {
+            self.stop_audio_playback();
+        }
         if self.playing && self.timeline.playhead_ticks >= self.duration_ticks() {
             self.seek(0);
         }
@@ -587,6 +1061,7 @@ impl EditorState {
 
     pub fn stop(&mut self) {
         self.playing = false;
+        self.stop_audio_playback();
     }
 
     /// Advance the playhead by `delta_ticks` (driven by the UI ticker while
@@ -600,6 +1075,7 @@ impl EditorState {
         if next >= duration {
             self.timeline.seek(duration, duration);
             self.playing = false;
+            self.stop_audio_playback();
         } else {
             self.timeline.seek(next, duration);
         }
@@ -619,6 +1095,187 @@ impl EditorState {
         }
     }
 
+    // -- live audio playback ---------------------------------------------------
+
+    /// Collect the audible clips as mix segments: solo-respecting, muted
+    /// tracks excluded, video lanes only when visible, missing/unresolved
+    /// assets skipped. Compound children are expanded (parent fades are
+    /// forbidden by core validation, so children carry no fades); multicam
+    /// uses the angle active at the clip start.
+    pub fn collect_audio_segments(&self) -> Vec<AudioMixSegment> {
+        let any_solo = std::iter::once(&self.project.tracks.main)
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+            .any(|t| t.solo);
+        let audible = |track: &vicut_core::Track| track.solo || (!track.muted && !any_solo);
+        let mut segments = Vec::new();
+        for track in
+            std::iter::once(&self.project.tracks.main).chain(self.project.tracks.overlay.iter())
+        {
+            if track.visible && audible(track) {
+                for clip in &track.clips {
+                    segments.extend(self.clip_audio_segments(clip));
+                }
+            }
+        }
+        for track in &self.project.tracks.audio {
+            if audible(track) {
+                for clip in &track.clips {
+                    segments.extend(self.clip_audio_segments(clip));
+                }
+            }
+        }
+        segments
+    }
+
+    fn clip_audio_segments(&self, clip: &vicut_core::Clip) -> Vec<AudioMixSegment> {
+        let asset_path = |asset_id: &str| -> Option<PathBuf> {
+            self.assets
+                .iter()
+                .find(|a| a.id == asset_id && !a.missing)
+                .map(|a| a.path.clone())
+        };
+        if let Some(compound) = &clip.compound {
+            return vicut_core::expand_compound(clip.start, clip.duration, &compound.clips)
+                .iter()
+                .filter_map(|child| {
+                    let path = asset_path(child.asset_id.as_ref()?)?;
+                    Some(AudioMixSegment {
+                        path,
+                        timeline_start_ticks: child.start.as_ticks(),
+                        duration_ticks: child.duration.as_ticks(),
+                        source_in_ticks: child.source_in.as_ticks(),
+                        speed: child.speed as f64,
+                        volume: child.volume,
+                        fade_in_ticks: 0,
+                        fade_out_ticks: 0,
+                    })
+                })
+                .collect();
+        }
+        let (asset_id, source_in) = match vicut_core::resolve_multicam_source(clip, clip.start) {
+            Some(angle) => match angle.asset_id {
+                Some(id) => (id, angle.source_in),
+                None => return Vec::new(),
+            },
+            None => match &clip.asset_id {
+                Some(id) => (id.clone(), clip.source_in),
+                None => return Vec::new(),
+            },
+        };
+        let Some(path) = asset_path(&asset_id) else {
+            return Vec::new();
+        };
+        vec![AudioMixSegment {
+            path,
+            timeline_start_ticks: clip.start.as_ticks(),
+            duration_ticks: clip.duration.as_ticks(),
+            source_in_ticks: source_in.as_ticks(),
+            speed: clip.speed as f64,
+            volume: clip.volume,
+            fade_in_ticks: clip.fade_in.as_ticks(),
+            fade_out_ticks: clip.fade_out.as_ticks(),
+        }]
+    }
+
+    /// (Re)render the audible mix from the playhead and hand it to the
+    /// audio engine. Decoding/mixing runs on the background executor
+    /// (through the shared [`AudioCache`]); the generation token discards
+    /// the result if playback stopped or the playhead moved meanwhile.
+    pub fn start_audio_playback(&mut self, cx: &mut Context<Self>) {
+        if !self.playing {
+            return;
+        }
+        self.audio_gen = self.audio_gen.wrapping_add(1);
+        let play_gen = self.audio_gen;
+        let window_start = self.timeline.playhead_ticks;
+        let window_end = (window_start + AUDIO_LOOKAHEAD_TICKS)
+            .min(self.duration_ticks())
+            .max(window_start);
+        let window_duration = window_end - window_start;
+        self.last_audio_tick = window_start;
+        if window_duration <= 0 {
+            return;
+        }
+        let segments = self.collect_audio_segments();
+        if segments.is_empty() {
+            return;
+        }
+        let cache = self.audio_cache.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let bins = MediaBinaries::discover().map_err(|e| e.to_string())?;
+            let mut decoded: std::collections::HashMap<PathBuf, DecodedAudio> =
+                std::collections::HashMap::new();
+            for seg in &segments {
+                if decoded.contains_key(&seg.path) {
+                    continue;
+                }
+                let cached = cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&seg.path, AUDIO_SAMPLE_RATE).cloned());
+                let audio = match cached {
+                    Some(audio) => audio,
+                    None => {
+                        let audio = decode_audio_pcm(&bins, &seg.path, AUDIO_SAMPLE_RATE)
+                            .map_err(|e| e.to_string())?;
+                        if let Ok(mut c) = cache.lock() {
+                            c.put(&seg.path, AUDIO_SAMPLE_RATE, audio.clone());
+                        }
+                        audio
+                    }
+                };
+                decoded.insert(seg.path.clone(), audio);
+            }
+            let pairs: Vec<(&AudioMixSegment, &DecodedAudio)> = segments
+                .iter()
+                .map(|s| (s, decoded.get(&s.path).expect("decoded above")))
+                .collect();
+            Ok::<Vec<f32>, String>(mix_audio_window(
+                &pairs,
+                window_start,
+                window_duration,
+                AUDIO_SAMPLE_RATE,
+            ))
+        });
+        cx.spawn(|weak, cx| async move {
+            let result = bg.await;
+            weak.update(cx, |editor, _cx| {
+                if editor.audio_gen != play_gen || !editor.playing {
+                    return;
+                }
+                match result {
+                    Ok(samples) if !samples.is_empty() => {
+                        editor
+                            .audio_engine
+                            .play_samples(samples, AUDIO_SAMPLE_RATE, 2);
+                    }
+                    Ok(_) => {}
+                    Err(message) => {
+                        editor.status = format!("Audio unavailable: {message}");
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Restart the live mix when a transport action moved the playhead
+    /// while playing (seek/step/home/end/edit-jump…). No-op when paused.
+    pub fn after_playhead_move(&mut self, cx: &mut Context<Self>) {
+        if self.playing && self.timeline.playhead_ticks != self.last_audio_tick {
+            self.start_audio_playback(cx);
+        }
+    }
+
+    /// Silence playback now and invalidate any in-flight mix.
+    pub fn stop_audio_playback(&mut self) {
+        self.audio_gen = self.audio_gen.wrapping_add(1);
+        self.last_audio_tick = i64::MIN;
+        self.audio_engine.stop();
+    }
+
     // -- preview + export -------------------------------------------------------
 
     #[must_use]
@@ -628,6 +1285,276 @@ impl EditorState {
             &self.assets,
             MediaTime::from_ticks(self.timeline.playhead_ticks),
         )
+    }
+
+    /// `(playhead, rev)` needing a fresh decode, when a ready layer exists
+    /// and no decode is already in flight for it. `None` while pending,
+    /// when the current image already matches, or nothing is ready.
+    #[must_use]
+    pub fn preview_decode_key(&self) -> Option<(i64, u64)> {
+        if self.preview_decode_pending {
+            return None;
+        }
+        let key = (self.timeline.playhead_ticks, self.rev);
+        if matches!(self.preview_image, Some((tick, rev, _)) if tick == key.0 && rev == key.1) {
+            return None;
+        }
+        self.preview_frame()
+            .layers
+            .iter()
+            .any(|layer| layer.status == LayerStatus::Ready && layer.path.is_some())
+            .then_some(key)
+    }
+
+    /// Preview canvas: project aspect, longest edge capped at
+    /// [`PREVIEW_MAX_WIDTH`], even dimensions (never upscale).
+    fn preview_canvas_size(project: &Project) -> (u32, u32) {
+        let (w, h) = if project.width == 0 || project.height == 0 {
+            (1920, 1080)
+        } else {
+            (project.width, project.height)
+        };
+        let scale = (PREVIEW_MAX_WIDTH as f64 / w.max(h) as f64).min(1.0);
+        let even = |v: u32| ((v / 2) * 2).max(2);
+        (
+            even((w as f64 * scale).round() as u32),
+            even((h as f64 * scale).round() as u32),
+        )
+    }
+
+    /// Coalesced background decode + composite of every ready layer at the
+    /// playhead (each layer served by the shared frame cache when possible).
+    /// Never decodes on the UI thread or inside `render()`; stale results
+    /// (playhead/`rev` moved meanwhile) are discarded on arrival.
+    pub fn request_preview_decode(&mut self, cx: &mut Context<Self>) {
+        let Some((tick, rev)) = self.preview_decode_key() else {
+            return;
+        };
+        let frame = self.preview_frame();
+        // (path, source_tick, opacity, z_index) per ready layer, bottom→top.
+        let layers: Vec<_> = frame
+            .layers
+            .iter()
+            .filter(|layer| layer.status == LayerStatus::Ready)
+            .filter_map(|layer| {
+                layer
+                    .path
+                    .clone()
+                    .map(|path| (path, layer.source_ticks, layer.opacity, layer.order as i32))
+            })
+            .collect();
+        if layers.is_empty() {
+            return;
+        }
+        let (canvas_w, canvas_h) = Self::preview_canvas_size(&self.project);
+        let background_hex = match &self.project.background {
+            Some(vicut_core::Background::Color(hex)) => hex.clone(),
+            Some(vicut_core::Background::Gradient { from, .. }) => from.clone(),
+            None => "000000".to_string(),
+        };
+        if self.preview_source.is_none() {
+            match MediaBinaries::discover() {
+                Ok(bins) => {
+                    self.preview_source = Some(Arc::new(Mutex::new(FfmpegFrameSource::new(bins))));
+                }
+                Err(err) => {
+                    self.status = format!("Preview unavailable: {err}");
+                    return;
+                }
+            }
+        }
+        let Some(source) = self.preview_source.clone() else {
+            return;
+        };
+        let cache = Arc::clone(&self.preview_cache);
+        self.preview_decode_pending = true;
+        let bg: gpui::Task<Result<vicut_media::DecodedFrame, String>> =
+            cx.background_executor().spawn(async move {
+                let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
+                    Vec::with_capacity(layers.len());
+                let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
+                for (path, source_tick, opacity, z_index) in &layers {
+                    let key = FrameKey::new(path.clone(), *source_tick, PREVIEW_MAX_WIDTH);
+                    let cached = cache
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.get(&key).cloned());
+                    let decoded = match cached {
+                        Some(hit) => Some(hit),
+                        None => {
+                            let mut decoder = match source.lock() {
+                                Ok(guard) => guard,
+                                Err(_) => continue,
+                            };
+                            match FrameSource::frame_at(
+                                &mut *decoder,
+                                path,
+                                *source_tick,
+                                Some(PREVIEW_MAX_WIDTH),
+                            ) {
+                                Ok(frame) => {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        guard.put(key, frame.clone());
+                                    }
+                                    Some(frame)
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                    };
+                    if let Some(frame) = decoded {
+                        decoded_frames.push(frame);
+                        metas.push((*opacity, *z_index));
+                    }
+                }
+                if decoded_frames.is_empty() {
+                    return Err("no preview layer could be decoded".to_string());
+                }
+                let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
+                    .iter()
+                    .zip(&metas)
+                    .map(|(frame, &(opacity, z_index))| vicut_media::CompositeLayer {
+                        frame,
+                        opacity,
+                        z_index,
+                    })
+                    .collect();
+                vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
+                    .map_err(|err| err.to_string())
+            });
+        cx.spawn(|weak, cx| async move {
+            let result = bg.await;
+            weak.update(cx, |editor, cx| {
+                editor.preview_decode_pending = false;
+                if editor.timeline.playhead_ticks == tick && editor.rev == rev {
+                    if let Ok(decoded) = result {
+                        editor.preview_canvas_size = (decoded.width, decoded.height);
+                        if let Some(image) = Self::decoded_to_image(decoded) {
+                            if let Some(old) = editor.preview_image.replace((tick, rev, image)) {
+                                editor.prev_frame_to_drop = Some(old.2);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Start a background MP4 export to `output` (off the UI thread) with
+    /// live status updates from a poller task. Refuses when one is running.
+    pub fn start_mp4_export(
+        &mut self,
+        output: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.export_state.is_some() {
+            return Err(
+                "MP4 export already in progress — cancel it before starting another.".to_string(),
+            );
+        }
+        let spec = crate::render_plan::build_export_spec(
+            &self.project,
+            &self.assets,
+            output.to_path_buf(),
+        )?;
+        let bins = MediaBinaries::discover().map_err(|err| err.to_string())?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let processed = Arc::new(AtomicI64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let total_ticks = spec.total_duration_ticks;
+        self.export_state = Some(ExportState {
+            cancel: Arc::clone(&cancel),
+            processed_ticks: Arc::clone(&processed),
+            done: Arc::clone(&done),
+            result: Arc::clone(&result),
+            total_ticks,
+            output_path: output.to_path_buf(),
+        });
+        self.status = format!("Exporting MP4 to {}…", output.display());
+        std::thread::spawn(move || {
+            let outcome = vicut_media::run_export(&bins, &spec, &cancel, |progress| {
+                processed.store(progress.processed_ticks, Ordering::Relaxed);
+            });
+            let mapped = outcome.map_err(|err| {
+                if matches!(err, vicut_media::MediaError::Cancelled) {
+                    "cancelled".to_string()
+                } else {
+                    err.to_string()
+                }
+            });
+            if let Ok(mut slot) = result.lock() {
+                *slot = Some(mapped);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        cx.spawn(|weak, cx| async move {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let snapshot = weak.update(cx, |editor, _cx| {
+                    editor.export_state.as_ref().map(|handle| {
+                        (
+                            handle.done.load(Ordering::Relaxed),
+                            handle.processed_ticks.load(Ordering::Relaxed),
+                            handle.total_ticks,
+                        )
+                    })
+                });
+                let Ok(Some((is_done, processed_ticks, total))) = snapshot else {
+                    break;
+                };
+                if !is_done {
+                    weak.update(cx, |editor, cx| {
+                        if editor.export_state.is_some() {
+                            let pct = if total > 0 {
+                                (processed_ticks as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            editor.status = format!("Exporting MP4… {pct:.0}%");
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                } else {
+                    weak.update(cx, |editor, cx| {
+                        if let Some(handle) = editor.export_state.take() {
+                            let outcome =
+                                handle.result.lock().ok().and_then(|mut slot| slot.take());
+                            editor.status = match outcome {
+                                Some(Ok(())) => {
+                                    format!("Exported MP4 to {}.", handle.output_path.display())
+                                }
+                                Some(Err(message)) if message == "cancelled" => {
+                                    "MP4 export cancelled.".to_string()
+                                }
+                                Some(Err(message)) => format!("MP4 export failed: {message}"),
+                                None => "MP4 export failed: unknown error".to_string(),
+                            };
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    break;
+                }
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// Ask the running MP4 export (if any) to stop; the poller reports the
+    /// outcome and clears the export state.
+    pub fn cancel_export(&mut self) {
+        if let Some(handle) = &self.export_state {
+            handle.cancel.store(true, Ordering::Relaxed);
+            self.status = "Cancelling MP4 export…".to_string();
+        }
     }
 
     #[must_use]
@@ -684,6 +1611,47 @@ impl EditorState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn collect_audio_respects_mute_solo_and_missing() {
+        let mut editor = EditorState::with_demo();
+        let dir = std::env::temp_dir();
+        let path_a = dir.join("vicut_audio_test_a.mp4");
+        let path_b = dir.join("vicut_audio_test_b.mp4");
+        std::fs::write(&path_a, [0u8; 16]).unwrap();
+        std::fs::write(&path_b, [0u8; 16]).unwrap();
+        let (assets, failures) = editor.import_paths(&[path_a.clone(), path_b.clone()]);
+        assert!(failures.is_empty());
+        assert_eq!(assets.len(), 2);
+        editor.add_clip_for_asset(&assets[0].id).expect("place a");
+        editor.add_clip_for_asset(&assets[1].id).expect("place b");
+
+        // Both clips audible initially.
+        let segments = editor.collect_audio_segments();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].path, path_a);
+        assert_eq!(segments[0].timeline_start_ticks, 0);
+        assert_eq!(segments[0].volume, 1.0);
+
+        // A missing asset is skipped (clips keep a Missing link).
+        editor.assets[1].missing = true;
+        let segments = editor.collect_audio_segments();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].path, path_a);
+
+        // A muted track contributes nothing.
+        editor.project.tracks.main.muted = true;
+        assert!(editor.collect_audio_segments().is_empty());
+        editor.project.tracks.main.muted = false;
+        assert_eq!(editor.collect_audio_segments().len(), 1);
+
+        // A soloed (empty) audio lane silences non-solo tracks.
+        editor.add_audio_track().expect("add audio track");
+        editor.project.tracks.audio[0].solo = true;
+        assert!(editor.collect_audio_segments().is_empty());
+        editor.project.tracks.audio[0].solo = false;
+        assert_eq!(editor.collect_audio_segments().len(), 1);
+    }
+
     fn editor_with_clip() -> EditorState {
         let mut editor = EditorState::with_demo();
         let dir = std::env::temp_dir();
@@ -714,6 +1682,108 @@ mod tests {
     }
 
     #[test]
+    fn relink_clears_missing_and_updates_path() {
+        let mut editor = EditorState::with_demo();
+        let dir = std::env::temp_dir();
+        let target = dir.join("vicut_relink_target.mp4");
+        std::fs::write(&target, [0u8; 16]).unwrap();
+        editor.assets.push(crate::media::DesktopAsset {
+            id: "asset_x".to_string(),
+            name: "gone.mp4".to_string(),
+            kind: crate::media::MediaKind::Video,
+            mime_type: "video/mp4".to_string(),
+            size_bytes: 0,
+            path: dir.join("vicut_gone.mp4"),
+            duration_ticks: 120_000,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: true,
+        });
+        editor
+            .relink_asset("asset_x", target.clone())
+            .expect("relink");
+        let asset = &editor.assets[0];
+        assert!(!asset.missing, "relinked asset is present");
+        assert_eq!(asset.path, target);
+        assert_eq!(asset.size_bytes, 16);
+        assert_eq!(asset.duration_ticks, 0, "probe state resets for hydration");
+        assert!(editor.relink_asset("nope", target.clone()).is_err());
+        std::fs::remove_file(&target).ok();
+    }
+
+    #[test]
+    fn track_add_remove_and_undo() {
+        let mut editor = EditorState::with_demo();
+        let main_id = editor.project.tracks.main.id.clone();
+        assert!(editor.remove_track(&main_id).is_err(), "main track refuses");
+
+        let id = editor.add_overlay_track().expect("add video track");
+        assert_eq!(editor.project.tracks.overlay.len(), 1);
+        assert_eq!(editor.project.tracks.overlay[0].id, id);
+
+        editor.remove_track(&id).expect("remove video track");
+        assert!(editor.project.tracks.overlay.is_empty());
+
+        assert!(editor.undo(), "removal is undoable");
+        assert_eq!(editor.project.tracks.overlay.len(), 1);
+        assert!(editor.undo(), "addition is undoable");
+        assert!(editor.project.tracks.overlay.is_empty());
+
+        let audio_id = editor.add_audio_track().expect("add audio track");
+        assert_eq!(editor.project.tracks.audio.len(), 1);
+        assert_eq!(editor.project.tracks.audio[0].id, audio_id);
+    }
+
+    #[test]
+    fn undo_to_saved_state_clears_dirty() {
+        let mut editor = EditorState::with_demo();
+        assert!(!editor.dirty, "fresh demo starts clean");
+        editor.add_overlay_track().expect("edit");
+        assert!(editor.dirty, "edit marks dirty");
+        assert!(editor.undo());
+        assert!(!editor.dirty, "undo back to the saved state clears dirty");
+        assert!(editor.redo());
+        assert!(editor.dirty, "redo away from the saved state re-dirties");
+    }
+
+    #[test]
+    fn inspector_edits_clamp_and_respect_locks() {
+        let mut editor = editor_with_clip();
+        let clip_id = editor.timeline.selection[0].clone();
+        let track_id = editor.project.tracks.main.id.clone();
+
+        editor
+            .set_clip_speed(&track_id, &clip_id, 500.0)
+            .expect("speed clamps to core max");
+        assert_eq!(editor.project.tracks.main.clips[0].speed, 100.0);
+
+        editor
+            .set_clip_volume(&track_id, &clip_id, -1.0)
+            .expect("volume clamps to zero");
+        assert_eq!(editor.project.tracks.main.clips[0].volume, 0.0);
+
+        editor
+            .set_clip_fades(&track_id, &clip_id, 99_000_000, -5)
+            .expect("fades clamp to duration");
+        let clip = &editor.project.tracks.main.clips[0];
+        assert_eq!(clip.fade_in.as_ticks(), clip.duration.as_ticks());
+        assert_eq!(clip.fade_out.as_ticks(), 0);
+
+        // Locked track: refused, previous value untouched.
+        editor
+            .set_track_flags(&track_id, None, Some(true), None, None)
+            .expect("lock track");
+        assert!(editor.set_clip_speed(&track_id, &clip_id, 1.0).is_err());
+        assert_eq!(editor.project.tracks.main.clips[0].speed, 100.0);
+    }
+
+    #[test]
     fn failed_op_is_not_journaled() {
         let mut editor = editor_with_clip();
         let history_len = editor.past.len();
@@ -724,6 +1794,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_edit_preserves_redo_history() {
+        let mut editor = editor_with_clip();
+        let clip_id = editor.timeline.selection[0].clone();
+        let track_id = editor.project.tracks.main.id.clone();
+        editor
+            .split_clip_at(&track_id, &clip_id, 300_000)
+            .expect("split");
+        assert!(editor.undo());
+        assert!(editor.can_redo());
+        let future_len = editor.future.len();
+        // A failing edit (trimming to a zero-length clip) must restore the
+        // redo stack its checkpoint cleared, not wipe it.
+        assert!(editor.trim_clip_end(&track_id, &clip_id, 0).is_err());
+        assert_eq!(editor.future.len(), future_len);
+        assert!(editor.can_redo());
+        assert!(editor.redo());
+        assert_eq!(editor.project.tracks.main.clips.len(), 2);
+    }
+
+    #[test]
     fn open_save_round_trip() {
         let editor = editor_with_clip();
         let json = editor.to_json();
@@ -731,6 +1821,29 @@ mod tests {
         reopened.open_json(&json, None).expect("reopens");
         assert_eq!(reopened.project, editor.project);
         assert_eq!(reopened.duration_ticks(), editor.duration_ticks());
+    }
+
+    #[test]
+    fn save_replaces_atomically_and_preserves_original_on_invalid() {
+        let mut editor = editor_with_clip();
+        let dir = std::env::temp_dir().join(format!("vicut_save_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.vicut");
+        std::fs::write(&path, "ORIGINAL").unwrap();
+
+        // Valid project: save replaces the file and clears dirty.
+        editor.dirty = true;
+        editor.save_file(&path).expect("save");
+        assert!(!editor.dirty);
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "ORIGINAL");
+
+        // Invalid project: save is refused and the file is untouched.
+        editor.project.tracks.main.clips[0].name = "  ".to_string();
+        editor.dirty = true;
+        let err = editor.save_file(&path).unwrap_err();
+        assert!(err.contains("invalid project"), "unexpected error: {err}");
+        assert!(editor.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -10,12 +10,14 @@
 //! - compound expansion and multicam angle resolution shared with export,
 //! - adjustment layers collected as grades, not picture.
 //!
-//! Pixel decoding is not wired yet (no decoder in `crates/media`): layers
-//! carry the source path the future renderer will decode, and the UI states
-//! that explicitly. Document math — timing, ordering, motion, captions —
-//! is real today.
+//! Pixel decoding lives in `vicut-media` (`FfmpegFrameSource`): layers
+//! carry the resolved source path + `source_ticks`, and the editor decodes
+//! every ready layer in the background and composites them (fade envelopes
+//! included in each layer's opacity) into a GPUI `RenderImage`.
+//! Document math — timing, ordering, motion, captions — is exact (f64
+//! tick math, core time-map integration for retimed clips).
 
-use vicut_core::{CaptionCue, MediaTime, Project, TrackKind, resolve_motion};
+use vicut_core::{CaptionCue, Clip, MediaTime, Project, TrackKind, resolve_motion};
 
 use crate::media::DesktopAsset;
 use crate::timeline_state::{active_clips, all_tracks};
@@ -47,7 +49,8 @@ pub struct PreviewLayer {
     pub status: LayerStatus,
     /// Source file the renderer will decode (present when ready).
     pub path: Option<std::path::PathBuf>,
-    /// Evaluated opacity at the playhead (keyframes over transform base).
+    /// Effective opacity at the playhead: evaluated motion opacity
+    /// (keyframes over transform base) × fade envelope.
     pub opacity: f32,
     /// Source-media timestamp for this frame, in ticks.
     pub source_ticks: i64,
@@ -66,6 +69,27 @@ pub struct PreviewFrame {
     pub grade_count: usize,
     /// Clip asset ids with no session asset (relink hint for the UI).
     pub missing_assets: Vec<String>,
+}
+
+/// Fade-envelope gain at `at`: linear ramp over `fade_in` at the head and
+/// `fade_out` at the tail (both relative to clip start), clamped to
+/// `0.0..=1.0`. Mirrors export's ffmpeg `fade` filters so preview fades
+/// match the rendered MP4.
+fn fade_factor(clip: &Clip, at: MediaTime) -> f32 {
+    let rel = at.as_ticks() - clip.start.as_ticks();
+    let mut factor = 1.0f32;
+    let fade_in = clip.fade_in.as_ticks();
+    if fade_in > 0 && rel < fade_in {
+        factor = factor.min(rel.max(0) as f32 / fade_in as f32);
+    }
+    let fade_out = clip.fade_out.as_ticks();
+    if fade_out > 0 {
+        let remaining = clip.duration.as_ticks() - rel;
+        if remaining < fade_out {
+            factor = factor.min(remaining.max(0) as f32 / fade_out as f32);
+        }
+    }
+    factor.clamp(0.0, 1.0)
 }
 
 fn asset_by_id<'a>(assets: &'a [DesktopAsset], id: &str) -> Option<&'a DesktopAsset> {
@@ -117,7 +141,8 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                     expanded.asset_id.as_deref(),
                     1.0,
                     expanded.source_in.as_ticks()
-                        + ((at.as_ticks() - abs_start) as f32 * expanded.speed).round() as i64,
+                        + ((at.as_ticks() - abs_start) as f64 * expanded.speed as f64).round()
+                            as i64,
                     assets,
                     &mut missing_assets,
                 ));
@@ -130,20 +155,35 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 Some(angle) => (
                     angle.asset_id.clone(),
                     angle.source_in.as_ticks()
-                        + ((at.as_ticks() - clip.start.as_ticks()) as f32 * clip.speed).round()
-                            as i64,
+                        + ((at.as_ticks() - clip.start.as_ticks()) as f64 * clip.speed as f64)
+                            .round() as i64,
                 ),
                 None => (None, clip.source_in.as_ticks()),
             }
+        } else if clip.time_map != vicut_core::ClipTimeMap::default() {
+            // Retimed clip: route through core's time-map integration
+            // (speed keys / remap / freeze / reverse) instead of plain
+            // `rel * speed`, matching export's `source_offset_for`.
+            let rel = at.as_ticks() - clip.start.as_ticks();
+            let offset =
+                vicut_core::source_offset_for(clip.speed, clip.duration, Some(&clip.time_map), rel);
+            (
+                clip.asset_id.clone(),
+                clip.source_in.as_ticks() + offset.round() as i64,
+            )
         } else {
             (
                 clip.asset_id.clone(),
                 clip.source_in.as_ticks()
-                    + ((at.as_ticks() - clip.start.as_ticks()) as f32 * clip.speed).round() as i64,
+                    + ((at.as_ticks() - clip.start.as_ticks()) as f64 * clip.speed as f64).round()
+                        as i64,
             )
         };
 
         let motion = resolve_motion(clip.start, &clip.keyframes, &clip.transform, at);
+        // Effective opacity = evaluated motion opacity × fade envelope,
+        // matching export (ffmpeg fade filters multiply the layer alpha).
+        let opacity = motion.opacity * fade_factor(clip, at);
         layers.push(layer_for(
             &clip.id,
             &clip.name,
@@ -151,7 +191,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
             order,
             None,
             asset_id.as_deref(),
-            motion.opacity,
+            opacity,
             source_ticks,
             assets,
             &mut missing_assets,
@@ -210,6 +250,12 @@ fn layer_for(
     let (status, path) = match asset_id {
         None => (LayerStatus::Unattached, None),
         Some(id) => match asset_by_id(assets, id) {
+            // A persisted asset whose file is gone reports Missing (the
+            // Browser panel offers relink); export refuses it loudly.
+            Some(asset) if asset.missing => {
+                missing_assets.push(id.to_string());
+                (LayerStatus::Missing, None)
+            }
             Some(asset) => (LayerStatus::Ready, Some(asset.path.clone())),
             None => {
                 missing_assets.push(id.to_string());
@@ -292,12 +338,59 @@ mod tests {
             size_bytes: 10,
             path: std::path::PathBuf::from("a.mp4"),
             duration_ticks: 0,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: false,
         }];
         let frame = compose_preview(&project, &assets, MediaTime::from_ticks(10_000));
         assert_eq!(frame.layers.len(), 1);
         assert_eq!(frame.layers[0].status, LayerStatus::Ready);
         assert_eq!(frame.captions, vec!["Hi".to_string()]);
         assert_eq!(frame.timecode, "00:00:00:02");
+    }
+
+    #[test]
+    fn fade_envelope_scales_layer_opacity() {
+        let mut project =
+            Project::new("p", "Fades", 320, 240, FrameRate::fps30(), "main").expect("project");
+        let mut clip = leaf_clip("a", "main", 0, 120_000);
+        clip.asset_id = Some("asset_1".to_string());
+        clip.fade_in = MediaTime::from_ticks(60_000);
+        clip.fade_out = MediaTime::from_ticks(60_000);
+        project.tracks.main.add_clip(clip).expect("clip");
+        let assets = vec![DesktopAsset {
+            id: "asset_1".to_string(),
+            name: "a.mp4".to_string(),
+            kind: crate::media::MediaKind::Video,
+            mime_type: "video/mp4".to_string(),
+            size_bytes: 10,
+            path: std::path::PathBuf::from("a.mp4"),
+            duration_ticks: 0,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: false,
+        }];
+        // Head of the fade-in (1/4 through): 0.25 gain.
+        let frame = compose_preview(&project, &assets, MediaTime::from_ticks(15_000));
+        assert!((frame.layers[0].opacity - 0.25).abs() < f32::EPSILON);
+        // Middle: full gain.
+        let frame = compose_preview(&project, &assets, MediaTime::from_ticks(60_000));
+        assert!((frame.layers[0].opacity - 1.0).abs() < f32::EPSILON);
+        // 3/4 through the fade-out: remaining 15_000 of 60_000 => 0.25 gain.
+        let frame = compose_preview(&project, &assets, MediaTime::from_ticks(105_000));
+        assert!((frame.layers[0].opacity - 0.25).abs() < f32::EPSILON);
     }
 
     #[test]

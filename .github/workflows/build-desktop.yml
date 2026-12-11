@@ -1,0 +1,26 @@
+name: Build Desktop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test -p vicut-core -p vicut-media -p vicut-cli -p vicut-desktop
+
+      - name: Build release
+        run: cargo build --release -p vicut-desktop
+
+      - name: Upload desktop executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vicut-desktop-windows
+          path: target/release/vicut-desktop.exe

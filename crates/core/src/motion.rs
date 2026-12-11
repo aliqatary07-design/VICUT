@@ -172,12 +172,12 @@ pub fn evaluate(keys: &[Keyframe], at: MediaTime) -> Option<f32> {
     for pair in sorted.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if at.as_ticks() >= a.time.as_ticks() && at.as_ticks() <= b.time.as_ticks() {
-            let span = (b.time.as_ticks() - a.time.as_ticks()) as f32;
+            let span = (b.time.as_ticks() - a.time.as_ticks()) as f64;
             let t = if span <= 0.0 {
                 0.0
             } else {
-                (at.as_ticks() - a.time.as_ticks()) as f32 / span
-            };
+                (at.as_ticks() - a.time.as_ticks()) as f64 / span
+            } as f32;
             return Some(a.value + (b.value - a.value) * apply_easing(t, a.easing));
         }
     }
@@ -297,13 +297,13 @@ pub fn evaluate_speed(base_speed: f32, duration: MediaTime, keys: &[SpeedKey], r
     for pair in sorted.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if clamped >= a.time.as_ticks() && clamped <= b.time.as_ticks() {
-            let span = (b.time.as_ticks() - a.time.as_ticks()) as f32;
+            let span = (b.time.as_ticks() - a.time.as_ticks()) as f64;
             let t = if span <= 0.0 {
-                0.0
+                0.0_f64
             } else {
-                (clamped - a.time.as_ticks()) as f32 / span
+                (clamped - a.time.as_ticks()) as f64 / span
             };
-            return a.speed + (b.speed - a.speed) * t;
+            return (a.speed as f64 + (b.speed as f64 - a.speed as f64) * t) as f32;
         }
     }
     last.speed
@@ -325,7 +325,7 @@ pub fn integrate_speed(
         return 0.0;
     }
     if keys.is_empty() {
-        return (end - start) as f32 * base_speed;
+        return ((end - start) as f64 * base_speed as f64) as f32;
     }
     let mut points = vec![start];
     let mut sorted: Vec<&SpeedKey> = keys.iter().collect();
@@ -336,15 +336,15 @@ pub fn integrate_speed(
         }
     }
     points.push(end);
-    let mut total = 0.0;
+    let mut total = 0.0_f64;
     for pair in points.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        total += (evaluate_speed(base_speed, duration, keys, a)
-            + evaluate_speed(base_speed, duration, keys, b))
+        total += (evaluate_speed(base_speed, duration, keys, a) as f64
+            + evaluate_speed(base_speed, duration, keys, b) as f64)
             / 2.0
-            * (b - a) as f32;
+            * (b - a) as f64;
     }
-    total
+    total as f32
 }
 
 /// Source offset (relative) for explicit remap keys (linear, clamped ends).
@@ -367,13 +367,15 @@ pub fn evaluate_remap(duration: MediaTime, keys: &[RemapKey], rel: i64) -> f32 {
     for pair in sorted.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         if clamped >= a.time.as_ticks() && clamped <= b.time.as_ticks() {
-            let span = (b.time.as_ticks() - a.time.as_ticks()) as f32;
+            let span = (b.time.as_ticks() - a.time.as_ticks()) as f64;
             let t = if span <= 0.0 {
-                0.0
+                0.0_f64
             } else {
-                (clamped - a.time.as_ticks()) as f32 / span
+                (clamped - a.time.as_ticks()) as f64 / span
             };
-            return a.source.as_ticks() as f32 + (b.source.as_ticks() - a.source.as_ticks()) as f32 * t;
+            return (a.source.as_ticks() as f64
+                + (b.source.as_ticks() - a.source.as_ticks()) as f64 * t)
+                as f32;
         }
     }
     last.source.as_ticks() as f32
@@ -397,7 +399,9 @@ pub fn source_offset_for(
                 - integrate_speed(base_speed, duration, &tm.speed_keys, 0, rel)
         }
         Some(tm) => integrate_speed(base_speed, duration, &tm.speed_keys, 0, rel),
-        None => (rel.clamp(0, duration.as_ticks().max(0)) as f32) * base_speed,
+        None => {
+            (rel.clamp(0, duration.as_ticks().max(0)) as f64 * base_speed as f64) as f32
+        }
     }
 }
 

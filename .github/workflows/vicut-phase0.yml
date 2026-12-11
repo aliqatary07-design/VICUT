@@ -13,7 +13,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p vicut-core
       - run: cargo check -p vicut-core --all-targets
-      # Desktop needs a full GUI toolchain; check-only in CI (no GPU/display).
+      - run: cargo test -p vicut-media
+      - run: cargo test -p vicut-cli
+      # Desktop needs a full GUI toolchain (GPUI); check-only in CI (no GPU/display).
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libfontconfig1-dev libssl-dev
       - run: cargo check -p vicut-desktop
       - run: cargo test -p vicut-desktop
 
@@ -36,4 +39,5 @@ jobs:
       # Full verification with dependencies.
       - run: npm --prefix apps/web ci --no-audit --no-fund
       - run: npm --prefix apps/web test
-      - run: npx --prefix apps/web tsc --noEmit
+      - run: npx tsc --noEmit
+        working-directory: apps/web

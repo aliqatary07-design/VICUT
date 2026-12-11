@@ -1,77 +1,68 @@
-<table width="100%">
-  <tr>
-    <td align="left" width="120">
-      <img src="brand/marks/vicut-logo-dark.svg" alt="VICUT Logo" width="220" />
-    </td>
-    <td align="right">
-      <h1>VICUT</h1>
-      <h3 style="margin-top: -10px;">A free and open source video editor for web, desktop, and mobile.</h3>
-    </td>
-  </tr>
-</table>
+# VICUT
 
-[![Discord](https://img.shields.io/discord/1386309140057690133?label=Discord&logo=discord&logoColor=fff&color=5865F2&style=flat)](https://discord.gg/zmR9N35cjK)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat)](LICENSE)
+A fast, lightweight, native video editor built with **Rust** and **GPUI**.
 
-## Status
+VICUT pairs a pure-Rust editing core with a native desktop app, a headless
+CLI, and a self-contained media engine (probing, decoding, thumbnails,
+waveforms, audio playback, and MP4 export via FFmpeg). No Electron, no
+webview — just Rust.
 
-**VICUT is a free and open source video editor being rewritten from the ground up.** What's coming:
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue?style=flat)](LICENSE)
 
-- An Editor API
-- First-class third party plugins (made possible by a plugin-first architecture)
-- Desktop, mobile, and browser from one codebase (Rust core)
-- MCP server (for AI agents)
-- Headless mode (automation, batch rendering)
-- A scripting tab directly in the editor
+## Workspace
 
-VICUT is a derivative of the OpenCut project. The previous generation of the editor ships at [opencut-app/opencut-classic](https://github.com/opencut-app/opencut-classic). See [LICENSE](LICENSE) for the upstream copyright notice.
+| Crate / app | What it is |
+|---|---|
+| `crates/core` (`vicut-core`) | Shared project model: tracks, clips, keyframes, time maps, transitions, captions, validation — pure data + rules, no I/O. |
+| `crates/media` (`vicut-media`) | Media engine: ffprobe/ffmpeg discovery, probing, frame/audio decode, thumbnails, waveforms, preview compositing, and the MP4 export pipeline. 100% pure Rust; FFmpeg runs as a child process. |
+| `crates/cli` (`vicut`) | Headless CLI: `validate`, `inspect`, `export` (real MP4), `render-plan`, and `edl` commands over `.vicut` project files. |
+| `apps/desktop` (`vicut-desktop`) | Native GPUI editor: bin, timeline (drag/trim/snap), inspector, decoded multi-layer preview monitor, audio playback, and MP4 export. |
+| `apps/web`, `apps/api` | Browser editor client and API service (secondary surfaces). |
 
-## Development
+## Build & run
 
-Install [proto](https://moonrepo.dev/proto) if you haven't already:
-
-**Linux, macOS, WSL:**
+Prerequisites: a Rust toolchain (`stable`), and FFmpeg available at runtime
+(see below).
 
 ```sh
-bash <(curl -fsSL https://moonrepo.dev/install/proto.sh)
+# Desktop app (Windows: use the MSVC toolchain; Linux/macOS: default)
+cargo run -p vicut-desktop
+
+# Headless CLI
+cargo run -p vicut-cli -- --help
+cargo run -p vicut-cli -- validate path/to/project.vicut
+cargo run -p vicut-cli -- export path/to/project.vicut -o out.mp4
+
+# Tests
+cargo test -p vicut-core -p vicut-media -p vicut-cli -p vicut-desktop
 ```
 
-**Windows (PowerShell):**
+On Windows, build with the MSVC target so `link.exe` is available:
 
 ```powershell
-irm https://moonrepo.dev/install/proto.ps1 | iex
+rustup default stable-x86_64-pc-windows-msvc
+cargo build --release -p vicut-desktop
 ```
 
-If shims fail to run, allow local scripts for your user:
+Prebuilt Windows binaries are produced by the
+[Build Desktop](.github/workflows/build-desktop.yml) GitHub Actions workflow
+on every push to `main` — download `vicut-desktop.exe` from the workflow
+run's artifacts.
 
-```powershell
-Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
-```
+### FFmpeg at runtime
 
-From the repo root:
-
-```sh
-proto use    # installs the tools pinned in .prototools
-```
-
-```sh
-moon run web:dev       # localhost:5173
-moon run api:dev       # localhost:8787
-moon run desktop:dev   # see apps/desktop/README.md
-```
-
-## Contributing
-
-We're not set up to take outside contributions yet while the architecture is being designed. If you want to follow along, ask questions, or just hang out, [join the Discord](https://discord.gg/zmR9N35cjK) or open an issue in this repository.
-
-## Sponsors
-
-VICUT is supported by companies that believe in open source creator tools.
-
-- [**fal.ai**](https://fal.ai): Generative image, video, and audio models all in one place.
-
-Want your logo here? Open an issue in this repository to get in touch.
+VICUT's media engine shells out to `ffmpeg`/`ffprobe`. Discovery order:
+`$VICUT_FFMPEG` / `$VICUT_FFPROBE` environment variables → next to the
+executable → `PATH` → dev fallback (`apps/web/node_modules/ffmpeg-static/`).
+For a release build, simply place `ffmpeg.exe` next to `vicut-desktop.exe`
+(or anywhere on `PATH`) and preview, thumbnails, waveforms, audio, and MP4
+export all work.
 
 ## License
 
-[MIT](LICENSE)
+VICUT is **source-available under the PolyForm Noncommercial License 1.0.0**
+— see [LICENSE](LICENSE) (`Copyright 2026 Ali Qatary (VICUT)`). You may use,
+study, modify, and share VICUT for any noncommercial purpose, including
+personal, educational, research, and charitable use. Commercial use — selling
+VICUT or using it in a commercial product or service — is not permitted
+without a separate license from the licensor.

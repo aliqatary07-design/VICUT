@@ -1,33 +1,66 @@
 //! Project I/O — load project JSON files compatible with web/desktop format.
 
-use anyhow::{Result, Context};
-use std::path::Path;
-use vicut_core::{Project, FrameRate, MediaTime};
-use vicut_core::project::{Track, TrackKind, Clip, ClipTransform, ClipTimeMap, Background, CaptionCue, Marker, ClipTransition, TransitionType, TransitionDirection, SceneTracks};
-use vicut_core::advanced::{CompoundContent, CompoundChild, AdjustmentContent, MotionTrack, MulticamContent, MulticamAngle, TrackSample, TrackSource};
-use vicut_core::effects::{Effect, EffectType, EffectMask, MaskKind, EffectParams, CurveData, CurvePoint, WheelsData, LutData, BlendMode};
-use vicut_core::motion::{Keyframe, AnimProp, Easing};
-use vicut_core::text::{TextStyle, TextAlign, TextPosition, TextStroke, TextShadow, TextBackground, CaptionStyle, CaptionPlacement};
-use vicut_core::captions::CaptionCue as CoreCaptionCue;
+use anyhow::{Context, Result};
 use serde_json::{Map, Value};
+use std::path::Path;
+use vicut_core::advanced::{
+    AdjustmentContent, CompoundChild, CompoundContent, MotionTrack, MulticamAngle, MulticamContent,
+    TrackSample, TrackSource,
+};
+use vicut_core::effects::{
+    BlendMode, CurveData, CurvePoint, Effect, EffectMask, EffectParams, EffectType, LutData,
+    MaskKind, WheelsData,
+};
+use vicut_core::motion::{AnimProp, Easing, Keyframe};
+use vicut_core::text::{
+    CaptionPlacement, CaptionStyle, TextAlign, TextBackground, TextPosition, TextShadow,
+    TextStroke, TextStyle,
+};
+use vicut_core::{
+    Background, CaptionCue, Clip, ClipTimeMap, ClipTransform, ClipTransition, FrameRate, Marker,
+    MediaTime, Project, SceneTracks, Track, TrackKind, TransitionDirection, TransitionType,
+};
 
+/// Load a project and fail if it does not validate. Used by commands that
+/// need a usable document (inspect/edl/render-plan/export).
 pub fn load_project(path: &Path) -> Result<LoadedProject> {
+    let loaded = load_project_raw(path)?;
+    let errors = loaded.project.validate_all();
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "project validation failed: {}",
+            errors
+                .iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    Ok(loaded)
+}
+
+/// Load a project without validating it, so `validate` can report the
+/// problems instead of bailing before it ever sees the document.
+pub fn load_project_raw(path: &Path) -> Result<LoadedProject> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read project file: {}", path.display()))?;
 
     let root: Value = serde_json::from_str(&text)
         .with_context(|| format!("invalid JSON in project file: {}", path.display()))?;
 
-    let root_obj = root.as_object()
+    let root_obj = root
+        .as_object()
         .context("project file must be a JSON object")?;
 
     // Detect envelope format: { version, project } or bare project
     let (doc, _version) = if root_obj.contains_key("project") {
-        let version = root_obj.get("version")
+        let version = root_obj
+            .get("version")
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
             .unwrap_or(1);
-        let doc = root_obj.get("project")
+        let doc = root_obj
+            .get("project")
             .and_then(|v| v.as_object())
             .context("project envelope must contain a 'project' object")?;
         (doc, version)
@@ -52,7 +85,8 @@ fn parse_project(doc: &Map<String, Value>) -> Result<LoadedProject> {
     let height = get_u32(doc, "height")?;
     let fps = parse_frame_rate(doc.get("fps"))?;
 
-    let tracks_value = doc.get("tracks")
+    let tracks_value = doc
+        .get("tracks")
         .and_then(|v| v.as_object())
         .context("missing tracks object")?;
 
@@ -72,7 +106,11 @@ fn parse_project(doc: &Map<String, Value>) -> Result<LoadedProject> {
         width,
         height,
         fps,
-        tracks: SceneTracks { overlay, main, audio },
+        tracks: SceneTracks {
+            overlay,
+            main,
+            audio,
+        },
         captions,
         caption_style,
         markers,
@@ -80,26 +118,79 @@ fn parse_project(doc: &Map<String, Value>) -> Result<LoadedProject> {
         transitions,
     };
 
-    // Validate
-    let errors = project.validate_all();
-    if !errors.is_empty() {
-        anyhow::bail!("project validation failed: {}", errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "));
-    }
-
+    // No validation here: `load_project` validates, `load_project_raw`
+    // deliberately does not (see `commands::validate`).
     Ok(LoadedProject { project })
 }
 
+/// Parse the `fps` field: canonical `{ numerator, denominator }` object
+/// (web/desktop format), a bare positive integer, or a `"num/den"` / preset
+/// string. Mirrors the desktop `project_file.rs` parser.
+fn parse_frame_rate(value: Option<&Value>) -> Result<FrameRate> {
+    let value = value.context("missing required field: fps")?;
+    match value {
+        Value::Object(obj) => {
+            let numerator = get_u32(obj, "numerator")?;
+            let denominator = get_u32(obj, "denominator")?;
+            if numerator == 0 || denominator == 0 {
+                anyhow::bail!("fps must be {{ numerator, denominator }} positive integers");
+            }
+            Ok(FrameRate::new(numerator, denominator))
+        }
+        Value::Number(n) => {
+            let fps = n
+                .as_u64()
+                .filter(|v| *v > 0)
+                .context("fps must be a positive integer")?;
+            Ok(FrameRate::new(
+                u32::try_from(fps).context("fps out of range")?,
+                1,
+            ))
+        }
+        Value::String(s) => {
+            if let Some((num, den)) = s.split_once('/') {
+                let numerator: u32 = num.trim().parse().context("invalid fps numerator")?;
+                let denominator: u32 = den.trim().parse().context("invalid fps denominator")?;
+                if numerator == 0 || denominator == 0 {
+                    anyhow::bail!("fps must be positive");
+                }
+                return Ok(FrameRate::new(numerator, denominator));
+            }
+            match s.trim().to_lowercase().as_str() {
+                "24" => Ok(FrameRate::fps24()),
+                "25" => Ok(FrameRate::fps25()),
+                "30" => Ok(FrameRate::fps30()),
+                "60" => Ok(FrameRate::fps60()),
+                "23.976" | "23976" => Ok(FrameRate::fps23_976()),
+                "29.97" | "2997" => Ok(FrameRate::fps29_97()),
+                other => {
+                    let fps: u32 = other.parse().context("invalid fps")?;
+                    if fps == 0 {
+                        anyhow::bail!("fps must be positive");
+                    }
+                    Ok(FrameRate::new(fps, 1))
+                }
+            }
+        }
+        _ => anyhow::bail!("fps must be an object, number, or string"),
+    }
+}
+
 fn parse_main_track(tracks: &Map<String, Value>) -> Result<Track> {
-    let main_value = tracks.get("main")
+    let main_value = tracks
+        .get("main")
         .and_then(|v| v.as_object())
         .context("project must have a main track")?;
 
     let id = get_string(main_value, "id")?;
     let name = get_string(main_value, "name")?;
 
-    let clips_value = main_value.get("clips")
+    let empty: &[Value] = &[];
+    let clips_value: &[Value] = main_value
+        .get("clips")
         .and_then(|v| v.as_array())
-        .unwrap_or(&vec![]);
+        .map(|a| a.as_slice())
+        .unwrap_or(empty);
 
     let mut clips = Vec::with_capacity(clips_value.len());
     for clip_value in clips_value {
@@ -125,13 +216,18 @@ fn parse_track_list(tracks: &Map<String, Value>, key: &str, kind: TrackKind) -> 
 
     let mut out = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let obj = item.as_object().with_context(|| format!("tracks.{key}[{index}] must be an object"))?;
+        let obj = item
+            .as_object()
+            .with_context(|| format!("tracks.{key}[{index}] must be an object"))?;
         let id = get_string(obj, "id")?;
         let name = get_string(obj, "name")?;
 
-        let clips_value = obj.get("clips")
+        let empty: &[Value] = &[];
+        let clips_value: &[Value] = obj
+            .get("clips")
             .and_then(|v| v.as_array())
-            .unwrap_or(&vec![]);
+            .map(|a| a.as_slice())
+            .unwrap_or(empty);
 
         let mut clips = Vec::with_capacity(clips_value.len());
         for clip_value in clips_value {
@@ -201,8 +297,12 @@ fn parse_clip(value: &Value, host_track_id: &str) -> Result<Clip> {
 }
 
 fn parse_keyframes(value: Option<&Value>) -> Result<Vec<Keyframe>> {
-    let Some(value) = value else { return Ok(Vec::new()); };
-    if matches!(value, Value::Null) { return Ok(Vec::new()); }
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(Vec::new());
+    }
 
     let map = value.as_object().context("keyframes must be an object")?;
     let mut out = Vec::new();
@@ -223,12 +323,20 @@ fn parse_keyframes(value: Option<&Value>) -> Result<Vec<Keyframe>> {
 
         let keys = keys_value.as_array().context("keyframes array expected")?;
         for key_value in keys {
-            let key_obj = key_value.as_object().context("keyframe must be an object")?;
+            let key_obj = key_value
+                .as_object()
+                .context("keyframe must be an object")?;
             let id = get_string(key_obj, "id")?;
             let time = MediaTime::from_ticks(get_i64(key_obj, "time")?);
             let value = get_f32(key_obj, "value")?;
             let easing = parse_easing(key_obj)?;
-            out.push(Keyframe { id, prop, time, value, easing });
+            out.push(Keyframe {
+                id,
+                prop,
+                time,
+                value,
+                easing,
+            });
         }
     }
     Ok(out)
@@ -247,7 +355,8 @@ fn parse_easing(obj: &Map<String, Value>) -> Result<Easing> {
         "easeInOutCubic" => Ok(Easing::EaseInOutCubic),
         "smooth" => Ok(Easing::Smooth),
         "bezier" => {
-            let handles = obj.get("handles")
+            let handles = obj
+                .get("handles")
                 .and_then(|v| v.as_object())
                 .context("bezier easing needs handles")?;
             let x1 = get_f32(handles, "x1")?;
@@ -261,8 +370,12 @@ fn parse_easing(obj: &Map<String, Value>) -> Result<Easing> {
 }
 
 fn parse_effects(value: Option<&Value>) -> Result<Vec<Effect>> {
-    let Some(value) = value else { return Ok(Vec::new()); };
-    if matches!(value, Value::Null) { return Ok(Vec::new()); }
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(Vec::new());
+    }
 
     let items = value.as_array().context("effects must be an array")?;
     let mut out = Vec::with_capacity(items.len());
@@ -297,10 +410,29 @@ fn parse_effect(value: &Value) -> Result<Effect> {
     };
     let amount = get_f32(obj, "amount")?;
     let opacity = get_f32_opt(obj, "opacity");
-    let mask = obj.get("mask").and_then(|v| parse_effect_mask(v).ok());
-    let params = obj.get("params").and_then(|v| parse_effect_params(v).ok());
+    // Malformed mask/params are a parse error, never silently dropped:
+    // discarding them would hide a corrupt file behind a plausible render.
+    let mask = match obj.get("mask") {
+        Some(v) if !matches!(v, Value::Null) => {
+            Some(parse_effect_mask(v).with_context(|| format!("effect {id}: malformed mask"))?)
+        }
+        _ => None,
+    };
+    let params = match obj.get("params") {
+        Some(v) if !matches!(v, Value::Null) => {
+            Some(parse_effect_params(v).with_context(|| format!("effect {id}: malformed params"))?)
+        }
+        _ => None,
+    };
 
-    Ok(Effect { id, effect_type, amount, opacity, mask, params })
+    Ok(Effect {
+        id,
+        effect_type,
+        amount,
+        opacity,
+        mask,
+        params,
+    })
 }
 
 fn parse_effect_mask(value: &Value) -> Result<EffectMask> {
@@ -334,7 +466,8 @@ fn parse_effect_params(value: &Value) -> Result<EffectParams> {
     if let Some(lut) = obj.get("lut") {
         let lut_obj = lut.as_object().context("lut must be an object")?;
         let size = get_i64(lut_obj, "size")?;
-        let table_value = lut_obj.get("table")
+        let table_value = lut_obj
+            .get("table")
             .and_then(|v| v.as_array())
             .context("lut table must be an array")?;
         let mut table = Vec::with_capacity(table_value.len());
@@ -342,7 +475,11 @@ fn parse_effect_params(value: &Value) -> Result<EffectParams> {
             table.push(item.as_f64().context("lut table must hold numbers")? as f32);
         }
         let title = get_string_opt(lut_obj, "title");
-        params.lut = Some(LutData { size: size.max(0) as u32, table, title });
+        params.lut = Some(LutData {
+            size: size.max(0) as u32,
+            table,
+            title,
+        });
     }
 
     if let Some(curve) = obj.get("curve") {
@@ -382,7 +519,8 @@ fn parse_effect_params(value: &Value) -> Result<EffectParams> {
 }
 
 fn parse_wheel_triple(obj: &Map<String, Value>, key: &str) -> Result<[f32; 3]> {
-    let arr = obj.get(key)
+    let arr = obj
+        .get(key)
         .and_then(|v| v.as_array())
         .context(format!("wheels.{key} must be a 3-tuple"))?;
     if arr.len() != 3 {
@@ -396,8 +534,12 @@ fn parse_wheel_triple(obj: &Map<String, Value>, key: &str) -> Result<[f32; 3]> {
 }
 
 fn parse_transform(value: Option<&Value>) -> Result<ClipTransform> {
-    let Some(value) = value else { return Ok(ClipTransform::default()); };
-    if matches!(value, Value::Null) { return Ok(ClipTransform::default()); }
+    let Some(value) = value else {
+        return Ok(ClipTransform::default());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(ClipTransform::default());
+    }
 
     let obj = value.as_object().context("transform must be an object")?;
     let mut transform = ClipTransform::default();
@@ -435,8 +577,12 @@ fn parse_transform(value: Option<&Value>) -> Result<ClipTransform> {
 }
 
 fn parse_time_map(value: Option<&Value>) -> Result<ClipTimeMap> {
-    let Some(value) = value else { return Ok(ClipTimeMap::default()); };
-    if matches!(value, Value::Null) { return Ok(ClipTimeMap::default()); }
+    let Some(value) = value else {
+        return Ok(ClipTimeMap::default());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(ClipTimeMap::default());
+    }
 
     let obj = value.as_object().context("timeMap must be an object")?;
     let mut map = ClipTimeMap {
@@ -473,8 +619,12 @@ fn parse_time_map(value: Option<&Value>) -> Result<ClipTimeMap> {
 }
 
 fn parse_text_style(value: Option<&Value>) -> Result<Option<TextStyle>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("text must be an object")?;
     let align = match get_string(obj, "align")?.as_str() {
@@ -484,7 +634,8 @@ fn parse_text_style(value: Option<&Value>) -> Result<Option<TextStyle>> {
         _ => anyhow::bail!("unknown text align"),
     };
 
-    let position_obj = obj.get("position")
+    let position_obj = obj
+        .get("position")
         .and_then(|v| v.as_object())
         .context("text position is required")?;
     let position = TextPosition {
@@ -492,28 +643,40 @@ fn parse_text_style(value: Option<&Value>) -> Result<Option<TextStyle>> {
         y: get_f32(position_obj, "y")?,
     };
 
-    let anchor = obj.get("anchor").and_then(|v| v.as_object()).map(|a| TextPosition {
-        x: get_f32(a, "x")?,
-        y: get_f32(a, "y")?,
-    });
+    let anchor = match obj.get("anchor").and_then(|v| v.as_object()) {
+        Some(a) => Some(TextPosition {
+            x: get_f32(a, "x")?,
+            y: get_f32(a, "y")?,
+        }),
+        None => None,
+    };
 
-    let stroke = obj.get("stroke").and_then(|v| v.as_object()).map(|s| TextStroke {
-        color: get_string(s, "color")?,
-        width_px: get_f32(s, "widthPx")?,
-    });
+    let stroke = match obj.get("stroke").and_then(|v| v.as_object()) {
+        Some(s) => Some(TextStroke {
+            color: get_string(s, "color")?,
+            width_px: get_f32(s, "widthPx")?,
+        }),
+        None => None,
+    };
 
-    let shadow = obj.get("shadow").and_then(|v| v.as_object()).map(|s| TextShadow {
-        color: get_string(s, "color")?,
-        blur_px: get_f32(s, "blurPx")?,
-        offset_x: get_f32(s, "offsetX")?,
-        offset_y: get_f32(s, "offsetY")?,
-    });
+    let shadow = match obj.get("shadow").and_then(|v| v.as_object()) {
+        Some(s) => Some(TextShadow {
+            color: get_string(s, "color")?,
+            blur_px: get_f32(s, "blurPx")?,
+            offset_x: get_f32(s, "offsetX")?,
+            offset_y: get_f32(s, "offsetY")?,
+        }),
+        None => None,
+    };
 
-    let background = obj.get("background").and_then(|v| v.as_object()).map(|b| TextBackground {
-        color: get_string(b, "color")?,
-        padding_px: get_f32_opt(b, "paddingPx"),
-        radius_px: get_f32_opt(b, "radiusPx"),
-    });
+    let background = match obj.get("background").and_then(|v| v.as_object()) {
+        Some(b) => Some(TextBackground {
+            color: get_string(b, "color")?,
+            padding_px: get_f32_opt(b, "paddingPx"),
+            radius_px: get_f32_opt(b, "radiusPx"),
+        }),
+        None => None,
+    };
 
     Ok(Some(TextStyle {
         text: get_string(obj, "text")?,
@@ -533,10 +696,16 @@ fn parse_text_style(value: Option<&Value>) -> Result<Option<TextStyle>> {
 }
 
 fn parse_caption_style(value: Option<&Value>) -> Result<Option<CaptionStyle>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
-    let obj = value.as_object().context("captionStyle must be an object")?;
+    let obj = value
+        .as_object()
+        .context("captionStyle must be an object")?;
     let align = match get_string(obj, "align")?.as_str() {
         "left" => TextAlign::Left,
         "center" => TextAlign::Center,
@@ -549,17 +718,23 @@ fn parse_caption_style(value: Option<&Value>) -> Result<Option<CaptionStyle>> {
         _ => CaptionPlacement::Bottom,
     };
 
-    let stroke = obj.get("stroke").and_then(|v| v.as_object()).map(|s| TextStroke {
-        color: get_string(s, "color")?,
-        width_px: get_f32(s, "widthPx")?,
-    });
+    let stroke = match obj.get("stroke").and_then(|v| v.as_object()) {
+        Some(s) => Some(TextStroke {
+            color: get_string(s, "color")?,
+            width_px: get_f32(s, "widthPx")?,
+        }),
+        None => None,
+    };
 
-    let shadow = obj.get("shadow").and_then(|v| v.as_object()).map(|s| TextShadow {
-        color: get_string(s, "color")?,
-        blur_px: get_f32(s, "blurPx")?,
-        offset_x: get_f32(s, "offsetX")?,
-        offset_y: get_f32(s, "offsetY")?,
-    });
+    let shadow = match obj.get("shadow").and_then(|v| v.as_object()) {
+        Some(s) => Some(TextShadow {
+            color: get_string(s, "color")?,
+            blur_px: get_f32(s, "blurPx")?,
+            offset_x: get_f32(s, "offsetX")?,
+            offset_y: get_f32(s, "offsetY")?,
+        }),
+        None => None,
+    };
 
     Ok(Some(CaptionStyle {
         font_family: get_string(obj, "fontFamily")?,
@@ -576,8 +751,12 @@ fn parse_caption_style(value: Option<&Value>) -> Result<Option<CaptionStyle>> {
 }
 
 fn parse_captions(value: Option<&Value>) -> Result<Vec<CaptionCue>> {
-    let Some(value) = value else { return Ok(Vec::new()); };
-    if matches!(value, Value::Null) { return Ok(Vec::new()); }
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(Vec::new());
+    }
 
     let items = value.as_array().context("captions must be an array")?;
     let mut out = Vec::with_capacity(items.len());
@@ -594,8 +773,12 @@ fn parse_captions(value: Option<&Value>) -> Result<Vec<CaptionCue>> {
 }
 
 fn parse_markers(value: Option<&Value>) -> Result<Vec<Marker>> {
-    let Some(value) = value else { return Ok(Vec::new()); };
-    if matches!(value, Value::Null) { return Ok(Vec::new()); }
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(Vec::new());
+    }
 
     let items = value.as_array().context("markers must be an array")?;
     let mut out = Vec::with_capacity(items.len());
@@ -611,8 +794,12 @@ fn parse_markers(value: Option<&Value>) -> Result<Vec<Marker>> {
 }
 
 fn parse_background(value: Option<&Value>) -> Result<Option<Background>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("background must be an object")?;
     let kind = get_string(obj, "kind")?;
@@ -629,8 +816,12 @@ fn parse_background(value: Option<&Value>) -> Result<Option<Background>> {
 }
 
 fn parse_transitions(value: Option<&Value>) -> Result<Vec<ClipTransition>> {
-    let Some(value) = value else { return Ok(Vec::new()); };
-    if matches!(value, Value::Null) { return Ok(Vec::new()); }
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if matches!(value, Value::Null) {
+        return Ok(Vec::new());
+    }
 
     let items = value.as_array().context("transitions must be an array")?;
     let mut out = Vec::with_capacity(items.len());
@@ -638,17 +829,21 @@ fn parse_transitions(value: Option<&Value>) -> Result<Vec<ClipTransition>> {
         let obj = item.as_object().context("transition must be an object")?;
         let kind = match get_string(obj, "kind")?.as_str() {
             "crossDissolve" => TransitionType::CrossDissolve,
+            "fade" => TransitionType::Fade,
             "wipe" => TransitionType::Wipe,
             "slide" => TransitionType::Slide,
             "zoom" => TransitionType::Zoom,
             "blur" => TransitionType::Blur,
             _ => anyhow::bail!("unknown transition type"),
         };
-        let direction = obj.get("direction").and_then(|v| v.as_str()).map(|d| match d {
-            "forward" => TransitionDirection::Forward,
-            "reverse" => TransitionDirection::Reverse,
-            _ => TransitionDirection::Forward,
-        });
+        let direction = match obj.get("direction").and_then(|v| v.as_str()) {
+            None => None,
+            Some("left") => Some(TransitionDirection::Left),
+            Some("right") => Some(TransitionDirection::Right),
+            Some("up") => Some(TransitionDirection::Up),
+            Some("down") => Some(TransitionDirection::Down),
+            Some(other) => anyhow::bail!("unknown transition direction: {other}"),
+        };
 
         out.push(ClipTransition {
             id: get_string(obj, "id")?,
@@ -663,17 +858,24 @@ fn parse_transitions(value: Option<&Value>) -> Result<Vec<ClipTransition>> {
 }
 
 fn parse_compound(value: Option<&Value>) -> Result<Option<CompoundContent>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("compound must be an object")?;
-    let clips_value = obj.get("clips")
+    let clips_value = obj
+        .get("clips")
         .and_then(|v| v.as_array())
         .context("compound.clips must be an array")?;
 
     let mut clips = Vec::with_capacity(clips_value.len());
     for item in clips_value {
-        let child_obj = item.as_object().context("compound child must be an object")?;
+        let child_obj = item
+            .as_object()
+            .context("compound child must be an object")?;
         clips.push(CompoundChild {
             id: get_string(child_obj, "id")?,
             name: get_string(child_obj, "name")?,
@@ -690,8 +892,12 @@ fn parse_compound(value: Option<&Value>) -> Result<Option<CompoundContent>> {
 }
 
 fn parse_adjustment(value: Option<&Value>) -> Result<Option<AdjustmentContent>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("adjustment must be an object")?;
     let effects = parse_effects(obj.get("effects"))?;
@@ -701,17 +907,24 @@ fn parse_adjustment(value: Option<&Value>) -> Result<Option<AdjustmentContent>> 
 }
 
 fn parse_tracking(value: Option<&Value>) -> Result<Option<MotionTrack>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("tracking must be an object")?;
-    let samples_value = obj.get("samples")
+    let samples_value = obj
+        .get("samples")
         .and_then(|v| v.as_array())
         .context("tracking.samples must be an array")?;
 
     let mut samples = Vec::with_capacity(samples_value.len());
     for item in samples_value {
-        let s_obj = item.as_object().context("tracking sample must be an object")?;
+        let s_obj = item
+            .as_object()
+            .context("tracking sample must be an object")?;
         samples.push(TrackSample {
             time: MediaTime::from_ticks(get_i64(s_obj, "time")?),
             x: get_f32(s_obj, "x")?,
@@ -720,8 +933,11 @@ fn parse_tracking(value: Option<&Value>) -> Result<Option<MotionTrack>> {
     }
 
     let source = match obj.get("source").and_then(|v| v.as_str()) {
-        Some("auto") => TrackSource::Auto,
-        _ => TrackSource::Manual,
+        Some("manual") => TrackSource::Manual,
+        // "auto" accepted for compatibility with older files.
+        Some("detector" | "auto") => TrackSource::Detector,
+        None => TrackSource::Manual,
+        Some(other) => anyhow::bail!("unknown tracking source: {other}"),
     };
 
     Ok(Some(MotionTrack {
@@ -733,17 +949,24 @@ fn parse_tracking(value: Option<&Value>) -> Result<Option<MotionTrack>> {
 }
 
 fn parse_multicam(value: Option<&Value>) -> Result<Option<MulticamContent>> {
-    let Some(value) = value else { return Ok(None); };
-    if matches!(value, Value::Null) { return Ok(None); }
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
 
     let obj = value.as_object().context("multicam must be an object")?;
-    let angles_value = obj.get("angles")
+    let angles_value = obj
+        .get("angles")
         .and_then(|v| v.as_array())
         .context("multicam.angles must be an array")?;
 
     let mut angles = Vec::with_capacity(angles_value.len());
     for item in angles_value {
-        let angle_obj = item.as_object().context("multicam angle must be an object")?;
+        let angle_obj = item
+            .as_object()
+            .context("multicam angle must be an object")?;
         angles.push(MulticamAngle {
             id: get_string(angle_obj, "id")?,
             name: get_string(angle_obj, "name")?,
@@ -754,7 +977,10 @@ fn parse_multicam(value: Option<&Value>) -> Result<Option<MulticamContent>> {
 
     let active_angle_id = get_string(obj, "activeAngleId")?;
 
-    Ok(Some(MulticamContent { angles, active_angle_id }))
+    Ok(Some(MulticamContent {
+        angles,
+        active_angle_id,
+    }))
 }
 
 // --- JSON helpers ---
@@ -777,11 +1003,14 @@ fn get_i64(obj: &Map<String, Value>, key: &str) -> Result<i64> {
 }
 
 fn get_i64_opt(obj: &Map<String, Value>, key: &str) -> Option<i64> {
-    obj.get(key).and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+    obj.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
 }
 
 fn get_u32(obj: &Map<String, Value>, key: &str) -> Result<u32> {
-    get_i64(obj, key)?.try_into().map_err(|_| anyhow::anyhow!("{key} out of range"))
+    get_i64(obj, key)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{key} out of range"))
 }
 
 fn get_f32(obj: &Map<String, Value>, key: &str) -> Result<f32> {

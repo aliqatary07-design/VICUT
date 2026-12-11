@@ -1,7 +1,7 @@
-use anyhow::{Result, Context};
-use std::path::Path;
-use vicut_core::{Project, MediaTime};
 use crate::load_project;
+use anyhow::Result;
+use std::path::Path;
+use vicut_core::Project;
 
 pub fn inspect(file: &Path, format: &str) -> Result<()> {
     let loaded = load_project(file)?;
@@ -91,7 +91,7 @@ fn tracks_summary(project: &Project) -> serde_json::Value {
 fn track_summary(track: &vicut_core::Track, order: usize) -> serde_json::Value {
     serde_json::json!({
         "id": track.id,
-        "kind": format!("{:?}", track.kind).toLowercase(),
+        "kind": format!("{:?}", track.kind).to_lowercase(),
         "name": track.name,
         "order": order,
         "muted": track.muted,
@@ -134,7 +134,7 @@ fn clip_summary(clip: &vicut_core::Clip, track_id: &str) -> serde_json::Value {
         "endSec": clip.end().as_seconds(),
         "durationSec": clip.duration.as_seconds(),
         "sourceInTicks": clip.source_in.as_ticks(),
-        "sourceOutTicks": (clip.source_in.as_ticks() as f32 + clip.duration.as_ticks() as f32 * clip.speed).round() as i64,
+        "sourceOutTicks": (clip.source_in.as_ticks() as f64 + clip.duration.as_ticks() as f64 * clip.speed as f64).round() as i64,
         "speed": clip.speed,
         "volume": clip.volume,
         "fadeInTicks": clip.fade_in.as_ticks(),
@@ -159,14 +159,32 @@ fn print_project_summary(project: &Project) {
     println!("  Name:        {}", project.name);
     println!("  ID:          {}", project.id);
     println!("  Canvas:      {}x{}", project.width, project.height);
-    println!("  Frame Rate:  {}/{} ({:.3} fps)", project.fps.numerator, project.fps.denominator, project.fps.as_f64());
-    println!("  Duration:    {:.3}s ({} ticks)", project.duration().as_seconds(), project.duration().as_ticks());
+    println!(
+        "  Frame Rate:  {}/{} ({:.3} fps)",
+        project.fps.numerator,
+        project.fps.denominator,
+        project.fps.as_f64()
+    );
+    println!(
+        "  Duration:    {:.3}s ({} ticks)",
+        project.duration().as_seconds(),
+        project.duration().as_ticks()
+    );
     match &project.background {
         Some(vicut_core::Background::Color(c)) => println!("  Background:  color {}", c),
-        Some(vicut_core::Background::Gradient { from, to, angle }) => println!("  Background:  gradient {}→{} @{}°", from, to, angle),
+        Some(vicut_core::Background::Gradient { from, to, angle }) => {
+            println!("  Background:  gradient {}→{} @{}°", from, to, angle)
+        }
         None => println!("  Background:  default"),
     }
-    println!("  Caption Style: {}", if project.caption_style.is_some() { "custom" } else { "default" });
+    println!(
+        "  Caption Style: {}",
+        if project.caption_style.is_some() {
+            "custom"
+        } else {
+            "default"
+        }
+    );
     println!();
 }
 
@@ -188,8 +206,42 @@ fn print_track_summary(track: &vicut_core::Track, order: usize, kind: &str) {
         if track.locked { "locked" } else { "" },
         if !track.visible { "hidden" } else { "" },
         if track.solo { "solo" } else { "" },
-    ].iter().filter(|s| !s.is_empty()).map(|s| *s).collect::<Vec<_>>().join(", ");
-    println!("  [{}] {} ({}) — {} clips, {:.3}s {}", order, track.name, kind, track.clips.len(), track.duration().as_seconds(), if flags.is_empty() { "" } else { &format!("[{}]", flags) });
+    ]
+    .iter()
+    .filter(|s| !s.is_empty())
+    .map(|s| *s)
+    .collect::<Vec<_>>()
+    .join(", ");
+    let flags_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("[{flags}]")
+    };
+    println!(
+        "  [{}] {} ({}) — {} clips, {:.3}s {}",
+        order,
+        track.name,
+        kind,
+        track.clips.len(),
+        track.duration().as_seconds(),
+        flags_str
+    );
+}
+
+fn print_clip_summary(clip: &vicut_core::Clip, track_id: &str) {
+    let asset = clip.asset_id.as_deref().unwrap_or("(no asset)");
+    println!(
+        "  {} \"{}\" [{}] {:.3}s→{:.3}s ({:.3}s) src+{:.3}s @{}x asset {}",
+        clip.id,
+        clip.name,
+        track_id,
+        clip.start.as_seconds(),
+        clip.end().as_seconds(),
+        clip.duration.as_seconds(),
+        clip.source_in.as_seconds(),
+        clip.speed,
+        asset,
+    );
 }
 
 fn print_clips_summary(project: &Project) {
@@ -214,7 +266,13 @@ fn print_clips_summary(project: &Project) {
     if !project.captions.is_empty() {
         println!("═══ Captions ═══");
         for c in &project.captions {
-            println!("  {} [{:.3}s → {:.3}s] \"{}\"", c.id, c.start.as_seconds(), c.end.as_seconds(), c.text);
+            println!(
+                "  {} [{:.3}s → {:.3}s] \"{}\"",
+                c.id,
+                c.start.as_seconds(),
+                c.end.as_seconds(),
+                c.text
+            );
         }
         println!();
     }
@@ -228,7 +286,14 @@ fn print_clips_summary(project: &Project) {
     if !project.transitions.is_empty() {
         println!("═══ Transitions ═══");
         for t in &project.transitions {
-            println!("  {} @ {:.3}s ({:.3}s) {:?} on {}", t.id, t.at.as_seconds(), t.duration.as_seconds(), t.kind, t.track_id);
+            println!(
+                "  {} @ {:.3}s ({:.3}s) {:?} on {}",
+                t.id,
+                t.at.as_seconds(),
+                t.duration.as_seconds(),
+                t.kind,
+                t.track_id
+            );
         }
     }
 }

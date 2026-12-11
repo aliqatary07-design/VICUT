@@ -18,6 +18,8 @@
 //! carries every input those stages need, and the Export panel writes both
 //! artifacts to disk today.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 use vicut_core::{Background, CaptionCue, Clip, ClipTransition, FrameRate, Project, TrackKind};
 
@@ -321,7 +323,7 @@ fn segment_for(
         end_ticks: clip.start.as_ticks() + duration,
         duration_ticks: duration,
         source_in_ticks: source_in,
-        source_out_ticks: (source_in as f32 + duration as f32 * clip.speed).round() as i64,
+        source_out_ticks: (source_in as f64 + duration as f64 * clip.speed as f64).round() as i64,
         speed: clip.speed,
         volume: clip.volume,
         fade_in_ticks: clip.fade_in.as_ticks(),
@@ -343,6 +345,201 @@ fn segment_for(
             .as_ref()
             .map(crate::project_file::text_style_to_json),
     }
+}
+
+/// Pure adapter from the core document + session bin to vicut-media's
+/// decoupled [`vicut_media::ExportSpec`] (plain i64 ticks, no GPUI/core
+/// types leak into the media engine).
+///
+/// Mapping policy:
+/// - total duration and canvas/fps come from the project; the canvas must
+///   be even-sized (MP4/yuv420p constraint) or this returns `Err`;
+/// - video lanes composite in render order (main bottom, overlays above)
+///   as ascending `z_index`; muted/invisible lanes are skipped;
+/// - multicam clips resolve to the active angle, compounds expand to
+///   their children (fades zeroed, parent opacity), adjustment/text
+///   clips are skipped (they have no media to decode);
+/// - a clip whose `asset_id` cannot be resolved in the bin is a hard
+///   error (never a silent drop); clips with no asset at all (title
+///   cards) produce no segment.
+pub fn build_export_spec(
+    project: &Project,
+    assets: &[crate::media::DesktopAsset],
+    output_path: std::path::PathBuf,
+) -> Result<vicut_media::ExportSpec, String> {
+    let total_duration_ticks = crate::timeline_state::project_duration_ticks(project);
+    if total_duration_ticks <= 0 {
+        return Err("cannot export an empty timeline".to_string());
+    }
+    if project.width == 0
+        || project.height == 0
+        || project.width % 2 != 0
+        || project.height % 2 != 0
+    {
+        return Err(format!(
+            "canvas {}x{} must be positive and even-sized for MP4 export",
+            project.width, project.height
+        ));
+    }
+    let background_hex = match &project.background {
+        Some(Background::Color(hex)) => hex.clone(),
+        Some(Background::Gradient { from, .. }) => from.clone(),
+        None => "000000".to_string(),
+    };
+    // Missing-on-disk assets resolve to None here, so every caller fails
+    // loudly with `missing_asset` instead of encoding a dead path.
+    let asset_path = |asset_id: &str| {
+        assets
+            .iter()
+            .find(|a| a.id == asset_id)
+            .filter(|a| !a.missing)
+            .map(|a| a.path.clone())
+    };
+    let missing_asset = |clip_id: &str, asset_id: &str| {
+        format!(
+            "clip {clip_id} references missing asset {asset_id} — relink or reimport the media before exporting"
+        )
+    };
+    // Active-angle media for multicam clips, the clip's own asset otherwise.
+    let resolved = |clip: &Clip| -> Option<(String, vicut_core::MediaTime)> {
+        match clip
+            .multicam
+            .as_ref()
+            .and_then(vicut_core::resolve_multicam_source)
+        {
+            Some(angle) => angle.asset_id.clone().map(|id| (id, angle.source_in)),
+            None => clip.asset_id.clone().map(|id| (id, clip.source_in)),
+        }
+    };
+
+    let mut video_segments = Vec::new();
+    let mut video_lanes: Vec<&vicut_core::Track> = vec![&project.tracks.main];
+    video_lanes.extend(project.tracks.overlay.iter());
+    for (order, track) in video_lanes.iter().enumerate() {
+        if track.muted || !track.visible {
+            continue;
+        }
+        for clip in &track.clips {
+            let opacity = vicut_core::resolve_motion(
+                clip.start,
+                &clip.keyframes,
+                &clip.transform,
+                clip.start,
+            )
+            .opacity
+            .clamp(0.0, 1.0);
+            if let Some(compound) = &clip.compound {
+                for expanded in
+                    vicut_core::expand_compound(clip.start, clip.duration, &compound.clips)
+                {
+                    let Some(asset_id) = expanded.asset_id.clone() else {
+                        continue;
+                    };
+                    let Some(path) = asset_path(&asset_id) else {
+                        return Err(missing_asset(&clip.id, &asset_id));
+                    };
+                    video_segments.push(vicut_media::ExportVideoSegment {
+                        path,
+                        timeline_start_ticks: expanded.start.as_ticks(),
+                        duration_ticks: expanded.duration.as_ticks(),
+                        source_in_ticks: expanded.source_in.as_ticks(),
+                        speed: expanded.speed as f64,
+                        opacity,
+                        fade_in_ticks: 0,
+                        fade_out_ticks: 0,
+                        z_index: order as i32,
+                    });
+                }
+                continue;
+            }
+            if clip.adjustment.is_some() || clip.text.is_some() {
+                continue;
+            }
+            let Some((asset_id, source_in)) = resolved(clip) else {
+                continue;
+            };
+            let Some(path) = asset_path(&asset_id) else {
+                return Err(missing_asset(&clip.id, &asset_id));
+            };
+            video_segments.push(vicut_media::ExportVideoSegment {
+                path,
+                timeline_start_ticks: clip.start.as_ticks(),
+                duration_ticks: clip.duration.as_ticks(),
+                source_in_ticks: source_in.as_ticks(),
+                speed: clip.speed as f64,
+                opacity,
+                fade_in_ticks: clip.fade_in.as_ticks(),
+                fade_out_ticks: clip.fade_out.as_ticks(),
+                z_index: order as i32,
+            });
+        }
+    }
+
+    let mut audio_segments = Vec::new();
+    for track in &project.tracks.audio {
+        if track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if let Some(compound) = &clip.compound {
+                for expanded in
+                    vicut_core::expand_compound(clip.start, clip.duration, &compound.clips)
+                {
+                    let Some(asset_id) = expanded.asset_id.clone() else {
+                        continue;
+                    };
+                    let Some(path) = asset_path(&asset_id) else {
+                        return Err(missing_asset(&clip.id, &asset_id));
+                    };
+                    audio_segments.push(vicut_media::ExportAudioSegment {
+                        path,
+                        timeline_start_ticks: expanded.start.as_ticks(),
+                        duration_ticks: expanded.duration.as_ticks(),
+                        source_in_ticks: expanded.source_in.as_ticks(),
+                        speed: expanded.speed as f64,
+                        volume: expanded.volume,
+                        fade_in_ticks: 0,
+                        fade_out_ticks: 0,
+                    });
+                }
+                continue;
+            }
+            if clip.adjustment.is_some() || clip.text.is_some() {
+                continue;
+            }
+            let Some((asset_id, source_in)) = resolved(clip) else {
+                continue;
+            };
+            let Some(path) = asset_path(&asset_id) else {
+                return Err(missing_asset(&clip.id, &asset_id));
+            };
+            audio_segments.push(vicut_media::ExportAudioSegment {
+                path,
+                timeline_start_ticks: clip.start.as_ticks(),
+                duration_ticks: clip.duration.as_ticks(),
+                source_in_ticks: source_in.as_ticks(),
+                speed: clip.speed as f64,
+                volume: clip.volume,
+                fade_in_ticks: clip.fade_in.as_ticks(),
+                fade_out_ticks: clip.fade_out.as_ticks(),
+            });
+        }
+    }
+
+    Ok(vicut_media::ExportSpec {
+        total_duration_ticks,
+        background_hex,
+        settings: vicut_media::ExportSettings {
+            width: project.width,
+            height: project.height,
+            fps_num: project.fps.numerator,
+            fps_den: project.fps.denominator.max(1),
+            ..vicut_media::ExportSettings::default()
+        },
+        video_segments,
+        audio_segments,
+        output_path,
+    })
 }
 
 /// Serialize a plan to canonical JSON (object keys sorted; arrays in the
@@ -580,7 +777,7 @@ pub fn render_plan_to_edl(plan: &RenderPlan) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vicut_core::{Clip, ClipTimeMap, ClipTransform, FrameRate};
+    use vicut_core::{Clip, ClipTimeMap, ClipTransform, FrameRate, MediaTime};
 
     fn leaf_clip(id: &str, track_id: &str, start: i64, duration: i64) -> Clip {
         Clip {
@@ -642,6 +839,41 @@ mod tests {
         assert_eq!(plan.duration_ticks, 120_000);
         let reparsed = build_render_plan(&project);
         assert_eq!(hash_render_plan(&plan), hash_render_plan(&reparsed));
+    }
+
+    #[test]
+    fn export_spec_adapter_resolves_assets_and_rejects_missing() {
+        let project = demo_project();
+        // demo clips reference asset_1, which is not in the session bin yet.
+        let err = build_export_spec(&project, &[], PathBuf::from("out.mp4"))
+            .expect_err("missing asset must fail the adapter");
+        assert!(err.contains("asset_1"), "error names the asset: {err}");
+
+        let assets = vec![crate::media::DesktopAsset {
+            id: "asset_1".to_string(),
+            name: "clip.mp4".to_string(),
+            kind: crate::media::MediaKind::Video,
+            mime_type: "video/mp4".to_string(),
+            size_bytes: 10,
+            path: PathBuf::from("clip.mp4"),
+            duration_ticks: 120_000,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: true,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: false,
+        }];
+        let spec = build_export_spec(&project, &assets, PathBuf::from("out.mp4"))
+            .expect("resolved assets build a spec");
+        assert_eq!(spec.total_duration_ticks, 120_000);
+        assert_eq!(spec.settings.width, 1920);
+        assert_eq!(spec.settings.height, 1080);
+        assert_eq!(spec.video_segments.len(), 2);
+        assert_eq!(spec.video_segments[0].timeline_start_ticks, 0);
     }
 
     #[test]

@@ -11,6 +11,9 @@
 //! - [`save_json`] writes a v4 envelope with the same camelCase field
 //!   names, so `importProjectJSON` on the web accepts desktop output and
 //!   vice versa.
+//! - The desktop media bin persists as `desktopAssets` records beside the
+//!   envelope's `project` (see [`save_json_with_assets`]); web files without
+//!   the key open with an empty bin.
 //! - [`DocExtras`] is the lossless sidecar: web-only payloads the Rust core
 //!   has no fields for (`ducking`, `audioFx`, compound-child render extras,
 //!   and any unknown future keys) are stashed per id on load and merged
@@ -26,12 +29,14 @@ use serde_json::{Map, Value};
 use vicut_core::{
     AdjustmentContent, AnimProp, Background, BlendMode, CaptionCue, CaptionPlacement, Clip,
     ClipTimeMap, ClipTransform, ClipTransition, CompoundChild, CompoundContent, CurveData,
-    CurvePoint, Easing, Effect, EffectMask, EffectParams, EffectType, FrameRate, LutData, Marker,
-    MaskKind, MediaTime, MotionTrack, MulticamAngle, MulticamContent, Project, RemapKey,
+    CurvePoint, Easing, Effect, EffectMask, EffectParams, EffectType, FrameRate, Keyframe, LutData,
+    Marker, MaskKind, MediaTime, MotionTrack, MulticamAngle, MulticamContent, Project, RemapKey,
     SceneTracks, SpeedKey, TextAlign, TextBackground, TextPosition, TextShadow, TextStroke,
     TextStyle, Track, TrackKind, TrackSample, TrackSource, TransitionDirection, TransitionType,
     WheelsData,
 };
+
+use crate::media::{AssetRecord, DesktopAsset, MediaKind};
 
 /// On-disk schema written by [`save_json`].
 ///
@@ -46,7 +51,7 @@ pub const MIN_SUPPORTED_PROJECT_JSON_VERSION: u32 = 1;
 /// The Rust core is the source of truth for everything it models; this map
 /// only carries what the core has no fields for, so a web → desktop → web
 /// round-trip is lossless.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DocExtras {
     /// Unknown top-level `project` keys (never `version`/`project` itself).
     pub project_extra: Map<String, Value>,
@@ -97,6 +102,10 @@ impl DocExtras {
 pub struct LoadedProject {
     pub project: Project,
     pub extras: DocExtras,
+    /// Persisted desktop media bin (empty for web-written files). Assets are
+    /// rebuilt with probe fields blank and `missing` set from disk state;
+    /// background hydration re-measures them after open.
+    pub assets: Vec<DesktopAsset>,
 }
 
 /// Why a project file was rejected.
@@ -344,7 +353,83 @@ pub fn load_json(text: &str) -> Result<LoadedProject, ProjectFileError> {
     }
 
     let doc = as_object(doc_value, "project")?;
-    parse_project(doc, "project")
+    let mut loaded = parse_project(doc, "project")?;
+    // Desktop media bin: envelope sibling first, project-doc key as fallback.
+    // Absent in web-written files — those open with an empty bin.
+    let records = parse_asset_records(root_obj.get("desktopAssets"))
+        .or_else(|| parse_asset_records(doc.get("desktopAssets")))
+        .unwrap_or_default();
+    loaded.assets = records.into_iter().map(DesktopAsset::from_record).collect();
+    Ok(loaded)
+}
+
+/// Parse the envelope's `desktopAssets` array into records. Entries without
+/// a usable `id`/`kind`/`path` are skipped (forward compatibility with
+/// record shapes this build does not understand); everything else migrates
+/// additively like the rest of the document.
+fn parse_asset_records(value: Option<&Value>) -> Option<Vec<AssetRecord>> {
+    let items = value.and_then(Value::as_array)?;
+    let mut records = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let Some(kind) = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(MediaKind::from_name)
+        else {
+            continue;
+        };
+        let path = obj.get("path").and_then(Value::as_str).unwrap_or("");
+        if id.trim().is_empty() || path.is_empty() {
+            continue;
+        }
+        let path_buf = std::path::PathBuf::from(path);
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                path_buf
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "media".to_string());
+        records.push(AssetRecord {
+            id: id.to_string(),
+            name,
+            kind,
+            mime_type: obj
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            size_bytes: obj.get("size").and_then(Value::as_u64).unwrap_or(0),
+            path: path_buf,
+            duration_ticks: obj
+                .get("durationTicks")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+        });
+    }
+    Some(records)
+}
+
+/// Serialize one persisted asset record for the envelope's `desktopAssets`.
+fn asset_record_to_json(record: &AssetRecord) -> Value {
+    serde_json::json!({
+        "id": record.id,
+        "name": record.name,
+        "kind": record.kind.as_str(),
+        "mime": record.mime_type,
+        "size": record.size_bytes,
+        "durationTicks": record.duration_ticks,
+        "path": record.path.to_string_lossy(),
+    })
 }
 
 /// Serialize a document to a v4 `{ version, project }` envelope.
@@ -353,6 +438,17 @@ pub fn load_json(text: &str) -> Result<LoadedProject, ProjectFileError> {
 /// keys (core-managed keys always win), so web → desktop → web round-trips
 /// are lossless. `updatedAt` is stamped fresh, like the web store.
 pub fn save_json(project: &Project, extras: &DocExtras) -> String {
+    save_json_with_assets(project, extras, &[])
+}
+
+/// Like [`save_json`], plus the desktop media bin as `desktopAssets`
+/// records beside the envelope's `project` (omitted when empty, so files
+/// saved without a bin stay byte-identical to the web shape).
+pub fn save_json_with_assets(
+    project: &Project,
+    extras: &DocExtras,
+    assets: &[AssetRecord],
+) -> String {
     let mut doc = project_to_json(project);
 
     // Merge stashed unknown top-level fields (core keys win).
@@ -369,10 +465,16 @@ pub fn save_json(project: &Project, extras: &DocExtras) -> String {
         attach_clip_extras(doc_obj, extras);
     }
 
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "version": PROJECT_JSON_VERSION,
         "project": doc,
     });
+    if !assets.is_empty() {
+        let records: Vec<Value> = assets.iter().map(asset_record_to_json).collect();
+        if let Some(obj) = envelope.as_object_mut() {
+            obj.insert("desktopAssets".to_string(), Value::Array(records));
+        }
+    }
     serde_json::to_string_pretty(&envelope)
         .unwrap_or_else(|_| "{\"version\":4,\"project\":{}}".to_string())
 }
@@ -565,7 +667,12 @@ fn parse_project(doc: &Map<String, Value>, path: &str) -> Result<LoadedProject, 
         )));
     }
 
-    Ok(LoadedProject { project, extras })
+    Ok(LoadedProject {
+        project,
+        extras,
+        // Attached by `load_json` from the envelope's `desktopAssets`.
+        assets: Vec::new(),
+    })
 }
 
 fn parse_frame_rate(value: Option<&Value>, path: &str) -> Result<FrameRate, ProjectFileError> {
@@ -2395,6 +2502,53 @@ mod tests {
         let doc = &saved["project"];
         assert_eq!(doc["tracks"]["main"]["ducking"]["depthDb"], 6);
         assert_eq!(doc["tracks"]["main"]["clips"][0]["audioFx"]["pitchSt"], 2);
+    }
+
+    #[test]
+    fn desktop_assets_round_trip_and_missing_is_disk_checked() {
+        let project =
+            Project::new("p", "T", 320, 240, FrameRate::fps30(), "main").expect("project");
+        let extras = DocExtras::default();
+
+        // No records: no `desktopAssets` key, reloads with an empty bin
+        // (web-written files take this path).
+        let plain = save_json(&project, &extras);
+        assert!(!plain.contains("desktopAssets"));
+        let loaded = load_json(&plain).expect("plain file");
+        assert!(loaded.assets.is_empty());
+
+        // Records persist; `missing` reflects disk state at load time.
+        let present = std::env::temp_dir().join("vicut_asset_roundtrip_present.mp4");
+        std::fs::write(&present, [0u8; 8]).unwrap();
+        let records = vec![
+            AssetRecord {
+                id: "asset_a".to_string(),
+                name: "a.mp4".to_string(),
+                kind: MediaKind::Video,
+                mime_type: "video/mp4".to_string(),
+                size_bytes: 8,
+                path: present.clone(),
+                duration_ticks: 240_000,
+            },
+            AssetRecord {
+                id: "asset_b".to_string(),
+                name: "b.mp4".to_string(),
+                kind: MediaKind::Video,
+                mime_type: "video/mp4".to_string(),
+                size_bytes: 0,
+                path: std::path::PathBuf::from("vicut_definitely_missing_asset_b.mp4"),
+                duration_ticks: 0,
+            },
+        ];
+        let saved = save_json_with_assets(&project, &extras, &records);
+        assert!(saved.contains("desktopAssets"), "bin persisted: {saved}");
+        let loaded = load_json(&saved).expect("file with assets");
+        assert_eq!(loaded.assets.len(), 2);
+        assert_eq!(loaded.assets[0].id, "asset_a");
+        assert!(!loaded.assets[0].missing, "present file is not missing");
+        assert_eq!(loaded.assets[0].duration_ticks, 240_000);
+        assert!(loaded.assets[1].missing, "absent file is missing");
+        std::fs::remove_file(&present).ok();
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! Preview panel: transport + what plays at the playhead.
 //!
 //! Layers, timecode, captions, and grades come from the real composition
-//! ([`crate::preview_model::compose_preview`]); only pixel decoding is still
-//! a placeholder, and the panel says so instead of faking frames.
+//! ([`crate::preview_model::compose_preview`]); every ready layer is
+//! decoded in the background by `vicut-media` and composited (opacity +
+//! fade envelopes, z-order) into the monitor's GPUI `RenderImage`.
 
-use gpui::{Context, Entity, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{Context, Entity, ObjectFit, Subscription, Window, div, img, prelude::*, px, relative};
 
 use crate::components::{Badge, BadgeVariant, Button, ButtonSize, Label};
 use crate::editor::EditorState;
@@ -44,6 +45,25 @@ impl Render for Preview {
         let progress = (frame.at_ticks as f64 / duration as f64).clamp(0.0, 1.0);
         let playing = state.playing;
         let editor = self.editor.clone();
+        if state.preview_decode_key().is_some() {
+            let decode_editor = editor.clone();
+            window.on_next_frame(move |_window, cx| {
+                decode_editor
+                    .update(cx, |editor, cx| editor.request_preview_decode(cx))
+                    .ok();
+            });
+        }
+        if let Some(previous) = state.prev_frame_to_drop.clone() {
+            let drop_editor = editor.clone();
+            window.on_next_frame(move |_window, cx| {
+                cx.drop_image(previous.clone(), None);
+                drop_editor
+                    .update(cx, |editor, _cx| {
+                        editor.prev_frame_to_drop = None;
+                    })
+                    .ok();
+            });
+        }
 
         let mut layers = div().flex().flex_col().gap_1().overflow_y_scroll();
         if frame.layers.is_empty() {
@@ -97,6 +117,8 @@ impl Render for Preview {
                 .on_click(move |_, _, cx| {
                     editor.update(cx, |editor, cx| {
                         action(editor);
+                        editor.request_preview_decode(cx);
+                        editor.after_playhead_move(cx);
                         cx.notify();
                     });
                 })
@@ -143,6 +165,8 @@ impl Render for Preview {
                             .on_click(move |_, _, cx| {
                                 editor.update(cx, |editor, cx| {
                                     editor.toggle_play();
+                                    editor.request_preview_decode(cx);
+                                    editor.after_playhead_move(cx);
                                     cx.notify();
                                 });
                             })
@@ -164,6 +188,76 @@ impl Render for Preview {
                             .rounded_full()
                             .bg(colors.primary)
                             .w(relative(progress as f32)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .relative()
+                    .h(px(260.0))
+                    .mx_3()
+                    .mt_2()
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(gpui::rgb(0x000000))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(match &state.preview_image {
+                        Some((_, _, image)) => img(image.clone())
+                            .object_fit(ObjectFit::Contain)
+                            .w_full()
+                            .h_full()
+                            .into_any_element(),
+                        None => Label::new(
+                            if state.preview_decode_pending
+                                || frame
+                                    .layers
+                                    .iter()
+                                    .any(|layer| layer.status == LayerStatus::Ready)
+                            {
+                                "Decoding preview frame…".to_string()
+                            } else {
+                                "No decoded frame at the playhead — place media, then press Play."
+                                    .to_string()
+                            },
+                        )
+                        .muted()
+                        .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(6.0))
+                            .right(px(6.0))
+                            .px_2()
+                            .py_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.card)
+                            .text_sm()
+                            .text_color(colors.muted_foreground)
+                            .child(format!(
+                                "{}x{} · {} layer(s) · {}",
+                                if state.preview_canvas_size.0 == 0 {
+                                    state.project.width
+                                } else {
+                                    state.preview_canvas_size.0
+                                },
+                                if state.preview_canvas_size.1 == 0 {
+                                    state.project.height
+                                } else {
+                                    state.preview_canvas_size.1
+                                },
+                                frame
+                                    .layers
+                                    .iter()
+                                    .filter(|layer| layer.status == LayerStatus::Ready)
+                                    .count(),
+                                frame.timecode,
+                            )),
                     ),
             )
             .child(
@@ -205,11 +299,7 @@ impl Render for Preview {
                                     frame.missing_assets.join(", ")
                                 )),
                         )
-                    })
-                    .child(
-                        Label::new("Pixel decode is not wired yet — layers list what will render.")
-                            .muted(),
-                    ),
+                    }),
             )
     }
 }

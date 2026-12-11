@@ -129,6 +129,13 @@ pub fn are_kinds_compatible(a: TrackKind, b: TrackKind) -> bool {
     )
 }
 
+/// Shift a source offset by a timeline delta at the clip's speed.
+/// Computed in `f64` tick space: `f32` loses integer precision above
+/// ~16.7M ticks (~140s at 120kHz), which drifts frames on long clips.
+fn shifted_source_in(source_in: MediaTime, delta_ticks: i64, speed: f32) -> i64 {
+    (source_in.as_ticks() as f64 + delta_ticks as f64 * speed as f64).round() as i64
+}
+
 fn check_unlocked(track: &Track) -> Result<(), ValidationError> {
     if track.locked {
         return Err(ValidationError::TrackLocked {
@@ -910,14 +917,17 @@ impl Project {
     ) -> Result<(), ValidationError> {
         let name: String = name.into();
         let name = name.trim().to_string();
-        let marker = self
+        // Validate a candidate clone first so a rejected name never
+        // leaves the marker mutated with an invalid name.
+        let idx = self
             .markers
-            .iter_mut()
-            .find(|m| m.id == marker_id)
+            .iter()
+            .position(|m| m.id == marker_id)
             .ok_or(ValidationError::InvalidMarker)?;
-        marker.name = name;
-        let owned = marker.clone();
-        validate_marker(&owned)?;
+        let mut candidate = self.markers[idx].clone();
+        candidate.name = name;
+        validate_marker(&candidate)?;
+        self.markers[idx] = candidate;
         Ok(())
     }
 
@@ -1049,7 +1059,16 @@ impl Project {
             return Err(ValidationError::NonPositiveDuration);
         }
         let delta = new_start.as_ticks() - s.as_ticks();
-        clip.source_in = clip.source_in.saturating_add(MediaTime::from_ticks(delta));
+        // Source advances by delta * speed (not bare delta) — matches
+        // ripple_trim_start/roll/slip/slide. Compound parents keep
+        // source_in == 0 by validation, so skip the shift for them.
+        if clip.compound.is_none() {
+            let shifted = shifted_source_in(clip.source_in, delta, clip.speed);
+            if shifted < 0 {
+                return Err(ValidationError::InvalidSourceIn);
+            }
+            clip.source_in = MediaTime::from_ticks(shifted);
+        }
         clip.start = new_start;
         clip.duration = MediaTime::from_ticks(e.as_ticks() - new_start.as_ticks());
         self.apply_updated(track_id, clip)?;
@@ -1100,23 +1119,92 @@ impl Project {
             return Err(ValidationError::DuplicateId { id: second_id });
         }
         let delta = at.as_ticks() - s.as_ticks();
+        let original = first.clone();
+
+        // A compound child straddling the cut cannot be represented in
+        // either half without inventing a child; refuse before mutating.
+        if let Some(compound) = &original.compound {
+            for child in &compound.clips {
+                let child_start = child.start.as_ticks();
+                let child_end = child_start + child.duration.as_ticks();
+                if child_start < delta && child_end > delta {
+                    return Err(ValidationError::InvalidCompound {
+                        reason: "cannot split a compound clip through a child clip"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut second = original.clone();
         first.duration = MediaTime::from_ticks(delta);
-        let mut second = first.clone();
         second.id = second_id;
-        second.name = format!("{} (2)", first.name);
+        second.name = format!("{} (2)", original.name);
         second.start = at;
         second.duration = MediaTime::from_ticks(e.as_ticks() - at.as_ticks());
-        second.source_in = second.source_in.saturating_add(MediaTime::from_ticks(delta));
+        if original.compound.is_none() {
+            let shifted = shifted_source_in(original.source_in, delta, original.speed);
+            if shifted < 0 {
+                return Err(ValidationError::InvalidSourceIn);
+            }
+            second.source_in = MediaTime::from_ticks(shifted);
+        }
 
-        // Apply first half, then insert second half (validates against all).
-        self.apply_updated(track_id, first)?;
+        // Rebase clip-relative keys/samples onto their half (times are
+        // 0..=duration per half). A key exactly at the cut lands in both
+        // halves (at `delta` in the first, at 0 in the second).
+        first.keyframes.retain(|k| k.time.as_ticks() <= delta);
+        second.keyframes.retain(|k| k.time.as_ticks() >= delta);
+        for k in &mut second.keyframes {
+            k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
+        }
+        first.time_map.speed_keys.retain(|k| k.time.as_ticks() <= delta);
+        second.time_map.speed_keys.retain(|k| k.time.as_ticks() >= delta);
+        for k in &mut second.time_map.speed_keys {
+            k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
+        }
+        first.time_map.remap_keys.retain(|k| k.time.as_ticks() <= delta);
+        second.time_map.remap_keys.retain(|k| k.time.as_ticks() >= delta);
+        for k in &mut second.time_map.remap_keys {
+            k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
+        }
+        if let Some(tracking) = &mut first.tracking {
+            tracking.samples.retain(|s| s.time.as_ticks() <= delta);
+        }
+        if let Some(tracking) = &mut second.tracking {
+            tracking.samples.retain(|s| s.time.as_ticks() >= delta);
+            for s in &mut tracking.samples {
+                s.time = MediaTime::from_ticks(s.time.as_ticks() - delta);
+            }
+        }
+        if let Some(compound) = &mut second.compound {
+            compound.clips.retain(|c| c.start.as_ticks() >= delta);
+            for c in &mut compound.clips {
+                c.start = MediaTime::from_ticks(c.start.as_ticks() - delta);
+            }
+        }
+        if let Some(compound) = &mut first.compound {
+            compound.clips.retain(|c| {
+                c.start.as_ticks() + c.duration.as_ticks() <= delta
+            });
+        }
+
+        // Validate BOTH halves (via a whole-lane rewrite, which assigns
+        // only on success) BEFORE mutating the track — a rejected second
+        // half can no longer truncate and lose the first clip's tail.
         let track = self
             .tracks
-            .find_track_mut(track_id)
+            .find_track(track_id)
             .ok_or_else(|| ValidationError::TrackNotFound {
                 track_id: track_id.to_string(),
             })?;
-        track.add_clip(second)
+        let mut next: Vec<Clip> = track
+            .clips
+            .iter()
+            .map(|c| if c.id == clip_id { first.clone() } else { c.clone() })
+            .collect();
+        next.push(second);
+        self.replace_lane_clips(track_id, next)
     }
 
     /// Whole-lane rewrite with full validation (Mission 10 batch ops).
@@ -1157,6 +1245,14 @@ impl Project {
     /// Ripple delete: remove the clip and shift everything at/after its end
     /// earlier by its duration, closing the gap.
     pub fn ripple_delete(&mut self, track_id: &str, clip_id: &str) -> Result<(), ValidationError> {
+        {
+            let track = self.tracks.find_track(track_id).ok_or_else(|| {
+                ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                }
+            })?;
+            check_unlocked(track)?;
+        }
         let (clip, _, end) = self.clip_mut(track_id, clip_id)?;
         let duration = clip.duration.as_ticks();
         let track = self
@@ -1190,6 +1286,14 @@ impl Project {
         clip_id: &str,
         new_end: MediaTime,
     ) -> Result<(), ValidationError> {
+        {
+            let track = self.tracks.find_track(track_id).ok_or_else(|| {
+                ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                }
+            })?;
+            check_unlocked(track)?;
+        }
         let (_, s, e) = self.clip_mut(track_id, clip_id)?;
         if new_end.as_ticks() <= s.as_ticks() {
             return Err(ValidationError::NonPositiveDuration);
@@ -1232,6 +1336,14 @@ impl Project {
         clip_id: &str,
         new_start: MediaTime,
     ) -> Result<(), ValidationError> {
+        {
+            let track = self.tracks.find_track(track_id).ok_or_else(|| {
+                ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                }
+            })?;
+            check_unlocked(track)?;
+        }
         let (clip, s, e) = self.clip_mut(track_id, clip_id)?;
         if new_start == s {
             return Ok(());
@@ -1240,7 +1352,7 @@ impl Project {
             return Err(ValidationError::NonPositiveDuration);
         }
         let delta = new_start.as_ticks() - s.as_ticks();
-        let source_in = (clip.source_in.as_ticks() as f32 + delta as f32 * clip.speed).round() as i64;
+        let source_in = shifted_source_in(clip.source_in, delta, clip.speed);
         if source_in < 0 {
             return Err(ValidationError::InvalidSourceIn);
         }
@@ -1284,6 +1396,7 @@ impl Project {
             .ok_or_else(|| ValidationError::TrackNotFound {
                 track_id: track_id.to_string(),
             })?;
+        check_unlocked(track)?;
         let left = track
             .clips
             .iter()
@@ -1310,9 +1423,11 @@ impl Project {
         {
             return Err(ValidationError::NonPositiveDuration);
         }
-        let source_in = (right.source_in.as_ticks() as f32
-            + (new_boundary.as_ticks() - b.as_ticks()) as f32 * right.speed)
-            .round() as i64;
+        let source_in = shifted_source_in(
+            right.source_in,
+            new_boundary.as_ticks() - b.as_ticks(),
+            right.speed,
+        );
         if source_in < 0 {
             return Err(ValidationError::InvalidSourceIn);
         }
@@ -1353,9 +1468,16 @@ impl Project {
         if delta_ticks == 0 {
             return Ok(());
         }
+        {
+            let track = self.tracks.find_track(track_id).ok_or_else(|| {
+                ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                }
+            })?;
+            check_unlocked(track)?;
+        }
         let (clip, _, _) = self.clip_mut(track_id, clip_id)?;
-        let source_in =
-            (clip.source_in.as_ticks() as f32 + delta_ticks as f32 * clip.speed).round() as i64;
+        let source_in = shifted_source_in(clip.source_in, delta_ticks, clip.speed);
         if source_in < 0 {
             return Err(ValidationError::InvalidSourceIn);
         }
@@ -1381,6 +1503,7 @@ impl Project {
             .ok_or_else(|| ValidationError::TrackNotFound {
                 track_id: track_id.to_string(),
             })?;
+        check_unlocked(track)?;
         let clip = track
             .clips
             .iter()
@@ -1405,10 +1528,8 @@ impl Project {
         if prev_duration <= 0 || next_duration <= 0 {
             return Err(ValidationError::NonPositiveDuration);
         }
-        let clip_source_in =
-            (clip.source_in.as_ticks() as f32 + delta_ticks as f32 * clip.speed).round() as i64;
-        let next_source_in =
-            (next.source_in.as_ticks() as f32 + delta_ticks as f32 * next.speed).round() as i64;
+        let clip_source_in = shifted_source_in(clip.source_in, delta_ticks, clip.speed);
+        let next_source_in = shifted_source_in(next.source_in, delta_ticks, next.speed);
         if clip_source_in < 0 || next_source_in < 0 {
             return Err(ValidationError::InvalidSourceIn);
         }
@@ -1762,6 +1883,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{AnimProp, Easing};
     use crate::time::FrameRate;
 
     fn test_project() -> Project {
@@ -1921,6 +2043,71 @@ mod tests {
             (3_000, 5_000)
         );
         assert_eq!(second.source_in.as_ticks(), 3_000);
+    }
+
+    #[test]
+    fn trim_and_split_scale_source_in_by_speed() {
+        let mut p = test_project();
+        let mut c = clip("a", "main", 0, 8_000);
+        c.speed = 2.0;
+        p.add_clip(c).unwrap();
+        p.trim_clip_start("main", "a", MediaTime::from_ticks(2_000))
+            .unwrap();
+        assert_eq!(p.tracks.main.clips[0].source_in.as_ticks(), 4_000);
+        p.split_clip("main", "a", MediaTime::from_ticks(5_000), "b")
+            .unwrap();
+        // Cut at timeline delta 3_000 from (new) start at speed 2 -> +6_000.
+        assert_eq!(p.tracks.main.clips[1].source_in.as_ticks(), 10_000);
+    }
+
+    #[test]
+    fn split_rebases_keyframes_and_time_map_keys() {
+        let mut p = test_project();
+        let mut c = clip("a", "main", 0, 8_000);
+        c.keyframes = vec![
+            Keyframe {
+                id: "k1".to_string(),
+                prop: AnimProp::Opacity,
+                time: MediaTime::from_ticks(1_000),
+                value: 0.5,
+                easing: Easing::Linear,
+            },
+            Keyframe {
+                id: "k2".to_string(),
+                prop: AnimProp::Opacity,
+                time: MediaTime::from_ticks(7_000),
+                value: 1.0,
+                easing: Easing::Linear,
+            },
+        ];
+        c.time_map.speed_keys = vec![crate::motion::SpeedKey {
+            id: "s1".to_string(),
+            time: MediaTime::from_ticks(7_000),
+            speed: 2.0,
+        }];
+        p.add_clip(c).unwrap();
+        // Previously: second half kept key at 7000 with duration 5000 ->
+        // invalid, and the first half was already applied (tail lost).
+        p.split_clip("main", "a", MediaTime::from_ticks(3_000), "b")
+            .unwrap();
+        let (first, second) = (&p.tracks.main.clips[0], &p.tracks.main.clips[1]);
+        assert_eq!(first.keyframes.iter().map(|k| k.time.as_ticks()).collect::<Vec<_>>(), vec![1_000]);
+        assert_eq!(second.keyframes.iter().map(|k| k.time.as_ticks()).collect::<Vec<_>>(), vec![4_000]);
+        assert_eq!(second.time_map.speed_keys[0].time.as_ticks(), 4_000);
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn failed_split_leaves_original_clip_untouched() {
+        let mut p = test_project();
+        p.add_clip(clip("a", "main", 0, 8_000)).unwrap();
+        p.set_track_flags("main", None, Some(true), None, None).unwrap();
+        let err = p
+            .split_clip("main", "a", MediaTime::from_ticks(3_000), "b")
+            .unwrap_err();
+        assert!(matches!(err, ValidationError::TrackLocked { .. }));
+        assert_eq!(p.tracks.main.clips.len(), 1);
+        assert_eq!(p.tracks.main.clips[0].duration.as_ticks(), 8_000);
     }
 
     #[test]
@@ -2173,6 +2360,8 @@ mod tests {
             p.rename_marker("m1", "  ").unwrap_err(),
             ValidationError::InvalidMarker
         );
+        // A rejected rename must not leave the marker with the bad name.
+        assert_eq!(p.markers[0].name, "Start");
         assert_eq!(
             p.rename_marker("ghost", "x").unwrap_err(),
             ValidationError::InvalidMarker
@@ -2219,7 +2408,9 @@ mod tests {
         let a = &p.tracks.main.clips[0];
         assert_eq!((a.start.as_ticks(), a.duration.as_ticks(), a.source_in.as_ticks()), (0, 2_000, 2_000));
         let starts: Vec<i64> = p.tracks.main.clips.iter().map(|c| c.start.as_ticks()).collect();
-        assert_eq!(starts, vec![0, 6_000, 14_000]);
+        // Uniform ripple: every downstream clip pulls left by exactly the
+        // 2_000 trim delta (b 8_000→6_000, c 18_000→16_000).
+        assert_eq!(starts, vec![0, 6_000, 16_000]);
         assert_eq!(p.validate(), Ok(()));
         // Zero-duration trims are rejected.
         assert_eq!(

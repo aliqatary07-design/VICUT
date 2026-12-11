@@ -75,7 +75,8 @@ pub fn expand_compound(
             start: MediaTime::from_ticks(clipped_start),
             duration: MediaTime::from_ticks(clipped_end - clipped_start),
             source_in: MediaTime::from_ticks(
-                child.source_in.as_ticks() + (cut_front as f32 * child.speed).round() as i64,
+                child.source_in.as_ticks()
+                    + (cut_front as f64 * child.speed as f64).round() as i64,
             ),
             speed: child.speed,
             volume: child.volume,
@@ -338,11 +339,14 @@ pub fn evaluate_track_at(track: &MotionTrack, time: MediaTime) -> (f32, f32) {
                 if t <= cur.time.as_ticks() {
                     let span = cur.time.as_ticks() - prev.time.as_ticks();
                     let f = if span > 0 {
-                        (t - prev.time.as_ticks()) as f32 / span as f32
+                        (t - prev.time.as_ticks()) as f64 / span as f64
                     } else {
                         0.0
                     };
-                    return (prev.x + (cur.x - prev.x) * f, prev.y + (cur.y - prev.y) * f);
+                    return (
+                        (prev.x as f64 + (cur.x as f64 - prev.x as f64) * f) as f32,
+                        (prev.y as f64 + (cur.y as f64 - prev.y as f64) * f) as f32,
+                    );
                 }
             }
             (last.x, last.y)
