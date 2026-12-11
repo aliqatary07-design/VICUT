@@ -24,3 +24,5 @@ coverage/
 # See docs/VICUT-REPOSITORY-SEPARATION.md.
 MISSION*.md
 PHASE*.md
+
+test/
