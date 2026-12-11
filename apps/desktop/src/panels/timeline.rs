@@ -377,7 +377,7 @@ impl Render for TimelinePanel {
                             colors.border
                         })
                         .overflow_hidden()
-                        .text_color(gpui::rgb(0xffffff).into())
+                        .text_color(gpui::rgb(0xffffff))
                         .text_xs()
                         .p_1()
                         .child(clip.name.clone())
