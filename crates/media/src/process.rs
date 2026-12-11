@@ -4,8 +4,8 @@
 //! 1. `$VICUT_FFMPEG` / `$VICUT_FFPROBE` environment variables.
 //! 2. A sibling of the current executable (packaged sidecar binaries).
 //! 3. The system `PATH`.
-//! 4. Dev workspace fallback: `apps/web/node_modules/ffmpeg-static/` —
-//!    the only ffmpeg present on a fresh dev checkout of this repository.
+//! 4. Dev workspace fallback: `tools/ffmpeg/` at the workspace root —
+//!    a gitignored local sidecar copy for development machines.
 //!
 //! All invocations use `Command::args`; a shell is never involved, so paths
 //! and filter strings cannot be interpreted as shell syntax. Stderr kept in
@@ -101,7 +101,7 @@ fn dev_fallback_candidates(tool: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in roots {
         for name in exe_names(tool) {
-            out.push(root.join("apps/web/node_modules/ffmpeg-static").join(name));
+            out.push(root.join("tools/ffmpeg").join(name));
         }
     }
     out

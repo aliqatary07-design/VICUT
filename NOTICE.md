@@ -21,23 +21,17 @@ Original work includes, among other things:
 - `crates/plugin` — extension platform
 - `apps/desktop` — native GPUI editor (shell, panels, preview, audio
   playback, project files)
-- `apps/web` editor client and `apps/api` service
-- `brand/marks/vicut-*.svg`, `scripts/verify-*.mjs`, GitHub workflows,
-  and the audit reports under `docs/`
+- `brand/marks/vicut-*.svg`, GitHub workflows, and the audit reports
+  under `docs/`
 
 ## 2. Third-party dependencies and assets
 
 VICUT builds on third-party open-source software under their own licenses.
-The authoritative inventory is the set of committed lockfiles
-(`Cargo.lock`, `apps/web/package-lock.json`, `apps/api/package-lock.json`)
-together with the manifests (`Cargo.toml`, `apps/*/package.json`,
-`crates/*/Cargo.toml`). Notable components include:
+The authoritative inventory is the committed lockfile (`Cargo.lock`)
+together with the manifests (`Cargo.toml`, `crates/*/Cargo.toml`,
+`apps/desktop/Cargo.toml`). Notable components include:
 
 - Desktop: [GPUI](https://www.gpui.rs) (Apache-2.0), `image`, `rodio`/`cpal`
-- Web: React, TanStack Router/Start, Tailwind CSS, Radix/shadcn UI
-  primitives (sources vendored under `apps/web/src/components/ui`),
-  `mp4-muxer`, zod
-- API: [Elysia](https://elysiajs.com), Cloudflare Workers types
 - Media: FFmpeg is invoked as an external child process and is **never
   vendored**; builds are fetched at build time via
   `.github/workflows/media-deps.yml` and `crates/media/setup/ffmpeg.json`

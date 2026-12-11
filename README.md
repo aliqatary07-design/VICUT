@@ -18,7 +18,6 @@ webview — just Rust.
 | `crates/media` (`vicut-media`) | Media engine: ffprobe/ffmpeg discovery, probing, frame/audio decode, thumbnails, waveforms, preview compositing, and the MP4 export pipeline. 100% pure Rust; FFmpeg runs as a child process. |
 | `crates/cli` (`vicut`) | Headless CLI: `validate`, `inspect`, `export` (real MP4), `render-plan`, and `edl` commands over `.vicut` project files. |
 | `apps/desktop` (`vicut-desktop`) | Native GPUI editor: bin, timeline (drag/trim/snap), inspector, decoded multi-layer preview monitor, audio playback, and MP4 export. |
-| `apps/web`, `apps/api` | Browser editor client and API service (secondary surfaces). |
 
 ## Build & run
 
@@ -54,7 +53,8 @@ run's artifacts.
 
 VICUT's media engine shells out to `ffmpeg`/`ffprobe`. Discovery order:
 `$VICUT_FFMPEG` / `$VICUT_FFPROBE` environment variables → next to the
-executable → `PATH` → dev fallback (`apps/web/node_modules/ffmpeg-static/`).
+executable → `PATH` → dev fallback (`tools/ffmpeg/` at the workspace root,
+a gitignored local sidecar copy).
 For a release build, simply place `ffmpeg.exe` next to `vicut-desktop.exe`
 (or anywhere on `PATH`) and preview, thumbnails, waveforms, audio, and MP4
 export all work.

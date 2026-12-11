@@ -1,9 +1,11 @@
-node_modules/
 dist/
 target/
+
+# Local FFmpeg sidecar for development (never committed)
+tools/ffmpeg/
+
 .env
 .env.*
-!.env.example
 docs/
 # Mission 32 deliverable: the UI/UX audit must be trackable (docs/ stays ignored
 # for scratch/working notes).
@@ -13,18 +15,8 @@ docs/
 !docs/UI-CORE-INTEGRATION-AUDIT.md
 !docs/E2E-STRESS-TEST-REPORT.md
 !docs/RELEASE-CANDIDATE-REPORT.md
-!docs/VICUT-REPOSITORY-SEPARATION.md
 
-# moon runtime cache
-.moon/cache/
-
-# Local Cloudflare / router / coverage artifacts (app-level .gitignore files
-# also cover these; the root entries keep `git status` clean for tooling that
-# runs outside the app directories).
-.wrangler/
-.tanstack/
 coverage/
-*.tsbuildinfo
 .DS_Store
 
 # Mission scratch notes (MISSION 41 repository separation): these stay on disk
