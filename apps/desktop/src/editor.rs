@@ -501,8 +501,7 @@ impl EditorState {
     }
 
     pub fn load_file(&mut self, path: &Path) -> Result<(), String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = crate::dialogs::read_text_file(path)?;
         self.open_json(&text, Some(path.to_path_buf()))
             .map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -1337,18 +1336,6 @@ impl EditorState {
                 Err(Self::validation_message(err))
             }
         }
-    }
-
-    pub fn rename_project(&mut self, name: &str) {
-        let name = name.trim();
-        if name.is_empty() {
-            self.status = "Project name must not be empty.".to_string();
-            return;
-        }
-        // Renaming cannot fail after the empty-name guard above.
-        let _saved_future = self.checkpoint();
-        self.project.name = name.to_string();
-        self.dirty = true;
     }
 
     pub fn add_marker_at_playhead(&mut self, name: Option<String>) {
@@ -2318,11 +2305,6 @@ impl EditorState {
     #[must_use]
     pub fn export_plan_json(&self) -> String {
         render_plan_to_json(&self.render_plan())
-    }
-
-    #[must_use]
-    pub fn plan_hash(&self) -> String {
-        crate::render_plan::hash_render_plan(&self.render_plan())
     }
 
     /// One-line status for the shell bar: file, dirty dot, timecode,

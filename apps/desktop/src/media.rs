@@ -17,9 +17,6 @@ use std::sync::Arc;
 
 use gpui::RenderImage;
 
-/// Ticks per second — must match `vicut_core::time::TICKS_PER_SECOND`.
-pub const TICKS_PER_SECOND: i64 = 120_000;
-
 /// Default hold for stills placed on the timeline (5s editorial policy).
 /// Same value as the web's `STILL_HOLD_TICKS`.
 pub const STILL_HOLD_TICKS: i64 = 600_000;

@@ -343,6 +343,7 @@ impl Render for Shell {
                         Button::new("shell-undo", "Undo")
                             .size(ButtonSize::XSmall)
                             .variant(ButtonVariant::Secondary)
+                            .disabled(!editor.can_undo())
                             .on_click(move |_, _, cx| {
                                 undo_editor.update(cx, |e, cx| {
                                     e.undo();
@@ -354,6 +355,7 @@ impl Render for Shell {
                         Button::new("shell-redo", "Redo")
                             .size(ButtonSize::XSmall)
                             .variant(ButtonVariant::Secondary)
+                            .disabled(!editor.can_redo())
                             .on_click(move |_, _, cx| {
                                 redo_editor.update(cx, |e, cx| {
                                     e.redo();

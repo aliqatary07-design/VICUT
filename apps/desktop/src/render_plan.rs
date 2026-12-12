@@ -628,7 +628,10 @@ fn render_plan_to_value(plan: &RenderPlan) -> Value {
 }
 
 /// FNV-1a hash (hex) of the canonical plan JSON — cheap change detection.
-/// Same `fnv1a_........` shape as the web `hashRenderPlan`.
+/// Same `fnv1a_........` shape as the web `hashRenderPlan`. Test-only:
+/// the plan JSON is the release-path contract; the hash exists so tests
+/// can compare plan revisions cheaply.
+#[cfg(test)]
 #[must_use]
 pub fn hash_render_plan(plan: &RenderPlan) -> String {
     // Canonical: re-serialize through Value so map keys sort.
