@@ -369,8 +369,10 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
             }
 
             // Thumbnail: stills always; video when the probe saw a stream.
-            // Decoded via the same scaled BGRA frame path as the preview
-            // monitor (no PNG round-trip, no extra `image` features).
+            // Video thumbnails still decode through the FFmpeg frame
+            // source directly (no PNG round-trip); the native
+            // Media Foundation preview path does not cover import
+            // thumbnails yet.
             let want_thumbnail = is_image || probed.as_ref().is_some_and(|info| info.has_video);
             if want_thumbnail {
                 let thumb_path = path.clone();

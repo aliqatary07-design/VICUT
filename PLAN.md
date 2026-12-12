@@ -109,11 +109,16 @@ background jobs keyed by a generation token, bounded memory, and no work in
 
 - [ ] Streaming playback hardening: per-layer streams for multi-track/PIP,
       no reopen on simple cuts, underrun counters visible in Settings → Engine
+      (native MF stream + MasterClock authority shipped in ARCH-V2 Phase 1;
+      per-layer/PIP streams still pending)
 - [ ] Proxy media: generate half/quarter-res H.264 proxies on import (settings:
       "Proxy media: off / on import / 720p / 540p"), auto-swap in preview,
       originals only for export; progress + cancel; disk-usage cap
-- [ ] Frame-accurate seeking on VFR sources (timestamp-indexed seek table,
+      (bounded generation manager shipped in ARCH-V2 Phase 1 with an interim
+      FFmpeg transcoder; preview auto-swap still pending)
+- [x] Frame-accurate seeking on VFR sources (timestamp-indexed seek table,
       cached per asset) instead of keyframe-only `-ss`
+      (`SeekIndex` shipped in ARCH-V2 Phase 1)
 - [ ] Decode pipeline diagnostics panel: fps, dropped/held frames, decoder
       restarts, cache hit-rate, audio chunk state (live, no `println!`)
 - [ ] Crash recovery: autosave on every N edits + restore prompt on launch

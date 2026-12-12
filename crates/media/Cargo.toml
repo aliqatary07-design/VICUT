@@ -9,3 +9,20 @@ description = "Pure-Rust media engine for VICUT: probing, frame decoding, thumbn
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
+vicut-core = { path = "../core" }
+vicut-engine-api = { path = "../engine-api" }
+vicut-audio = { path = "../audio" }
+symphonia = { version = "0.5", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+] }

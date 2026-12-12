@@ -1,6 +1,6 @@
 # VICUT — Architecture V2 (10-Agent Swarm Blueprint)
 
-Status: **Phase 0 implemented** (see §7 for verification metrics).
+Status: **Phases 0–1 implemented** (see §7 for verification metrics).
 Supersedes the crate-topology portions of `PLAN.md` Milestones 7+; the
 product rules in `AGENTS.md` remain binding and win on any conflict.
 
@@ -91,13 +91,13 @@ listed in §6 with their landing phase.
 | Contract | Definition | First implementation / consumer |
 |---|---|---|
 | `CanvasSize::new/validate/pixel_count/byte_len` | checked, overflow-safe canvas math | `VideoFrame::new`, `vicut-gpu`, `vicut-export` |
-| `VideoFrame` | BGRA bytes, length == `w*h*4` enforced | `vicut-gpu` reference compositor; test-stub decoders (no production `VideoDecoder` impl until Phase 1) |
+| `VideoFrame` | BGRA bytes, length == `w*h*4` enforced | `vicut-gpu` reference compositor; `vicut-media` MF decoder + test stubs |
 | `AudioBuffer` | interleaved finite `f32`, whole frames; rounded-to-nearest `duration()`/`end()` in ticks (never summed into a position — see invariants below) | `AudioDecoder` impls; `vicut-audio` clock agreement test |
 | `Revision(u64)` | monotonic job generation token (stale results discarded) | `ExportJob` (bumps once per transition/progress change) |
 | `CompositeLayer` | frame + core `BlendMode` + validated opacity | `vicut-gpu` |
 | `EngineError` / `EngineResult` | typed boundary errors, always user-surfaceable | `engine-api`, `gpu`, `audio`, `export` (`text` depends on `core` only in Phase 0) |
-| `trait VideoDecoder` | `decode_at(MediaTime)`, `duration()` | test stub now; `vicut-media` MF impl Phase 1 |
-| `trait AudioDecoder` | `decode_range(start, duration)` | test stub now; `vicut-media`/`symphonia` Phase 1 |
+| `trait VideoDecoder` | `decode_at(MediaTime)`, `duration()` | `vicut-media` `MediaFoundationDecoder` (Phase 1) + test stub |
+| `trait AudioDecoder` | `decode_range(start, duration)` | `vicut-media` `SymphoniaAudioDecoder` (Phase 1) + test stub |
 | `trait Compositor` | `composite(&[CompositeLayer], CanvasSize, MediaTime)` | `ReferenceCompositor` (Phase 0) → wgpu (Phase 2), same signature |
 
 Invariants: ticks are `vicut_core::MediaTime` (120_000/sec) everywhere —
@@ -166,6 +166,30 @@ desktop app consumes the new crates starting Phase 1 (`MasterClock` +
 decoder swap); Phase 0 intentionally wires nothing into GPUI so the
 shipping Milestone 6 app is untouched.
 
+Phase 1 deviations, recorded honestly at the Phase 1 commit:
+
+- **Shadow-compare MF vs ffmpeg probe results: NOT implemented**
+  (zero code). Native decode is primary with an explicit, labelled
+  FFmpeg fallback instead; failures surface via `engine_detail()` in
+  Settings and the editor status line. A probe-parity shadow pass
+  remains a future gate item if MF/ffmpeg disagreement is observed.
+- **"0 MB binaries on playback path" is qualified:** zero ffmpeg
+  subprocesses on the standard-codec (H.264/HEVC) playback path; the
+  fallback engages ffmpeg only when the native decoder fails or the
+  codec is unsupported, and is always named as such.
+- **SeekIndex keyframes:** symphonia 0.5.5 `Packet` exposes no
+  keyframe flag, so only entry 0 is marked keyframe; MF timestamp
+  seeking needs no keyframe bit (index is used for frame snap +
+  duration authority).
+- **Duration authority:** `MF_PD_DURATION` is unreachable without an
+  `IMFSource` (`MFCreateSourceFromURL` does not exist in windows
+  0.61.3), so the demux-built `SeekIndex` is the duration authority,
+  with last-frame PTS as secondary fallback.
+- **Proxy transcoder is interim FFmpeg**, offline/background only,
+  never on the playback path; MF hardware encode lands in Phase 6.
+- **Import thumbnails still decode via FFmpeg** (`dialogs.rs`); the
+  native decoder covers preview/playback, not thumbnail generation.
+
 ## 7. Phase 0 verification (A09 audit + A10 gate)
 
 Recorded at commit time; reproduced by the commands in §5 step 4 plus
@@ -217,6 +241,41 @@ unrelated churn, so the CI format gate covers all packages except
 `vicut-plugin` until that crate is next touched (documented in the
 workflow), and it likewise stays out of the test gate (see §5 step 4)
 until it is touched and MSVC-verified.
+
+### Phase 1 verification (appended at the Phase 1 commit)
+
+Shipped: `vicut-engine-api` gained `EngineError::BackendFailure`;
+`crates/media` gained `MediaFoundationDecoder` (MF `IMFSourceReader` +
+D3D11VA, RGB32, `SeekIndex` seek snap), `SymphoniaAudioDecoder`
+(48 kHz stereo normalization), `AutoFrameSource`/`PlaybackStream`
+(native-first with labelled FFmpeg fallback), `BoundedFrameCache`,
+and the bounded cancellable `ProxyManager`; `crates/audio` gained
+`CpalAudioEngine` (lock-free ringbuf callback, click-free gain slew,
+underrun silence-guard) with `MasterClock` as the A/V authority;
+desktop wired all of it behind Settings (`decode_engine`,
+`proxy_disk_cap_mb`, byte-budgeted frame cache) with rodio removed.
+
+Verified locally (actual executed runs only):
+- Scoped `cargo fmt --check` (9 gated packages): clean.
+- `RUSTFLAGS="-D warnings" cargo test --locked` over the six
+  locally-linkable packages: **110 passed** (core 71, audio 12 —
+  including the simulated 60-minute drift test at exactly 0 ticks —
+  engine-api 7, gpu 9, text 5, export 6), exit 0.
+- `cargo check --locked -p vicut-media -p vicut-cli --all-targets`:
+  exit 0 (the local type oracle for the windows-crate code).
+- `vicut-media`/`vicut-cli` **tests execute in CI** (windows-latest
+  MSVC): the local GNU toolchain has no `dlltool.exe`, so
+  windows-crate test binaries cannot link locally. Their counts are
+  deliberately not claimed here until a CI run log is read.
+
+A09 adversarial audit: round 1 **FAIL** (12 findings — D3D11 manager
+attribute identity, proxy Drop hang, B-frame seek-index rejection,
+native-audio window anchoring, push/flush clock semantics, unchecked
+allocations/overflow, dead production surface) → all fixed at root
+cause with same-class sweeps; round 2 **FAIL** (narrow: two overflow
+sweep items in `scale_bgra_bilinear`/`SeekIndex::duration`) → fixed
+with checked/saturating arithmetic + regression asserts; round 3
+**PASS** (gates reproduced independently).
 
 ## 8. Risks and open A01 decisions
 

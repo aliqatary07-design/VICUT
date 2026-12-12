@@ -21,8 +21,9 @@ use gpui::{AsyncApp, Context, RenderImage, WeakEntity};
 use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
 use vicut_media::{
-    AudioCache, AudioMixSegment, DecodedAudio, FfmpegFrameSource, FrameCache, FrameKey,
-    FrameSource, MediaBinaries, MediaInfo, mix_audio_window,
+    AudioCache, AudioMixSegment, AutoFrameSource, BoundedFrameCache, DecodedAudio, FrameKey,
+    FrameSource, MediaBinaries, MediaInfo, decode_audio_range_auto, mix_audio_window,
+    open_playback_stream,
 };
 
 use crate::audio::DesktopAudioEngine;
@@ -60,7 +61,7 @@ const AUDIO_PREFETCH_TICKS: i64 = 2 * 120_000;
 /// One open sequential playback stream plus the index of the next
 /// frame to hand out (0-based from its open tick).
 struct StreamState {
-    stream: vicut_media::VideoPlaybackStream,
+    stream: vicut_media::PlaybackStream,
     next_index: u64,
 }
 
@@ -140,9 +141,17 @@ pub struct EditorState {
     /// playhead by the real elapsed time (vsync cadence, not a fixed dt).
     last_playback_at: Option<Instant>,
     pub preview_decode_pending: bool,
-    /// Lazily created decode source (FFmpeg discovery happens on first use).
-    preview_source: Option<Arc<Mutex<FfmpegFrameSource>>>,
-    preview_cache: Arc<Mutex<FrameCache>>,
+    /// Lazily created decode source (native-first; FFmpeg discovery
+    /// happens on first use only for the fallback path).
+    preview_source: Option<Arc<Mutex<AutoFrameSource>>>,
+    preview_cache: Arc<Mutex<BoundedFrameCache>>,
+    /// Decoder that served the latest preview frame ("Native (Media
+    /// Foundation)" or "FFmpeg fallback"); shown in Settings > Media.
+    pub decode_engine_active: String,
+    /// Background proxy transcode manager (created lazily on the first
+    /// video import when FFmpeg is available). Proxies are offline
+    /// accelerators only — never on the playback path.
+    proxy_manager: Option<Arc<vicut_media::ProxyManager>>,
     pub export_state: Option<ExportState>,
     /// Whether the Export modal overlay is visible.
     pub show_export_modal: bool,
@@ -156,7 +165,8 @@ pub struct EditorState {
     /// `Err(message)` on failure/cancel. Drives the modal's completion
     /// banner with its Open Output Folder action.
     pub export_outcome: Option<Result<PathBuf, String>>,
-    /// Live audio output (rodio/cpal); a graceful no-op with no device.
+    /// Live audio output (vicut-audio cpal engine, MasterClock-synced);
+    /// inert with no output device.
     pub audio_engine: DesktopAudioEngine,
     /// Decoded-PCM memo shared with background mix tasks.
     pub audio_cache: Arc<Mutex<AudioCache>>,
@@ -378,7 +388,11 @@ impl EditorState {
             last_playback_at: None,
             preview_decode_pending: false,
             preview_source: None,
-            preview_cache: Arc::new(Mutex::new(FrameCache::new(32))),
+            preview_cache: Arc::new(Mutex::new(BoundedFrameCache::new(
+                settings.frame_cache_bytes(),
+            ))),
+            decode_engine_active: "—".to_string(),
+            proxy_manager: None,
             export_state: None,
             show_export_modal: false,
             export_preset: vicut_media::ExportPreset::MatchProject,
@@ -630,6 +644,11 @@ impl EditorState {
         }
         if !failures.is_empty() {
             self.status = format!("{} file(s) refused — see Browser panel.", failures.len());
+        }
+        for asset in &assets {
+            if asset.has_video {
+                self.maybe_enqueue_proxy(&asset.path);
+            }
         }
         (assets, failures)
     }
@@ -931,8 +950,8 @@ impl EditorState {
             self.status = "Settings could not be saved to disk.".to_string();
         }
         self.settings.apply_theme();
-        self.preview_cache = Arc::new(Mutex::new(FrameCache::new(
-            self.settings.frame_cache_entries(),
+        self.preview_cache = Arc::new(Mutex::new(BoundedFrameCache::new(
+            self.settings.frame_cache_bytes(),
         )));
         self.audio_cache = Arc::new(Mutex::new(AudioCache::new(
             self.settings.audio_cache_bytes(),
@@ -942,6 +961,74 @@ impl EditorState {
         self.preview_source = None;
         self.bump_rev();
         self.check_ffmpeg(cx);
+    }
+
+    /// Drop the cached decode source and playback stream so the next
+    /// preview rebuilds them under the current Settings decode engine.
+    pub fn reset_decode_engine(&mut self) {
+        self.preview_source = None;
+        self.video_stream = None;
+        self.video_stream_key = None;
+        self.decode_engine_active = "—".to_string();
+    }
+
+    /// Push the Settings proxy disk cap into the live proxy manager.
+    pub fn set_proxy_cap_bytes(&mut self) {
+        if let Some(manager) = &self.proxy_manager {
+            manager.set_cap_bytes(self.settings.proxy_cap_bytes());
+        }
+    }
+
+    /// Queue a background proxy transcode for a freshly imported video
+    /// asset. Proxies are offline accelerators only — never on the
+    /// playback path — and failures surface on the status line.
+    pub fn maybe_enqueue_proxy(&mut self, path: &Path) {
+        // Already proxied: importing the same file twice must not queue
+        // a second transcode. (An in-flight transcode is not deduped
+        // here; ProxyManager replaces the record on completion.)
+        if self
+            .proxy_manager
+            .as_ref()
+            .is_some_and(|manager| manager.proxy_for(path).is_some())
+        {
+            return;
+        }
+        // Surface a previous attempt's failure once per import instead
+        // of silently re-queuing behind it.
+        let previous_failure = self
+            .proxy_manager
+            .as_ref()
+            .and_then(|manager| manager.last_error(path));
+        if let Some(previous) = previous_failure {
+            self.status = format!("Previous proxy attempt failed: {previous}");
+        }
+        if self.proxy_manager.is_none() {
+            // Proxies are an optional offline accelerator: without FFmpeg
+            // binaries there is nothing to transcode with until the
+            // Phase 6 native encoder. Skipping creation silently is
+            // correct here — playback is never affected, and claiming
+            // "unavailable" on every import would be noise.
+            let Ok(bins) = self.media_binaries() else {
+                return;
+            };
+            self.proxy_manager = Some(Arc::new(vicut_media::ProxyManager::new(
+                self.settings.proxy_cap_bytes(),
+                Arc::new(vicut_media::FfmpegProxyTranscoder::new(bins)),
+            )));
+        }
+        if let Some(manager) = &self.proxy_manager
+            && let Err(err) = manager.enqueue(path, 640)
+        {
+            self.status = format!("Proxy queue: {err}");
+        }
+    }
+
+    /// Total bytes of completed proxy files under management, if the
+    /// proxy feature has been activated (Settings shows the usage).
+    pub fn proxy_usage_bytes(&self) -> Option<u64> {
+        self.proxy_manager
+            .as_ref()
+            .map(|manager| manager.disk_usage_bytes())
     }
 
     /// Autosave when an interval is configured, the document is dirty, and
@@ -2177,15 +2264,18 @@ impl EditorState {
             return;
         }
         let cache = self.audio_cache.clone();
-        let bins = match self.media_binaries() {
-            Ok(bins) => bins,
-            Err(message) => {
-                self.status = format!("Audio unavailable: {message}");
-                self.audio_start_pending = false;
-                self.audio_prefetch_pending = false;
-                return;
-            }
-        };
+        // Native (symphonia) decoding needs no FFmpeg binaries; only the
+        // explicit FFmpeg fallback does.
+        let native_enabled = self.settings.native_decode_enabled();
+        let bins = self.media_binaries().ok();
+        if bins.is_none() && !native_enabled {
+            self.status =
+                "Audio unavailable: FFmpeg not found and native decode is disabled in Settings."
+                    .to_string();
+            self.audio_start_pending = false;
+            self.audio_prefetch_pending = false;
+            return;
+        }
         let bg = cx.background_executor().spawn(async move {
             let mut decoded: std::collections::HashMap<PathBuf, DecodedAudio> =
                 std::collections::HashMap::new();
@@ -2203,12 +2293,13 @@ impl EditorState {
                     .and_then(|mut c| c.get(&seg.path, AUDIO_SAMPLE_RATE, src_start).cloned());
                 let audio = match cached {
                     Some(audio) => audio,
-                    None => match vicut_media::decode_audio_pcm_range(
-                        &bins,
+                    None => match decode_audio_range_auto(
+                        bins.as_ref(),
                         &seg.path,
                         AUDIO_SAMPLE_RATE,
                         src_start,
                         (src_end - src_start).max(0),
+                        native_enabled,
                     ) {
                         Ok(audio) => {
                             if let Ok(mut c) = cache.lock() {
@@ -2255,11 +2346,32 @@ impl EditorState {
                             return;
                         }
                         match result {
-                            Ok(samples) if !samples.is_empty() => {
-                                if editor
-                                    .audio_engine
-                                    .play_samples(samples, AUDIO_SAMPLE_RATE, 2)
-                                {
+                            Ok(mut samples) if !samples.is_empty() => {
+                                // The decode may have finished after the
+                                // playhead moved inside the window: drop
+                                // head samples already passed so audio
+                                // stays aligned to the MasterClock base.
+                                let playhead = editor.timeline.playhead_ticks;
+                                let skip_ticks = (playhead - window_start).max(0);
+                                let skip_samples = ((skip_ticks as usize)
+                                    .saturating_mul(AUDIO_SAMPLE_RATE as usize)
+                                    / 120_000)
+                                    * 2;
+                                if skip_samples >= samples.len() {
+                                    editor.status = "Audio chunk already played (decode \
+                                                     lagged behind the playhead)."
+                                        .to_string();
+                                    return;
+                                }
+                                if skip_samples > 0 {
+                                    samples.drain(..skip_samples);
+                                }
+                                if editor.audio_engine.play_samples_at(
+                                    samples,
+                                    AUDIO_SAMPLE_RATE,
+                                    2,
+                                    playhead,
+                                ) {
                                     editor.audio_chunk_start = window_start;
                                     editor.audio_chunk_end = window_end;
                                 } else {
@@ -2557,7 +2669,20 @@ impl EditorState {
             .replace(now)
             .map_or(Duration::ZERO, |previous| now.duration_since(previous));
         let dt_ticks = (delta.as_secs_f64() * 120_000.0).round() as i64;
-        self.advance(dt_ticks);
+        // A/V sync: while audio is flowing, the cpal MasterClock is the
+        // authority and the playhead locks to it (sample-exact, so drift
+        // stays far under the 8ms gate); wall-clock dt is only the
+        // fallback when no audio clock is flowing.
+        let step = match self.audio_engine.position_ticks() {
+            Some(target)
+                if target.as_ticks() >= self.timeline.playhead_ticks
+                    && target.as_ticks() <= self.duration_ticks() =>
+            {
+                target.as_ticks() - self.timeline.playhead_ticks
+            }
+            _ => dt_ticks,
+        };
+        self.advance(step);
         if !self.playing {
             // Reached the end: repaint so the transport updates.
             cx.notify();
@@ -2606,6 +2731,7 @@ impl EditorState {
         };
         let target = stream_frame_index(key.tick, tick, self.project.fps.ticks_per_frame());
         let mut restart = false;
+        let mut stream_error: Option<String> = None;
         let popped = {
             let Ok(mut state) = state_arc.lock() else {
                 return;
@@ -2621,6 +2747,7 @@ impl EditorState {
                 // next frame yet. Hold it — restarting here used to kill
                 // and respawn ffmpeg almost every frame, which is the
                 // stutter users saw.
+                stream_error = state.stream.take_stream_error();
                 None
             } else {
                 // Drop frames the playhead already passed, bounded so a
@@ -2640,6 +2767,11 @@ impl EditorState {
                 };
                 if next.is_some() {
                     state.next_index += 1;
+                } else {
+                    // Only consume a stream error when no frame was
+                    // handed out this pump, so a failure arriving with
+                    // buffered frames surfaces on the next empty pump.
+                    stream_error = state.stream.take_stream_error();
                 }
                 next
             }
@@ -2648,6 +2780,20 @@ impl EditorState {
             self.video_stream = None;
             self.video_stream_key = None;
             // Start the replacement immediately instead of waiting a tick.
+            if !self.preview_decode_pending {
+                self.request_preview_decode(cx);
+            }
+            return;
+        }
+        if popped.is_none()
+            && let Some(error) = stream_error
+        {
+            // The native reader thread died: surface the cause once,
+            // drop the dead stream, and reopen through the single-frame
+            // decode path (which names its own engine in any error).
+            self.status = format!("Video stream failed: {error}");
+            self.video_stream = None;
+            self.video_stream_key = None;
             if !self.preview_decode_pending {
                 self.request_preview_decode(cx);
             }
@@ -2790,12 +2936,19 @@ impl EditorState {
         }
         let (canvas_w, canvas_h) = self.preview_canvas_size();
         let background_hex = self.preview_background_hex();
+        let native_enabled = self.settings.native_decode_enabled();
         if self.preview_source.is_none() {
+            let hw_accel = self.settings.hw_accel != "off";
             match self.media_binaries() {
                 Ok(bins) => {
                     self.preview_source = Some(Arc::new(Mutex::new(
-                        FfmpegFrameSource::new_with_hw_accel(bins, self.settings.hw_accel != "off"),
+                        AutoFrameSource::new_with_hw_accel(bins, hw_accel, native_enabled),
                     )));
+                }
+                Err(_) if native_enabled => {
+                    // Native-only: Media Foundation needs no FFmpeg binaries.
+                    self.preview_source =
+                        Some(Arc::new(Mutex::new(AutoFrameSource::native_only(hw_accel))));
                 }
                 Err(err) => {
                     self.status = format!("Preview unavailable: {err}");
@@ -2829,22 +2982,22 @@ impl EditorState {
             // fight the stream for CPU at every open).
             let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
             let mut stream_first_frame: Option<vicut_media::DecodedFrame> = None;
-            if want_open_stream && let Some(bins) = &stream_bins {
+            if want_open_stream {
                 let (path0, source_tick0, ..) = &layers[0];
-                if let Ok(info) = vicut_media::probe_media(bins, path0)
-                    && let Ok(mut stream) = vicut_media::VideoPlaybackStream::open_with_info(
-                        bins,
-                        path0,
-                        &info,
-                        *source_tick0,
-                        vicut_media::VideoStreamConfig {
-                            max_width: max_w,
-                            fps_num,
-                            fps_den,
-                            hw_accel: stream_hw_accel,
-                        },
-                    )
-                {
+                // Native Media Foundation first; FFmpeg only as explicit
+                // fallback (open_playback_stream chains both reasons; a
+                // failure here still falls through to the single-frame
+                // AutoFrameSource decode below, which surfaces its error).
+                if let Ok(mut stream) = open_playback_stream(
+                    stream_bins.as_ref(),
+                    path0,
+                    *source_tick0,
+                    max_w,
+                    fps_num,
+                    fps_den,
+                    stream_hw_accel,
+                    native_enabled,
+                ) {
                     // Wait briefly for the first frame (seek + keyframe
                     // decode). On timeout the stream stays open and the
                     // regular single-frame decode below fills this tick.
@@ -2951,6 +3104,14 @@ impl EditorState {
             let result = bg.await;
             weak.update(cx, |editor, cx| {
                 editor.preview_decode_pending = false;
+                // Display-only: name the decoder serving previews. A
+                // contended lock keeps the previous label until the next
+                // frame (decode errors themselves surface below).
+                if let Some(source) = &editor.preview_source
+                    && let Ok(decoder) = source.try_lock()
+                {
+                    editor.decode_engine_active = decoder.engine_detail();
+                }
                 if editor.rev == rev {
                     match result {
                         Ok((decoded, warning, new_stream)) => {

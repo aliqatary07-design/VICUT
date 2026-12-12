@@ -10,7 +10,7 @@
 //! - compound expansion and multicam angle resolution shared with export,
 //! - adjustment layers collected as grades, not picture.
 //!
-//! Pixel decoding lives in `vicut-media` (`FfmpegFrameSource`): layers
+//! Pixel decoding lives in `vicut-media` (`AutoFrameSource`, native-first): layers
 //! carry the resolved source path + `source_ticks`, and the editor decodes
 //! every ready layer in the background and composites them (fade envelopes
 //! included in each layer's opacity) into a GPUI `RenderImage`.

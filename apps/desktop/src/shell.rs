@@ -190,7 +190,42 @@ impl Render for Shell {
                             let next = cycle_string(&e.settings.hw_accel, &["auto", "off"]);
                             e.settings.hw_accel = next;
                         },
-                    ));
+                    ))
+                    .child(step_row(
+                        "Decode engine",
+                        settings.decode_engine.clone(),
+                        ("settings-step", 9),
+                        self.editor.clone(),
+                        |e| {
+                            let next =
+                                cycle_string(&e.settings.decode_engine, &["native", "ffmpeg"]);
+                            e.settings.decode_engine = next;
+                            e.reset_decode_engine();
+                        },
+                    ))
+                    .child(step_row(
+                        "Proxy disk cap",
+                        format!("{} MB", settings.proxy_disk_cap_mb),
+                        ("settings-step", 10),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.proxy_disk_cap_mb =
+                                cycle_u32(e.settings.proxy_disk_cap_mb, &[512, 1024, 2048, 4096]);
+                            e.set_proxy_cap_bytes();
+                        },
+                    ))
+                    .child(
+                        Label::new(format!(
+                            "Active decoder: {}{}",
+                            editor.decode_engine_active,
+                            editor
+                                .proxy_usage_bytes()
+                                .map_or_else(String::new, |bytes| {
+                                    format!(" · Proxy cache {} MB", bytes / 1024 / 1024)
+                                })
+                        ))
+                        .muted(),
+                    );
             }
             2 => {
                 let test_editor = self.editor.clone();

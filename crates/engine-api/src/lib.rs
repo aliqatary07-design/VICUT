@@ -37,6 +37,11 @@ pub enum EngineError {
     FrameLengthMismatch { expected: usize, actual: usize },
     /// Argument outside its documented range (named, actionable).
     InvalidArgument(&'static str),
+    /// A native backend (Media Foundation, symphonia, cpal) failed. The
+    /// message is the backend's own reason, surfaced verbatim so the user
+    /// sees *why* native decoding failed and FFmpeg fallback engaged
+    /// (AGENTS.md rule 2: zero silent failures).
+    BackendFailure(String),
 }
 
 impl fmt::Display for EngineError {
@@ -52,6 +57,7 @@ impl fmt::Display for EngineError {
                 )
             }
             Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
+            Self::BackendFailure(reason) => write!(f, "native backend failure: {reason}"),
         }
     }
 }
@@ -391,5 +397,15 @@ mod tests {
             .unwrap();
         assert_eq!(buf.frame_count(), 24_000);
         assert_eq!(buf.duration().as_ticks(), 60_000);
+    }
+
+    #[test]
+    fn backend_failure_surfaces_its_reason() {
+        let err = EngineError::BackendFailure("MF_READWRITE_E_UNSUPPORTED_FORMAT".to_string());
+        assert_eq!(
+            err.to_string(),
+            "native backend failure: MF_READWRITE_E_UNSUPPORTED_FORMAT"
+        );
+        assert!(matches!(err, EngineError::BackendFailure(_)));
     }
 }

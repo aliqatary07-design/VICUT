@@ -33,10 +33,20 @@ pub struct AppSettings {
     /// Frame-cache budget in MiB (128 / 256 / 512).
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u32,
-    /// Hardware-acceleration preference: "auto" or "off". Recorded for the
-    /// future hardware decode backend; today FFmpeg decodes in software.
+    /// Hardware-acceleration preference: "auto" or "off". Drives the
+    /// Media Foundation D3D11 path (and FFmpeg `-hwaccel auto` on the
+    /// fallback path); "off" forces software decode.
     #[serde(default = "default_hw")]
     pub hw_accel: String,
+    /// Decode engine preference: "native" (in-process Media Foundation
+    /// video + symphonia audio) or "ffmpeg" (legacy child-process
+    /// engine). FFmpeg is also used automatically, and visibly, as the
+    /// fallback for codecs the native path cannot open.
+    #[serde(default = "default_decode_engine")]
+    pub decode_engine: String,
+    /// On-disk budget for background proxy files in MiB.
+    #[serde(default = "default_proxy_cap_mb")]
+    pub proxy_disk_cap_mb: u32,
     /// Custom `ffmpeg.exe` path override; empty means auto-discovery.
     #[serde(default)]
     pub ffmpeg_path: String,
@@ -76,6 +86,12 @@ fn default_cache_mb() -> u32 {
 fn default_hw() -> String {
     "auto".to_string()
 }
+fn default_decode_engine() -> String {
+    "native".to_string()
+}
+fn default_proxy_cap_mb() -> u32 {
+    2048
+}
 fn default_theme() -> String {
     "indigo-dark".to_string()
 }
@@ -93,6 +109,8 @@ impl Default for AppSettings {
             preview_resolution: default_preview(),
             cache_mb: default_cache_mb(),
             hw_accel: default_hw(),
+            decode_engine: default_decode_engine(),
+            proxy_disk_cap_mb: default_proxy_cap_mb(),
             ffmpeg_path: String::new(),
             text_font_path: String::new(),
             default_export_dir: String::new(),
@@ -157,15 +175,27 @@ impl AppSettings {
         project_width.max(2).min(cap).max(2)
     }
 
-    /// Approximate frame-cache entry count for the configured MiB budget
-    /// (one 960px-side frame ≈ 2 MiB RGBA).
-    pub fn frame_cache_entries(&self) -> usize {
-        ((self.cache_mb as usize) / 2).clamp(8, 512)
+    /// Frame-cache budget in bytes (the full `cache_mb` allowance,
+    /// consumed by `vicut_media::BoundedFrameCache`).
+    pub fn frame_cache_bytes(&self) -> usize {
+        (self.cache_mb as usize) * 1024 * 1024
     }
 
     /// Audio-cache budget in bytes for the configured MiB budget (half).
     pub fn audio_cache_bytes(&self) -> usize {
         (self.cache_mb as usize / 2) * 1024 * 1024
+    }
+
+    /// True unless the user explicitly chose the FFmpeg engine
+    /// (Settings → Decode engine). Native remains the fallback engine
+    /// of last resort visibility-wise: see `AutoFrameSource`.
+    pub fn native_decode_enabled(&self) -> bool {
+        self.decode_engine != "ffmpeg"
+    }
+
+    /// Proxy disk budget in bytes (Settings → Proxy disk cap).
+    pub fn proxy_cap_bytes(&self) -> u64 {
+        u64::from(self.proxy_disk_cap_mb) * 1024 * 1024
     }
 
     /// (width, height) for the default-resolution preset.
@@ -201,6 +231,14 @@ mod tests {
         assert_eq!(settings.preview_max_width(320), 320);
         assert_eq!(settings.default_dimensions(), (1920, 1080));
         assert_eq!(settings.default_frame_rate(), (30, 1));
+        assert_eq!(settings.decode_engine, "native");
+        assert!(settings.native_decode_enabled());
+        assert_eq!(settings.proxy_disk_cap_mb, 2048);
+        assert_eq!(settings.frame_cache_bytes(), 256 * 1024 * 1024);
+        assert_eq!(settings.proxy_cap_bytes(), 2048 * 1024 * 1024);
+        let mut ffmpeg = settings.clone();
+        ffmpeg.decode_engine = "ffmpeg".to_string();
+        assert!(!ffmpeg.native_decode_enabled());
     }
 
     #[test]
