@@ -13,8 +13,14 @@ path = "src/lib.rs"
 vicut-core = { path = "../core" }
 vicut-engine-api = { path = "../engine-api" }
 wgpu = "26"
-
-# Same naga wgpu 26 embeds; used by the shader validation test so a
-# WGSL layout/type regression fails in CI before any device is touched.
-[dev-dependencies]
-naga = { version = "26", features = ["wgsl-in"] }
+# naga is a direct dependency for two grounded reasons:
+# (1) the WGSL validation test (wgsl-in) parses/validates our shaders
+#     with the same naga wgpu 26 embeds, so layout regressions fail in
+#     CI before any device is touched;
+# (2) feature alignment: naga 26.0.0's DiagnosticBuffer must match
+#     codespan-reporting's term::emit cfg variant. The desktop graph
+#     (gpui stack) enables codespan's "termcolor" feature; without
+#     naga's matching "termcolor" feature the buffer falls back to
+#     String, which no longer implements termcolor::WriteColor
+#     (removed in termcolor 1.4) and naga fails to compile (E0277).
+naga = { version = "26", features = ["wgsl-in", "termcolor"] }
