@@ -31,7 +31,10 @@ pub mod process;
 pub mod thumbnail;
 pub mod waveform;
 
-pub use audio::{AudioCache, AudioMixSegment, DecodedAudio, decode_audio_pcm, mix_audio_window};
+pub use audio::{
+    AudioCache, AudioMixSegment, DecodedAudio, decode_audio_pcm, decode_audio_pcm_range,
+    mix_audio_window,
+};
 pub use composite::{CompositeLayer, composite_layers};
 pub use decode::{DecodedFrame, FfmpegFrameSource, FrameCache, FrameKey, FrameSource};
 pub use error::MediaError;

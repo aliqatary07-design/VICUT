@@ -23,6 +23,9 @@ pub struct DecodedAudio {
     /// Channel count of `samples` (2 = stereo interleaved).
     pub channels: u16,
     pub samples: Vec<f32>,
+    /// First source tick covered by `samples` (0 for whole-file decodes;
+    /// range decodes start mid-stream).
+    pub source_start_ticks: i64,
 }
 
 impl DecodedAudio {
@@ -48,11 +51,43 @@ impl DecodedAudio {
 }
 
 /// Decode a file's audio stream to stereo `f32le` PCM at `sample_rate` via
-/// `ffmpeg -i <path> -vn -ac 2 -ar <sample_rate> -f f32le pipe:1`.
+/// `ffmpeg -i <path> -vn -ac 2 -ar <sample_rate> -f f32le pipe:1`
+/// (whole file; see [`decode_audio_pcm_range`] for windowed decodes).
 pub fn decode_audio_pcm(
     bins: &MediaBinaries,
     path: &Path,
     sample_rate: u32,
+) -> Result<DecodedAudio, MediaError> {
+    decode_audio_pcm_inner(bins, path, sample_rate, None, None)
+}
+
+/// Decode only `[start_ticks, start_ticks + duration_ticks)` of the audio
+/// stream (input-seek `-ss` before `-i`, accurate to the sample) so
+/// playback chunks neither decode nor buffer whole files. The returned
+/// buffer's [`DecodedAudio::source_start_ticks`] is `start_ticks`, which
+/// the mixer accounts for.
+pub fn decode_audio_pcm_range(
+    bins: &MediaBinaries,
+    path: &Path,
+    sample_rate: u32,
+    start_ticks: i64,
+    duration_ticks: i64,
+) -> Result<DecodedAudio, MediaError> {
+    decode_audio_pcm_inner(
+        bins,
+        path,
+        sample_rate,
+        Some(start_ticks.max(0)),
+        Some(duration_ticks.max(0)),
+    )
+}
+
+fn decode_audio_pcm_inner(
+    bins: &MediaBinaries,
+    path: &Path,
+    sample_rate: u32,
+    start_ticks: Option<i64>,
+    duration_ticks: Option<i64>,
 ) -> Result<DecodedAudio, MediaError> {
     if sample_rate == 0 {
         return Err(MediaError::invalid_media(
@@ -61,17 +96,25 @@ pub fn decode_audio_pcm(
         ));
     }
     let rate = sample_rate.to_string();
-    let mut args = os_args(&["-v", "error", "-i"]);
+    let mut args = os_args(&["-nostdin", "-v", "error", "-threads", "2"]);
+    if let Some(start) = start_ticks {
+        let seconds = format!("{:.6}", crate::ticks_to_seconds(start));
+        args.extend(os_args(&["-ss", &seconds]));
+    }
+    args.extend(os_args(&["-i"]));
     push_path(&mut args, path);
-    args.extend(os_args(&[
-        "-vn", "-ac", "2", "-ar", &rate, "-f", "f32le", "pipe:1",
-    ]));
+    args.extend(os_args(&["-vn", "-ac", "2", "-ar", &rate]));
+    if let Some(duration) = duration_ticks {
+        let seconds = format!("{:.6}", crate::ticks_to_seconds(duration));
+        args.extend(os_args(&["-t", &seconds]));
+    }
+    args.extend(os_args(&["-f", "f32le", "pipe:1"]));
     let bytes = bins.ffmpeg_stdout(&args)?;
     // One stereo f32 frame is 2 channels * 4 bytes.
     if bytes.len() % 8 != 0 {
         return Err(MediaError::Decode {
             path: path.to_path_buf(),
-            tick: 0,
+            tick: start_ticks.unwrap_or(0),
             reason: format!(
                 "ffmpeg produced {} bytes, not a whole number of stereo f32 frames",
                 bytes.len()
@@ -86,14 +129,17 @@ pub fn decode_audio_pcm(
         sample_rate,
         channels: 2,
         samples,
+        source_start_ticks: start_ticks.unwrap_or(0),
     })
 }
 
-/// Byte-capped LRU cache of decoded audio keyed by `(path, sample_rate)`.
+/// Byte-capped LRU cache of decoded audio keyed by
+/// `(path, sample_rate, start_tick)` — range decodes starting at different
+/// source positions never alias each other.
 #[derive(Debug)]
 pub struct AudioCache {
     capacity_bytes: usize,
-    entries: VecDeque<(PathBuf, u32, DecodedAudio)>,
+    entries: VecDeque<(PathBuf, u32, i64, DecodedAudio)>,
     bytes: usize,
 }
 
@@ -123,25 +169,22 @@ impl AudioCache {
     }
 
     /// Look up an entry, marking it most-recently-used.
-    pub fn get(&mut self, path: &Path, sample_rate: u32) -> Option<&DecodedAudio> {
-        let pos = self
-            .entries
-            .iter()
-            .position(|(p, sr, _)| p.as_path() == path && *sr == sample_rate)?;
+    pub fn get(&mut self, path: &Path, sample_rate: u32, start_tick: i64) -> Option<&DecodedAudio> {
+        let pos = self.entries.iter().position(|(p, sr, start, _)| {
+            p.as_path() == path && *sr == sample_rate && *start == start_tick
+        })?;
         let entry = self.entries.remove(pos)?;
         self.entries.push_back(entry);
-        self.entries.back().map(|(_, _, audio)| audio)
+        self.entries.back().map(|(_, _, _, audio)| audio)
     }
 
     /// Store an entry, evicting least-recently-used entries until the byte
     /// budget fits. An entry larger than the whole budget is not stored.
-    pub fn put(&mut self, path: &Path, sample_rate: u32, audio: DecodedAudio) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|(p, sr, _)| p.as_path() == path && *sr == sample_rate)
-        {
-            let (_, _, old) = self.entries.remove(pos).expect("position from search");
+    pub fn put(&mut self, path: &Path, sample_rate: u32, start_tick: i64, audio: DecodedAudio) {
+        if let Some(pos) = self.entries.iter().position(|(p, sr, start, _)| {
+            p.as_path() == path && *sr == sample_rate && *start == start_tick
+        }) {
+            let (_, _, _, old) = self.entries.remove(pos).expect("position from search");
             self.bytes -= old.byte_len();
         }
         let size = audio.byte_len();
@@ -150,13 +193,13 @@ impl AudioCache {
         }
         while self.bytes + size > self.capacity_bytes {
             match self.entries.pop_front() {
-                Some((_, _, evicted)) => self.bytes -= evicted.byte_len(),
+                Some((_, _, _, evicted)) => self.bytes -= evicted.byte_len(),
                 None => break,
             }
         }
         self.bytes += size;
         self.entries
-            .push_back((path.to_path_buf(), sample_rate, audio));
+            .push_back((path.to_path_buf(), sample_rate, start_tick, audio));
     }
 
     /// Drop every sample-rate variant cached for `path` (relink/remove).
@@ -165,7 +208,7 @@ impl AudioCache {
         let mut bytes = 0usize;
         for entry in self.entries.drain(..) {
             if entry.0.as_path() != path {
-                bytes += entry.2.byte_len();
+                bytes += entry.3.byte_len();
                 kept.push_back(entry);
             }
         }
@@ -263,7 +306,11 @@ pub fn mix_audio_window(
         // Source frame position (decoded-sample-rate domain) at ov_start.
         let src_tick_at_ov =
             seg.source_in_ticks as f64 + (ov_start - seg.timeline_start_ticks) as f64 * seg.speed;
-        let src_pos0 = src_tick_at_ov * audio.sample_rate as f64 / TICKS_PER_SECOND as f64;
+        // Range-decoded buffers start mid-stream; shift into buffer space
+        // (positions before the buffer read as silence via `sample_stereo`).
+        let src_pos0 = (src_tick_at_ov - audio.source_start_ticks as f64)
+            * audio.sample_rate as f64
+            / TICKS_PER_SECOND as f64;
         let step = seg.speed * audio.sample_rate as f64 / sample_rate as f64;
         let volume = if seg.volume.is_finite() {
             seg.volume.max(0.0) as f64
@@ -325,6 +372,7 @@ mod tests {
             sample_rate: SR,
             channels: 2,
             samples,
+            source_start_ticks: 0,
         }
     }
 
@@ -461,25 +509,55 @@ mod tests {
         let a = decoded(10, |_| 0.1);
         let b = decoded(10, |_| 0.2);
         let c = decoded(10, |_| 0.3);
-        cache.put(Path::new("a.wav"), SR, a);
-        cache.put(Path::new("b.wav"), SR, b);
+        cache.put(Path::new("a.wav"), SR, 0, a);
+        cache.put(Path::new("b.wav"), SR, 0, b);
         assert_eq!(cache.len(), 2);
         // Touch A so B becomes least-recently-used, then insert C.
-        assert!(cache.get(Path::new("a.wav"), SR).is_some());
-        cache.put(Path::new("c.wav"), SR, c);
-        assert!(cache.get(Path::new("b.wav"), SR).is_none(), "B evicted");
-        assert!(cache.get(Path::new("a.wav"), SR).is_some(), "A kept");
+        assert!(cache.get(Path::new("a.wav"), SR, 0).is_some());
+        cache.put(Path::new("c.wav"), SR, 0, c);
+        assert!(cache.get(Path::new("b.wav"), SR, 0).is_none(), "B evicted");
+        assert!(cache.get(Path::new("a.wav"), SR, 0).is_some(), "A kept");
         assert!(cache.bytes() <= 160);
         cache.invalidate_path(Path::new("a.wav"));
-        assert!(cache.get(Path::new("a.wav"), SR).is_none());
-        assert!(cache.get(Path::new("c.wav"), SR).is_some());
+        assert!(cache.get(Path::new("a.wav"), SR, 0).is_none());
+        assert!(cache.get(Path::new("c.wav"), SR, 0).is_some());
     }
 
     #[test]
     fn cache_never_stores_oversized_entries() {
         let mut cache = AudioCache::new(8);
-        cache.put(Path::new("big.wav"), SR, decoded(10, |_| 0.5));
+        cache.put(Path::new("big.wav"), SR, 0, decoded(10, |_| 0.5));
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn range_buffer_offset_shifts_the_read_position() {
+        // Buffer covers source ticks [30, 130); the segment's source_in is
+        // also 30, so window frame 0 must read buffer frame 0.
+        let mut audio = decoded(10, |i| i as f32 / 100.0);
+        audio.source_start_ticks = 30;
+        let mut s = seg(0, 50);
+        s.source_in_ticks = 30;
+        let out = mix_audio_window(&[(&s, &audio)], 0, 50, SR);
+        assert!(
+            (frame(&out, 0) - 0.0).abs() < 1e-6,
+            "frame 0 = buffer frame 0"
+        );
+        assert!(
+            (frame(&out, 1) - 0.01).abs() < 1e-6,
+            "frame 1 = buffer frame 1"
+        );
+    }
+
+    #[test]
+    fn cache_keys_include_the_range_start() {
+        let mut cache = AudioCache::new(1_000_000);
+        cache.put(Path::new("a.wav"), SR, 0, decoded(10, |_| 0.1));
+        cache.put(Path::new("a.wav"), SR, 500, decoded(10, |_| 0.2));
+        assert_eq!(cache.len(), 2, "different range starts coexist");
+        assert!(cache.get(Path::new("a.wav"), SR, 0).is_some());
+        assert!(cache.get(Path::new("a.wav"), SR, 500).is_some());
+        assert!(cache.get(Path::new("a.wav"), SR, 999).is_none());
     }
 
     fn generated_sine_mp4(dir: &Path) -> Option<PathBuf> {
@@ -569,6 +647,59 @@ mod tests {
             early_rms < late_rms * 0.6,
             "ramp is quieter early: {early_rms} vs {late_rms}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_decode_is_non_silent_at_start_and_mid_clip() {
+        let dir =
+            std::env::temp_dir().join(format!("vicut-media-audio-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let Some(bins) = MediaBinaries::discover().ok() else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let Some(path) = generated_sine_mp4(&dir) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+
+        for (start, label) in [(0_i64, "t=0"), (TICKS_PER_SECOND / 2, "mid-clip")] {
+            let audio = decode_audio_pcm_range(&bins, &path, 8_000, start, TICKS_PER_SECOND / 2)
+                .expect("range decode of sine fixture");
+            assert_eq!(audio.source_start_ticks, start, "{label} start offset");
+            let frames = audio.frames();
+            assert!(
+                frames.abs_diff(4_000) <= 400,
+                "{label}: expected ≈0.5s (4000 frames), got {frames}"
+            );
+            let rms = (audio
+                .samples
+                .iter()
+                .map(|s| (*s as f64).powi(2))
+                .sum::<f64>()
+                / audio.samples.len() as f64)
+                .sqrt();
+            assert!(rms > 0.05, "{label} range must be non-silent, rms={rms}");
+
+            // The mixer must read this mid-stream buffer at the right place:
+            // a segment starting at the range start reads buffer frame 0.
+            let mut s = seg(0, TICKS_PER_SECOND / 2);
+            s.path = path.clone();
+            s.source_in_ticks = start;
+            let out = mix_audio_window(&[(&s, &audio)], 0, TICKS_PER_SECOND / 2, 8_000);
+            let out_rms = (out[..2_000]
+                .iter()
+                .map(|x| (*x as f64).powi(2))
+                .sum::<f64>()
+                / 2_000f64)
+                .sqrt();
+            assert!(
+                out_rms > 0.05,
+                "{label}: mixed window must be non-silent, rms={out_rms}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

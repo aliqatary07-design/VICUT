@@ -22,7 +22,7 @@ use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
 use vicut_media::{
     AudioCache, AudioMixSegment, DecodedAudio, FfmpegFrameSource, FrameCache, FrameKey,
-    FrameSource, MediaBinaries, MediaInfo, decode_audio_pcm, mix_audio_window,
+    FrameSource, MediaBinaries, MediaInfo, mix_audio_window,
 };
 
 use crate::audio::DesktopAudioEngine;
@@ -48,7 +48,14 @@ const AUDIO_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// How far ahead of the playhead each live mix is rendered (120 seconds in
 /// ticks at 120_000 ticks/second).
-const AUDIO_LOOKAHEAD_TICKS: i64 = 120 * 120_000;
+/// Live playback chunk length (10 seconds): small enough for instant
+/// starts and low RAM, large enough that prefetching the next chunk
+/// while the current one plays is never audible.
+const AUDIO_CHUNK_TICKS: i64 = 10 * 120_000;
+
+/// Prefetch the next chunk when the playhead is within this distance of
+/// the buffered chunk's end (2 seconds of decode headroom).
+const AUDIO_PREFETCH_TICKS: i64 = 2 * 120_000;
 
 /// Live MP4 export handle: cancellation flag, progress atomics, and the
 /// finished result, shared between the export thread, the UI poller, and
@@ -94,15 +101,26 @@ pub struct EditorState {
     /// Playback generation: bumped on every stop/restart so mixes decoded
     /// for a stale playhead are discarded instead of playing late.
     pub audio_gen: u64,
-    /// Playhead tick the current/last mix was rendered from.
-    last_audio_tick: i64,
+    /// Buffered audio chunk window `[audio_chunk_start, audio_chunk_end)`
+    /// currently queued in the engine sink. `i64::MIN` when nothing is
+    /// buffered (stopped, or an explicit seek invalidated the chunk).
+    audio_chunk_start: i64,
+    audio_chunk_end: i64,
+    /// A fresh-chunk decode is in flight (coalesces ticker calls).
+    audio_start_pending: bool,
+    /// A next-chunk prefetch decode is in flight.
+    audio_prefetch_pending: bool,
+    /// FFmpeg engine download (Settings → Engine) in flight.
+    pub engine_download_pending: bool,
+    /// Dismiss state for the missing-FFmpeg banner under the header.
+    pub ffmpeg_banner_dismissed: bool,
     /// Persisted application settings (`settings.json`).
     pub settings: AppSettings,
     /// Whether the Settings modal overlay is visible.
     pub show_settings: bool,
     /// Active Settings modal tab (0 General, 1 Performance, 2 Engine, 3 Appearance).
     pub settings_tab: usize,
-    /// FFmpeg discovery/version status for the header pill + Engine tab.
+    /// FFmpeg discovery/version status for the Engine tab + missing banner.
     pub ffmpeg_status: String,
     /// Browser panel tab (0 Media, 1 Text, 2 Transitions, 3 Effects, 4 Audio).
     pub left_tab: usize,
@@ -123,6 +141,123 @@ pub struct EditorState {
     past: Vec<(Project, DocExtras)>,
     future: Vec<(Project, DocExtras)>,
     id_counter: u64,
+}
+
+/// How a decoded audio window is queued into the engine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioQueueMode {
+    /// Replace the sink with a fresh chunk at the playhead.
+    Replace,
+    /// Append behind the currently playing chunk (prefetch).
+    Append,
+}
+
+/// What the transport ticker must do about audio on this tick. Pure
+/// logic so the no-restart-storm guarantee is unit-testable without GPUI:
+/// normal forward ticks inside the buffered chunk do NOTHING.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioAction {
+    /// Buffered chunk covers the playhead (or a decode is in flight).
+    None,
+    /// Playhead left the buffered chunk: decode a fresh chunk there.
+    StartChunk,
+    /// Playhead nears the chunk end: prefetch + append the next chunk.
+    PrefetchNext,
+}
+
+fn audio_action(
+    playhead: i64,
+    chunk_start: i64,
+    chunk_end: i64,
+    start_pending: bool,
+    prefetch_pending: bool,
+) -> AudioAction {
+    if start_pending {
+        return AudioAction::None;
+    }
+    if playhead < chunk_start || playhead >= chunk_end {
+        return AudioAction::StartChunk;
+    }
+    if !prefetch_pending && playhead >= chunk_end - AUDIO_PREFETCH_TICKS {
+        return AudioAction::PrefetchNext;
+    }
+    AudioAction::None
+}
+
+/// Source-tick span `[start, end)` of `path` that timeline window
+/// `[window_start, window_end)` actually reads across its segments
+/// (speed-scaled), so range decodes fetch only what playback needs.
+fn needed_source_range(
+    segments: &[AudioMixSegment],
+    path: &Path,
+    window_start: i64,
+    window_end: i64,
+) -> (i64, i64) {
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    for seg in segments.iter().filter(|s| s.path == path) {
+        let seg_end = seg.timeline_start_ticks + seg.duration_ticks;
+        let ov_start = window_start.max(seg.timeline_start_ticks);
+        let ov_end = window_end.min(seg_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let at = |t: i64| -> i64 {
+            (seg.source_in_ticks as f64 + (t - seg.timeline_start_ticks) as f64 * seg.speed).floor()
+                as i64
+        };
+        start = start.min(at(ov_start));
+        end = end.max(at(ov_end));
+    }
+    if start == i64::MAX {
+        let clamped = window_start.max(0);
+        return (clamped, clamped);
+    }
+    (start.max(0), end.max(0))
+}
+
+/// PowerShell-driven engine bootstrap (Windows-only): download the BtbN
+/// static ffmpeg zip, extract `ffmpeg.exe`, and install it to
+/// `%LOCALAPPDATA%\VICUT\bin\ffmpeg.exe`, where discovery finds it.
+/// Blocking — call only from a background executor.
+#[cfg(windows)]
+fn download_ffmpeg_windows() -> Result<(), String> {
+    use std::process::Stdio;
+    let script = "$ErrorActionPreference='Stop'; \
+        $dst=Join-Path $env:LOCALAPPDATA 'VICUT\\bin'; \
+        New-Item -ItemType Directory -Force -Path $dst | Out-Null; \
+        $zip=Join-Path $env:TEMP 'vicut-ffmpeg.zip'; \
+        Invoke-WebRequest -Uri 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile $zip; \
+        $tmp=Join-Path $env:TEMP 'vicut-ffmpeg-extract'; \
+        if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; \
+        Expand-Archive -Force -Path $zip -DestinationPath $tmp; \
+        $ff=(Get-ChildItem -Recurse -Filter ffmpeg.exe $tmp | Select-Object -First 1).FullName; \
+        if (-not $ff) { throw 'ffmpeg.exe not found in downloaded archive' }; \
+        Copy-Item -Force $ff (Join-Path $dst 'ffmpeg.exe'); \
+        Write-Output 'ok'";
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
+        .output()
+        .map_err(|e| format!("could not start PowerShell: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("unknown error");
+        Err(last.trim().to_string())
+    }
 }
 
 impl EditorState {
@@ -159,7 +294,12 @@ impl EditorState {
             audio_engine: DesktopAudioEngine::new(),
             audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
             audio_gen: 0,
-            last_audio_tick: i64::MIN,
+            audio_chunk_start: i64::MIN,
+            audio_chunk_end: i64::MIN,
+            audio_start_pending: false,
+            audio_prefetch_pending: false,
+            engine_download_pending: false,
+            ffmpeg_banner_dismissed: false,
             settings: AppSettings::load(),
             show_settings: false,
             settings_tab: 0,
@@ -602,7 +742,8 @@ impl EditorState {
     }
 
     /// Probe `ffmpeg -version` in the background and publish the result to
-    /// `ffmpeg_status` (header pill + Engine tab). Never blocks the UI.
+    /// `ffmpeg_status` (Engine tab + missing-engine banner). Never blocks
+    /// the UI.
     pub fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
         let override_path = if self.settings.ffmpeg_path.trim().is_empty() {
             None
@@ -617,16 +758,67 @@ impl EditorState {
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |e, _cx| {
-                e.ffmpeg_status = match result {
-                    Ok(version) => format!("FFmpeg {version}"),
+                match result {
+                    Ok(version) => e.ffmpeg_status = format!("FFmpeg {version}"),
                     Err(message) => {
-                        format!("FFmpeg not found: {message} — see Settings > Engine")
+                        // Re-show the banner whenever detection fails anew.
+                        e.ffmpeg_banner_dismissed = false;
+                        e.ffmpeg_status =
+                            format!("FFmpeg not found: {message} — see Settings > Engine");
                     }
-                };
+                }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Download a static `ffmpeg.exe` into `%LOCALAPPDATA%\VICUT\bin`
+    /// (slim-build bootstrap; discovery checks that cache right after the
+    /// exe sidecar). Runs off the UI thread; the outcome lands on the
+    /// status line, and success re-runs FFmpeg detection.
+    pub fn download_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        if self.engine_download_pending {
+            self.status = "FFmpeg engine download already in progress…".to_string();
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            self.status =
+                "FFmpeg engine download is Windows-only; install ffmpeg and set VICUT_FFMPEG."
+                    .to_string();
+            #[allow(unreachable_code)]
+            return;
+        }
+        #[cfg(windows)]
+        {
+            self.engine_download_pending = true;
+            self.status = "Downloading FFmpeg media engine (one-time)…".to_string();
+            let bg = cx
+                .background_executor()
+                .spawn(async move { download_ffmpeg_windows() });
+            cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = bg.await;
+                weak.update(cx, |e, cx| {
+                    e.engine_download_pending = false;
+                    match result {
+                        Ok(()) => {
+                            e.status = "FFmpeg engine downloaded.".to_string();
+                            e.preview_source = None;
+                            e.check_ffmpeg(cx);
+                        }
+                        Err(message) => {
+                            e.status = format!(
+                                "FFmpeg download failed: {message} — set a path in Settings > Engine."
+                            );
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// Persist settings, apply the theme, rebuild caches to the new caps,
@@ -1165,6 +1357,9 @@ impl EditorState {
     pub fn seek(&mut self, ticks: i64) {
         let duration = self.duration_ticks();
         self.timeline.seek(ticks, duration);
+        // Explicit seeks always re-buffer audio from the new position.
+        self.audio_chunk_start = i64::MIN;
+        self.audio_chunk_end = i64::MIN;
     }
 
     /// Jump ±1 second (transport shortcut; clamped to the timeline).
@@ -1176,6 +1371,8 @@ impl EditorState {
         let duration = self.duration_ticks();
         self.timeline
             .step_frames(frames, self.project.fps, duration);
+        self.audio_chunk_start = i64::MIN;
+        self.audio_chunk_end = i64::MIN;
     }
 
     pub fn seek_to_start(&mut self) {
@@ -1193,7 +1390,9 @@ impl EditorState {
         }
         self.playing = !self.playing;
         if !self.playing {
-            self.stop_audio_playback();
+            // Pause in place: the buffered chunk and sink survive, so
+            // resuming is instant and sample-accurate.
+            self.pause_audio_playback();
         }
         if self.playing && self.timeline.playhead_ticks >= self.duration_ticks() {
             self.seek(0);
@@ -1330,28 +1529,53 @@ impl EditorState {
         }]
     }
 
-    /// (Re)render the audible mix from the playhead and hand it to the
-    /// audio engine. Decoding/mixing runs on the background executor
-    /// (through the shared [`AudioCache`]); the generation token discards
-    /// the result if playback stopped or the playhead moved meanwhile.
+    /// Start a fresh audio chunk at the playhead (10s window, range
+    /// decodes). Decoding/mixing runs on the background executor; the
+    /// generation token discards stale results. Called only on play,
+    /// explicit seeks (chunk invalidated), edits, and loop wraps —
+    /// never per forward tick (see `after_playhead_move`).
     pub fn start_audio_playback(&mut self, cx: &mut Context<Self>) {
-        if !self.playing {
+        if !self.playing || self.audio_start_pending {
             return;
         }
-        self.audio_gen = self.audio_gen.wrapping_add(1);
-        let play_gen = self.audio_gen;
         let window_start = self.timeline.playhead_ticks;
-        let window_end = (window_start + AUDIO_LOOKAHEAD_TICKS)
+        let window_end = (window_start + AUDIO_CHUNK_TICKS)
             .min(self.duration_ticks())
             .max(window_start);
-        let window_duration = window_end - window_start;
-        self.last_audio_tick = window_start;
-        if window_duration <= 0 {
+        if window_end <= window_start {
             return;
         }
+        self.audio_start_pending = true;
+        self.queue_audio_window(cx, window_start, window_end, AudioQueueMode::Replace);
+    }
+
+    /// Decode+mix one timeline window on the background executor and queue
+    /// it into the engine per `mode`. Per-asset range decodes (only the
+    /// source span this window reads) keep RAM and startup latency
+    /// proportional to the window, not the whole file.
+    fn queue_audio_window(
+        &mut self,
+        cx: &mut Context<Self>,
+        window_start: i64,
+        window_end: i64,
+        mode: AudioQueueMode,
+    ) {
+        self.audio_gen = self.audio_gen.wrapping_add(1);
+        let play_gen = self.audio_gen;
+        let captured_chunk_start = self.audio_chunk_start;
+        let window_duration = window_end - window_start;
         let segments = self.collect_audio_segments();
         if segments.is_empty() {
-            self.status = "No audible audio at the playhead.".to_string();
+            if mode == AudioQueueMode::Replace {
+                self.status = "No audible audio at the playhead.".to_string();
+            }
+            self.audio_start_pending = false;
+            self.audio_prefetch_pending = false;
+            if mode == AudioQueueMode::Append {
+                // Nothing audible ahead either: extend silently so the
+                // ticker does not re-decide every frame.
+                self.audio_chunk_end = window_end;
+            }
             return;
         }
         let cache = self.audio_cache.clone();
@@ -1359,6 +1583,8 @@ impl EditorState {
             Ok(bins) => bins,
             Err(message) => {
                 self.status = format!("Audio unavailable: {message}");
+                self.audio_start_pending = false;
+                self.audio_prefetch_pending = false;
                 return;
             }
         };
@@ -1370,16 +1596,25 @@ impl EditorState {
                 if decoded.contains_key(&seg.path) {
                     continue;
                 }
+                // Only the source span this window actually reads.
+                let (src_start, src_end) =
+                    needed_source_range(&segments, &seg.path, window_start, window_end);
                 let cached = cache
                     .lock()
                     .ok()
-                    .and_then(|mut c| c.get(&seg.path, AUDIO_SAMPLE_RATE).cloned());
+                    .and_then(|mut c| c.get(&seg.path, AUDIO_SAMPLE_RATE, src_start).cloned());
                 let audio = match cached {
                     Some(audio) => audio,
-                    None => match decode_audio_pcm(&bins, &seg.path, AUDIO_SAMPLE_RATE) {
+                    None => match vicut_media::decode_audio_pcm_range(
+                        &bins,
+                        &seg.path,
+                        AUDIO_SAMPLE_RATE,
+                        src_start,
+                        (src_end - src_start).max(0),
+                    ) {
                         Ok(audio) => {
                             if let Ok(mut c) = cache.lock() {
-                                c.put(&seg.path, AUDIO_SAMPLE_RATE, audio.clone());
+                                c.put(&seg.path, AUDIO_SAMPLE_RATE, src_start, audio.clone());
                             }
                             audio
                         }
@@ -1415,24 +1650,65 @@ impl EditorState {
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |editor, _cx| {
-                if editor.audio_gen != play_gen || !editor.playing {
-                    return;
-                }
-                match result {
-                    Ok(samples) if !samples.is_empty() => {
-                        if !editor
-                            .audio_engine
-                            .play_samples(samples, AUDIO_SAMPLE_RATE, 2)
-                        {
-                            editor.status =
-                                "Audio playback failed to start (no output device).".to_string();
+                match mode {
+                    AudioQueueMode::Replace => {
+                        editor.audio_start_pending = false;
+                        if editor.audio_gen != play_gen || !editor.playing {
+                            return;
+                        }
+                        match result {
+                            Ok(samples) if !samples.is_empty() => {
+                                if editor
+                                    .audio_engine
+                                    .play_samples(samples, AUDIO_SAMPLE_RATE, 2)
+                                {
+                                    editor.audio_chunk_start = window_start;
+                                    editor.audio_chunk_end = window_end;
+                                } else {
+                                    editor.status =
+                                        "Audio playback failed to start (no output device)."
+                                            .to_string();
+                                }
+                            }
+                            Ok(_) => {
+                                editor.status = "No audible audio at the playhead.".to_string();
+                            }
+                            Err(message) => {
+                                editor.status = format!("Audio unavailable: {message}");
+                            }
                         }
                     }
-                    Ok(_) => {
-                        editor.status = "No audible audio at the playhead.".to_string();
-                    }
-                    Err(message) => {
-                        editor.status = format!("Audio unavailable: {message}");
+                    AudioQueueMode::Append => {
+                        editor.audio_prefetch_pending = false;
+                        if editor.audio_gen != play_gen
+                            || !editor.playing
+                            || editor.audio_chunk_start != captured_chunk_start
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(samples) if !samples.is_empty() => {
+                                if editor
+                                    .audio_engine
+                                    .append_samples(samples, AUDIO_SAMPLE_RATE, 2)
+                                {
+                                    editor.audio_chunk_end = window_end;
+                                } else {
+                                    // Sink vanished: force a fresh chunk on
+                                    // the next ticker decision.
+                                    editor.audio_chunk_start = i64::MIN;
+                                    editor.audio_chunk_end = i64::MIN;
+                                }
+                            }
+                            Ok(_) => {
+                                // Silent window ahead: extend the buffered
+                                // range so we don't re-prefetch every tick.
+                                editor.audio_chunk_end = window_end;
+                            }
+                            Err(message) => {
+                                editor.status = format!("Audio unavailable: {message}");
+                            }
+                        }
                     }
                 }
             })
@@ -1441,18 +1717,69 @@ impl EditorState {
         .detach();
     }
 
-    /// Restart the live mix when a transport action moved the playhead
-    /// while playing (seek/step/home/end/edit-jump…). No-op when paused.
+    /// Ticker hook, called every frame while the transport runs. Acts
+    /// only on chunk boundaries: resumes a paused sink, starts a fresh
+    /// chunk when the playhead left the buffered window (play, explicit
+    /// seek/edit — chunk invalidated in `seek` — loop wrap), or
+    /// prefetches + appends the next chunk near the end. Normal forward
+    /// ticks inside the buffered chunk do nothing: no decode storms, no
+    /// generation bumps, no discarded in-flight decodes.
     pub fn after_playhead_move(&mut self, cx: &mut Context<Self>) {
-        if self.playing && self.timeline.playhead_ticks != self.last_audio_tick {
-            self.start_audio_playback(cx);
+        if !self.playing {
+            return;
         }
+        let playhead = self.timeline.playhead_ticks;
+        if playhead >= self.audio_chunk_start && playhead < self.audio_chunk_end {
+            // Inside the buffered chunk: keep audio flowing (also
+            // un-pauses after a pause toggle; already-playing sinks
+            // treat this as a no-op).
+            self.audio_engine.resume();
+        }
+        match audio_action(
+            playhead,
+            self.audio_chunk_start,
+            self.audio_chunk_end,
+            self.audio_start_pending,
+            self.audio_prefetch_pending,
+        ) {
+            AudioAction::None => {}
+            AudioAction::StartChunk => self.start_audio_playback(cx),
+            AudioAction::PrefetchNext => self.start_audio_prefetch(cx),
+        }
+    }
+
+    /// Prefetch + append the chunk right after the buffered one.
+    fn start_audio_prefetch(&mut self, cx: &mut Context<Self>) {
+        if !self.playing || self.audio_prefetch_pending || self.audio_start_pending {
+            return;
+        }
+        let window_start = self.audio_chunk_end;
+        let window_end = (window_start + AUDIO_CHUNK_TICKS)
+            .min(self.duration_ticks())
+            .max(window_start);
+        if window_end <= window_start {
+            return;
+        }
+        self.audio_prefetch_pending = true;
+        self.queue_audio_window(cx, window_start, window_end, AudioQueueMode::Append);
+    }
+
+    /// Pause in place (chunk + sink survive for an instant resume) and
+    /// invalidate any in-flight decode.
+    pub fn pause_audio_playback(&mut self) {
+        self.audio_gen = self.audio_gen.wrapping_add(1);
+        self.audio_start_pending = false;
+        self.audio_prefetch_pending = false;
+        self.audio_engine.pause();
     }
 
     /// Silence playback now and invalidate any in-flight mix.
     pub fn stop_audio_playback(&mut self) {
         self.audio_gen = self.audio_gen.wrapping_add(1);
-        self.last_audio_tick = i64::MIN;
+        self.audio_chunk_start = i64::MIN;
+        self.audio_chunk_end = i64::MIN;
+        self.audio_start_pending = false;
+        self.audio_prefetch_pending = false;
         self.audio_engine.stop();
     }
 
@@ -1792,6 +2119,20 @@ impl EditorState {
 
     /// Ask the running MP4 export (if any) to stop; the poller reports the
     /// outcome and clears the export state.
+    /// Fraction (0.0..=1.0) of the running MP4 export, for the header
+    /// progress label. `None` when no export is running.
+    #[must_use]
+    pub fn export_progress_fraction(&self) -> Option<f32> {
+        self.export_state.as_ref().map(|state| {
+            if state.total_ticks > 0 {
+                (state.processed_ticks.load(Ordering::Relaxed) as f64 / state.total_ticks as f64)
+                    .clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        })
+    }
+
     pub fn cancel_export(&mut self) {
         if let Some(handle) = &self.export_state {
             handle.cancel.store(true, Ordering::Relaxed);
@@ -1854,6 +2195,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forward_ticks_inside_chunk_never_restart_audio() {
+        // Buffered chunk [0, 600_000);
+        // prefetch zone starts at chunk_end - 240_000 (2s) = 360_000.
+        // Normal forward playback ticks must be AudioAction::None so the
+        // ticker never re-decodes or bumps the generation mid-playback.
+        for playhead in [0, 1_200, 30_000, 120_000, 359_999] {
+            assert_eq!(
+                audio_action(playhead, 0, 600_000, false, false),
+                AudioAction::None,
+                "forward tick at {playhead} must not restart audio"
+            );
+        }
+        // Near the end: prefetch exactly once, then quiet while pending.
+        assert_eq!(
+            audio_action(360_000, 0, 600_000, false, false),
+            AudioAction::PrefetchNext
+        );
+        assert_eq!(
+            audio_action(599_999, 0, 600_000, false, true),
+            AudioAction::None,
+            "no second prefetch while one is in flight"
+        );
+        // Outside the chunk (seek/edit/loop wrap): fresh chunk, unless a
+        // decode is already in flight (no storm).
+        assert_eq!(
+            audio_action(600_000, 0, 600_000, false, false),
+            AudioAction::StartChunk
+        );
+        assert_eq!(
+            audio_action(700_000, 0, 600_000, false, false),
+            AudioAction::StartChunk
+        );
+        assert_eq!(
+            audio_action(700_000, 0, 600_000, true, false),
+            AudioAction::None,
+            "in-flight decode coalesces ticker calls"
+        );
+        // Nothing buffered yet (MIN window): always start.
+        assert_eq!(
+            audio_action(0, i64::MIN, i64::MIN, false, false),
+            AudioAction::StartChunk
+        );
+    }
+
+    fn needed_source_range_scales_by_speed_and_window() {
+        use std::path::PathBuf as P;
+        let seg = AudioMixSegment {
+            path: P::from("clip.mp4"),
+            timeline_start_ticks: 120_000, // 1s in
+            duration_ticks: 240_000,       // 2s long
+            source_in_ticks: 60_000,       // starts 0.5s into the file
+            speed: 2.0,
+            volume: 1.0,
+            fade_in_ticks: 0,
+            fade_out_ticks: 0,
+        };
+        // Window [1s, 2s): reads source [60_000, 60_000 + 1s*2) = [60k, 300k).
+        let (start, end) =
+            needed_source_range(&[seg.clone()], &P::from("clip.mp4"), 120_000, 240_000);
+        assert_eq!((start, end), (60_000, 300_000));
+        // Window entirely after the segment: empty range at window start.
+        let (start, end) = needed_source_range(&[seg], &P::from("clip.mp4"), 600_000, 720_000);
+        assert_eq!(start, end);
+    }
+
     fn collect_audio_respects_mute_solo_and_missing() {
         let mut editor = EditorState::with_demo();
         let dir = std::env::temp_dir();

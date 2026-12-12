@@ -532,6 +532,32 @@ fn remove_quietly(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// RAII guard: a still-running ffmpeg child is killed and reaped when the
+/// guard drops (cancel, error paths, or panic unwind), so no orphan
+/// `ffmpeg.exe` processes survive. Killing an already-exited child is a
+/// harmless no-op (`kill` errors are ignored, `wait` returns the status).
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+/// Progress event parsed from ffmpeg's `-progress pipe:2` stream on the
+/// stderr-drain thread.
+enum ExportTick {
+    Progress { processed: i64, fps: Option<f32> },
+    End,
+}
+
 /// Render `spec` to `spec.output_path` via a child ffmpeg process.
 ///
 /// Writes `<output stem>.tmp.mp4` beside the destination and atomically
@@ -557,8 +583,9 @@ pub fn run_export(
         Err(e) => return Err(MediaError::Io(e)),
     }
 
-    let mut argv: Vec<OsString> = Vec::with_capacity(built.len() + 1);
+    let mut argv: Vec<OsString> = Vec::with_capacity(built.len() + 2);
     argv.push(OsString::from("-y"));
+    argv.push(OsString::from("-nostdin"));
     argv.extend(built.into_iter().map(OsString::from));
 
     let mut cmd = Command::new(&bins.ffmpeg);
@@ -571,27 +598,23 @@ pub fn run_export(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd.spawn().map_err(|e| MediaError::Spawn {
+    let mut child = ChildGuard(cmd.spawn().map_err(|e| MediaError::Spawn {
         tool: "ffmpeg",
         path: bins.ffmpeg.clone(),
         source: e,
-    })?;
-
-    let abort = |child: &mut std::process::Child| {
-        let _ = child.kill();
-        let _ = child.wait();
-        remove_quietly(&temp);
-    };
+    })?);
 
     if cancel.load(Ordering::Relaxed) {
-        abort(&mut child);
+        child.kill_and_wait();
+        remove_quietly(&temp);
         return Err(MediaError::Cancelled);
     }
 
-    let stderr = match child.stderr.take() {
+    let stderr = match child.0.stderr.take() {
         Some(s) => s,
         None => {
-            abort(&mut child);
+            child.kill_and_wait();
+            remove_quietly(&temp);
             return Err(MediaError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "ffmpeg stderr was not piped",
@@ -600,11 +623,6 @@ pub fn run_export(
     };
 
     let total = spec.total_duration_ticks;
-    let mut processed: i64;
-    let mut fps: Option<f32> = None;
-    let mut end_emitted = false;
-    let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
-
     let emit = |processed: i64, fps: Option<f32>, on_progress: &mut dyn FnMut(ExportProgress)| {
         let fraction = if total > 0 {
             ((processed as f64 / total as f64).clamp(0.0, 1.0)) as f32
@@ -619,44 +637,76 @@ pub fn run_export(
         });
     };
 
-    let mut reader = BufReader::new(stderr);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                abort(&mut child);
-                return Err(MediaError::Io(e));
+    // Drain stderr (which also carries `-progress pipe:2`) on a dedicated
+    // OS thread: the pipe can never fill and stall ffmpeg, and the main
+    // thread below polls the cancel flag on a timeout even if ffmpeg goes
+    // quiet. The thread returns the last lines for error diagnostics.
+    let (tx, rx) = std::sync::mpsc::channel::<ExportTick>();
+    let reader = std::thread::spawn(move || {
+        let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut processed: i64;
+        let mut fps: Option<f32> = None;
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("out_time_us=") {
+                if let Ok(us) = rest.trim().parse::<i64>() {
+                    processed = us.saturating_mul(TICKS_PER_SECOND) / 1_000_000;
+                    if tx.send(ExportTick::Progress { processed, fps }).is_err() {
+                        break;
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("fps=") {
+                if let Ok(v) = rest.trim().parse::<f32>() {
+                    fps = Some(v);
+                }
+            } else if trimmed == "progress=end" {
+                processed = total;
+                let _ = tx.send(ExportTick::Progress { processed, fps });
+                let _ = tx.send(ExportTick::End);
+            }
+            tail.push_back(line.clone());
+            if tail.len() > 40 {
+                tail.pop_front();
             }
         }
-        if cancel.load(Ordering::Relaxed) {
-            abort(&mut child);
-            return Err(MediaError::Cancelled);
-        }
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("out_time_us=") {
-            if let Ok(us) = rest.trim().parse::<i64>() {
-                processed = us.saturating_mul(TICKS_PER_SECOND) / 1_000_000;
+        tail
+    });
+
+    let mut fps: Option<f32> = None;
+    let mut end_emitted = false;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(ExportTick::Progress {
+                processed,
+                fps: tick_fps,
+            }) => {
+                fps = tick_fps.or(fps);
                 emit(processed, fps, &mut on_progress);
             }
-        } else if let Some(rest) = trimmed.strip_prefix("fps=") {
-            if let Ok(v) = rest.trim().parse::<f32>() {
-                fps = Some(v);
+            Ok(ExportTick::End) => {
+                end_emitted = true;
             }
-        } else if trimmed == "progress=end" {
-            processed = total;
-            end_emitted = true;
-            emit(processed, fps, &mut on_progress);
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        tail.push_back(line.clone());
-        if tail.len() > 40 {
-            tail.pop_front();
+        if cancel.load(Ordering::Relaxed) {
+            child.kill_and_wait();
+            let _ = reader.join();
+            remove_quietly(&temp);
+            return Err(MediaError::Cancelled);
         }
     }
+    let tail = reader.join().unwrap_or_default();
 
-    let status = match child.wait() {
+    let status = match child.0.wait() {
         Ok(s) => s,
         Err(e) => {
             remove_quietly(&temp);
@@ -967,6 +1017,64 @@ mod tests {
         assert!(matches!(res, Err(MediaError::Cancelled)), "{res:?}");
         assert!(!out2.exists());
         assert!(!dir.join("cancelled.tmp.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression guard for the export hang: a multi-clip video+audio
+    /// export must finish (with progress callbacks) inside a hard 20s
+    /// timeout — a stalled ffmpeg fails CI immediately instead of hanging.
+    #[test]
+    fn export_completes_within_hard_timeout() {
+        let bins = match MediaBinaries::discover() {
+            Ok(b) => b,
+            Err(_) => return, // no ffmpeg on this machine — skip
+        };
+        let dir = std::env::temp_dir().join(format!("vicut_export_timeout_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        gen_clip(&bins.ffmpeg, "red", 440, 2, "64x48", &a);
+        gen_clip(&bins.ffmpeg, "green", 330, 2, "64x48", &b);
+
+        let out = dir.join("timeout.mp4");
+        let sp = ExportSpec {
+            total_duration_ticks: sec(4),
+            background_hex: "#101010".to_string(),
+            settings: settings(),
+            video_segments: vec![
+                video(a.to_str().unwrap(), 0, 2),
+                video(b.to_str().unwrap(), 2, 2),
+            ],
+            audio_segments: vec![
+                audio(a.to_str().unwrap(), 0, 2),
+                audio(b.to_str().unwrap(), 2, 2),
+            ],
+            output_path: out.clone(),
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bins2 = bins.clone();
+        let sp2 = sp.clone();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let mut ticks = 0usize;
+            let res = run_export(&bins2, &sp2, &cancel, |_p| ticks += 1);
+            let _ = tx.send((res, ticks));
+        });
+        let (res, ticks) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("export must complete within 20s (no hang)");
+        res.expect("timed export should succeed");
+        assert!(ticks > 0, "progress callbacks must fire");
+        assert!(out.is_file(), "output mp4 missing");
+        assert!(!dir.join("timeout.tmp.mp4").exists(), "temp file leaked");
+
+        let info = probe_media(&bins, &out).expect("probe timed export");
+        assert!(info.has_video && info.has_audio, "{info:?}");
+        let drift = (info.duration_ticks - sec(4)).abs();
+        assert!(drift <= sec(4) / 10, "duration drift {drift}: {info:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

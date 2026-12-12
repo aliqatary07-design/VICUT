@@ -125,7 +125,9 @@ fn decode_frame_with_info(
 
     let seconds = format!("{:.6}", ticks_to_seconds(tick));
     let filter = format!("scale={w}:{h},format=bgra");
-    let mut args = os_args(&["-v", "error", "-ss", &seconds, "-i"]);
+    let mut args = os_args(&[
+        "-nostdin", "-v", "error", "-threads", "2", "-ss", &seconds, "-i",
+    ]);
     push_path(&mut args, path);
     args.extend(os_args(&[
         "-frames:v",

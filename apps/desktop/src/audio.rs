@@ -82,6 +82,49 @@ impl DesktopAudioEngine {
         }
     }
 
+    /// Queue more samples behind the current sink position (seamless
+    /// chunk prefetch during playback). Returns `false` when there is no
+    /// live sink to append to, so the caller can restart the chunk
+    /// instead of staying silent.
+    pub fn append_samples(&mut self, samples: Vec<f32>, sample_rate: u32, channels: u16) -> bool {
+        if samples.is_empty() || sample_rate == 0 || channels == 0 {
+            return false;
+        }
+        match &self.sink {
+            Some(sink) => {
+                sink.append(SamplesBuffer::<f32>::new(channels, sample_rate, samples));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a sink exists (playing or paused).
+    pub fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Pause the current sink in place (chunk position preserved for an
+    /// instant resume). No-op without a sink.
+    pub fn pause(&mut self) {
+        if let Some(sink) = &self.sink {
+            sink.pause();
+        }
+    }
+
+    /// Resume a paused sink. Returns `true` when a sink exists and was
+    /// resumed (also `true`, as a no-op, when already playing — callers
+    /// use it as "audio is flowing from the buffered chunk").
+    pub fn resume(&mut self) -> bool {
+        match &self.sink {
+            Some(sink) => {
+                sink.play();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Halt playback immediately (dropping the sink silences the stream).
     pub fn stop(&mut self) {
         if let Some(sink) = self.sink.take() {

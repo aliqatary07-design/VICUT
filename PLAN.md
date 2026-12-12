@@ -13,9 +13,14 @@ pass; 4–6 are the remaining path to v1.0.
 - [x] Real video frames in the GPUI preview monitor (BGRA → `RenderImage`,
       multi-layer compositing, decode errors surfaced in the monitor)
 - [x] Synchronized audio playback (rodio) with playhead start/stop/seek
+- [x] Chunked 10s audio playback: range decodes, seamless prefetch-append,
+      pause/resume in place, no restart-on-tick decode storms
 - [x] `CREATE_NO_WINDOW` (0x08000000) on all Windows FFmpeg subprocesses
-- [x] CI bundles a static `ffmpeg.exe` next to `vicut-desktop.exe` in the
-      `vicut-desktop-windows` artifact (zero manual copying)
+- [x] Deadlock-proof export: `-nostdin`, null stdin/stdout, dedicated
+      stderr-drain thread, timeout-polled cancel, RAII child guard
+- [x] CI uploads slim (`vicut-desktop-windows-slim`, engine downloads on
+      demand to `%LOCALAPPDATA%\VICUT\bin`) + portable
+      (`vicut-desktop-windows-portable`, `ffmpeg.exe` sidecar) artifacts
 
 ## Milestone 2 — Indigo & Ice-White UI Overhaul & Tabs ✅
 
@@ -24,7 +29,8 @@ pass; 4–6 are the remaining path to v1.0.
 - [x] Sharp-crisp components (buttons `px(5–6)`, panels `px(8)`, clips `px(4)`)
       with Primary / Secondary / Ghost / Segmented variants; no pill buttons
 - [x] Top header bar (44px): brand + project + save status, undo/redo,
-      FFmpeg status pill, Settings, Export CTA
+      Settings, Export CTA (FFmpeg status in Settings → Engine; dismissible
+      banner only when the engine is missing)
 - [x] Left tabbed resource dock: Media | Text | Transitions | Effects | Audio
 - [x] Right tabbed inspector: Video | Audio | Effects | Project
 - [x] Preview monitor chrome: aspect/quality badge, matte viewport,
@@ -61,6 +67,7 @@ pass; 4–6 are the remaining path to v1.0.
 ## Milestone 6 — Export Engine & Release Packaging ⏳
 
 - [ ] Export modal presets: YouTube 1080p, Reels/TikTok 9:16, Lightweight 720p
-- [ ] Real progress bar + cancel + "open output folder"
+- [x] Real export progress (header %) + Cancel Export (kills ffmpeg)
+- [ ] "Open output folder" affordance
 - [ ] Windows icon/metadata for `vicut-desktop.exe`
 - [ ] Portable single-zip + installer release workflow on tags

@@ -396,6 +396,16 @@ impl Render for TimelinePanel {
                         } else {
                             colors.border
                         })
+                        .shadow(vec![gpui::BoxShadow {
+                            color: {
+                                let mut c = colors.muted_foreground;
+                                c.a = 0.35;
+                                c
+                            },
+                            offset: gpui::point(px(0.0), px(1.0)),
+                            blur_radius: px(3.0),
+                            spread_radius: px(0.0),
+                        }])
                         .overflow_hidden()
                         .text_color(gpui::rgb(0xffffff))
                         .text_xs()

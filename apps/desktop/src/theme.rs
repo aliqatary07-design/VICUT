@@ -137,36 +137,36 @@ impl Theme {
         // never dead black — ice-white text, indigo accent.
         Self {
             colors: SemanticColors {
-                background: hex(0x0D101B),
+                background: hex(0x0B0E18),
                 foreground: hex(0xF4F7FB),
-                card: hex(0x1A2035),
+                card: hex(0x1A2136),
                 card_foreground: hex(0xF4F7FB),
-                popover: hex(0x1A2035),
+                popover: hex(0x1A2136),
                 popover_foreground: hex(0xF4F7FB),
                 primary: hex(0x4F46E5),
                 primary_foreground: hex(0xFFFFFF),
-                secondary: hex(0x1E2540),
+                secondary: hex(0x1D243B),
                 secondary_foreground: hex(0xF4F7FB),
-                muted: hex(0x131726),
+                muted: hex(0x121726),
                 muted_foreground: hex(0x8E9BBF),
-                accent: hex(0x1A2035),
+                accent: hex(0x1A2136),
                 accent_foreground: hex(0xF4F7FB),
                 destructive: hex(0xF43F5E),
-                border: hex(0x262F4D),
-                input: hex(0x262F4D),
+                border: hex(0x263152),
+                input: hex(0x263152),
                 ring: hex(0x4F46E5),
                 chart_1: hex(0x6366F1),
                 chart_2: hex(0x10B981),
                 chart_3: hex(0xF59E0B),
                 chart_4: hex(0x06B6D4),
                 chart_5: hex(0x22C55E),
-                sidebar: hex(0x131726),
+                sidebar: hex(0x121726),
                 sidebar_foreground: hex(0xF4F7FB),
                 sidebar_primary: hex(0x4F46E5),
                 sidebar_primary_foreground: hex(0xFFFFFF),
-                sidebar_accent: hex(0x1A2035),
+                sidebar_accent: hex(0x1A2136),
                 sidebar_accent_foreground: hex(0xF4F7FB),
-                sidebar_border: hex(0x262F4D),
+                sidebar_border: hex(0x263152),
                 sidebar_ring: hex(0x4F46E5),
             },
             radius: rems(0.5),
@@ -244,8 +244,8 @@ mod tests {
     #[test]
     fn dark_theme_uses_indigo_studio_palette() {
         let dark = Theme::dark();
-        assert_eq!(dark.colors.background, hex(0x0D101B));
-        assert_eq!(dark.colors.border, hex(0x262F4D));
+        assert_eq!(dark.colors.background, hex(0x0B0E18));
+        assert_eq!(dark.colors.border, hex(0x263152));
         assert_eq!(dark.colors.primary, hex(0x4F46E5));
         assert_ne!(dark.colors.background, oklch(0.0, 0.0, 0.0));
     }

@@ -33,10 +33,16 @@ jobs:
           Copy-Item $ff target/release/ffmpeg.exe
           & target/release/ffmpeg.exe -version | Select-Object -First 1
 
-      - name: Upload desktop executable
+      - name: Upload slim desktop executable
         uses: actions/upload-artifact@v4
         with:
-          name: vicut-desktop-windows
+          name: vicut-desktop-windows-slim
+          path: target/release/vicut-desktop.exe
+
+      - name: Upload portable desktop executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vicut-desktop-windows-portable
           path: |
             target/release/vicut-desktop.exe
             target/release/ffmpeg.exe

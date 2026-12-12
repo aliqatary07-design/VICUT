@@ -1,6 +1,6 @@
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, IntoElement, MouseButton, RenderOnce, SharedString,
-    Window, div, prelude::*, px, transparent_black,
+    App, BoxShadow, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, MouseButton, RenderOnce,
+    SharedString, Window, div, point, prelude::*, px, transparent_black,
 };
 
 use crate::theme::ActiveTheme;
@@ -119,13 +119,34 @@ impl RenderOnce for Button {
         let colors = theme.colors;
         let transparent = transparent_black();
 
-        let (background, foreground, border, hover, active) = match self.variant {
+        // Tactile 3D keycap recipe per variant: crisp edge color, a
+        // deeper 2px bottom lip, and an elevation shadow; the press
+        // state drops the shadow. GPUI has a single border color per
+        // element, so the lip reads through bottom-border width +
+        // shadow rather than a per-side hue.
+        fn shade(color: Hsla, factor: f32) -> Hsla {
+            Hsla {
+                h: color.h,
+                s: color.s,
+                l: (color.l * factor).clamp(0.0, 1.0),
+                a: color.a,
+            }
+        }
+        let shadow_color = Hsla {
+            h: 0.62,
+            s: 0.35,
+            l: 0.04,
+            a: 0.45,
+        };
+
+        let (background, foreground, edge, hover, active, bevel) = match self.variant {
             ButtonVariant::Default => (
                 colors.primary,
                 colors.primary_foreground,
-                transparent,
-                colors.primary.opacity(0.8),
-                colors.primary.opacity(0.7),
+                colors.chart_1,
+                colors.chart_1,
+                shade(colors.primary, 0.8),
+                true,
             ),
             ButtonVariant::Outline => (
                 transparent,
@@ -133,13 +154,15 @@ impl RenderOnce for Button {
                 colors.border,
                 colors.input.opacity(0.5),
                 colors.input,
+                false,
             ),
             ButtonVariant::Secondary => (
                 colors.secondary,
                 colors.secondary_foreground,
-                transparent,
-                colors.secondary.opacity(0.8),
-                colors.secondary.opacity(0.65),
+                shade(colors.border, 1.35),
+                shade(colors.secondary, 1.3),
+                shade(colors.secondary, 0.8),
+                true,
             ),
             ButtonVariant::Ghost => (
                 transparent,
@@ -147,13 +170,15 @@ impl RenderOnce for Button {
                 transparent,
                 colors.muted,
                 colors.muted.opacity(0.75),
+                false,
             ),
             ButtonVariant::Destructive => (
                 colors.destructive.opacity(0.1),
                 colors.destructive,
-                transparent,
+                colors.destructive.opacity(0.4),
                 colors.destructive.opacity(0.2),
                 colors.destructive.opacity(0.3),
+                true,
             ),
             ButtonVariant::Link => (
                 transparent,
@@ -161,6 +186,7 @@ impl RenderOnce for Button {
                 transparent,
                 transparent,
                 transparent,
+                false,
             ),
         };
 
@@ -179,8 +205,16 @@ impl RenderOnce for Button {
             .when(self.full_width, |this| this.w_full())
             .rounded(px(6.0))
             .border_1()
-            .border_color(border)
+            .border_color(edge)
             .bg(background)
+            .when(bevel, |this| {
+                this.border_b_2().shadow(vec![BoxShadow {
+                    color: shadow_color,
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                }])
+            })
             .text_color(foreground)
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
@@ -202,7 +236,7 @@ impl RenderOnce for Button {
                         style
                     }
                 })
-                .active(move |style| style.bg(active))
+                .active(move |style| style.bg(active).shadow_none())
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .when_some(self.on_click, |this, handler| {
                     this.on_click(move |event, window, cx| {

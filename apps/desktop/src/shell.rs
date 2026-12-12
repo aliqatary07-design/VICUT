@@ -3,13 +3,15 @@
 //! the same entity, so every surface edits one shared document.
 //!
 //! Layout (Milestone 2 — Indigo & Ice-White): 44px top header (brand,
-//! project + dirty dot, undo/redo, FFmpeg status pill, Settings, Export
-//! CTA), 4-zone body (left tabs in Browser, center Preview, right tabs in
-//! Inspector, bottom Timeline), status bar, and the Settings modal overlay.
+//! project + dirty dot, undo/redo, Settings, Export CTA — FFmpeg status
+//! lives in Settings → Engine, with a dismissible banner only when the
+//! engine is actually missing), 4-zone body (left tabs in Browser, center
+//! Preview, right tabs in Inspector, bottom Timeline), status bar, and
+//! the Settings modal overlay.
 
 use gpui::{Entity, Subscription, Window, div, prelude::*, px};
 
-use crate::components::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Label};
+use crate::components::{Button, ButtonSize, ButtonVariant, Label};
 use crate::dialogs;
 use crate::editor::EditorState;
 use crate::panels::{Browser, Inspector, Preview, TimelinePanel};
@@ -195,6 +197,7 @@ impl Render for Shell {
             2 => {
                 let test_editor = self.editor.clone();
                 let clear_editor = self.editor.clone();
+                let download_editor = self.editor.clone();
                 settings_body = settings_body
                     .child(Label::new(editor.ffmpeg_status.clone()).muted())
                     .child(
@@ -236,6 +239,32 @@ impl Render for Shell {
                                             cx.notify();
                                         });
                                     }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("settings-ffmpeg-download", "Download Media Engine")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(move |_, _, cx| {
+                                        download_editor.update(cx, |e, cx| {
+                                            e.download_ffmpeg(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Label::new(if editor.engine_download_pending {
+                                    "Downloading…"
+                                } else {
+                                    "One-time download to %LOCALAPPDATA%\\VICUT\\bin (slim builds)."
+                                })
+                                .muted(),
                             ),
                     )
                     .child(
@@ -282,16 +311,7 @@ impl Render for Shell {
         let settings_editor = self.editor.clone();
         let export_editor = self.editor.clone();
         let close_editor = self.editor.clone();
-        let ffmpeg_text = if editor.ffmpeg_status.is_empty() {
-            "FFmpeg: checking…".to_string()
-        } else {
-            editor.ffmpeg_status.clone()
-        };
-        let ffmpeg_badge = if ffmpeg_text.contains("not found") {
-            Badge::new(ffmpeg_text).variant(BadgeVariant::Destructive)
-        } else {
-            Badge::new(ffmpeg_text).variant(BadgeVariant::Secondary)
-        };
+        let cancel_editor = self.editor.clone();
 
         div()
             .flex()
@@ -343,7 +363,21 @@ impl Render for Shell {
                                 });
                             }),
                     )
-                    .child(ffmpeg_badge)
+                    .when(editor.export_state.is_some(), |this| {
+                        let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
+                        this.child(Label::new(format!("Exporting {pct:.0}%")).muted())
+                            .child(
+                                Button::new("shell-export-cancel", "Cancel")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Destructive)
+                                    .on_click(move |_, _, cx| {
+                                        cancel_editor.update(cx, |e, cx| {
+                                            e.cancel_export();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                    })
                     .child(
                         Button::new("shell-settings", "Settings")
                             .size(ButtonSize::XSmall)
@@ -362,6 +396,66 @@ impl Render for Shell {
                                 dialogs::export_mp4_dialog(export_editor.clone(), cx);
                             }),
                     ),
+            )
+            .when(
+                editor.ffmpeg_status.contains("not found") && !editor.ffmpeg_banner_dismissed,
+                |this| {
+                    let banner_download = self.editor.clone();
+                    let banner_settings = self.editor.clone();
+                    let banner_dismiss = self.editor.clone();
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(colors.destructive)
+                            .bg(colors.card)
+                            .child(
+                                Label::new(
+                                    "FFmpeg media engine not found — import and export need it.",
+                                )
+                                .muted(),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new("banner-download", "Download Engine")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(move |_, _, cx| {
+                                        banner_download.update(cx, |e, cx| {
+                                            e.download_ffmpeg(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("banner-settings", "Settings")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(move |_, _, cx| {
+                                        banner_settings.update(cx, |e, cx| {
+                                            e.show_settings = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("banner-dismiss", "✕")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(move |_, _, cx| {
+                                        banner_dismiss.update(cx, |e, cx| {
+                                            e.ffmpeg_banner_dismissed = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                },
             )
             .child(
                 div()

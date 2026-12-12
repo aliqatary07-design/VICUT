@@ -142,6 +142,17 @@ fn dev_fallback_candidates(tool: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Candidates under `%LOCALAPPDATA%\VICUT\bin` — where the Settings →
+/// Engine "Download Media Engine" bootstrapper installs `ffmpeg.exe`
+/// for slim builds that ship without a sidecar.
+fn local_bin_candidates(tool: &str) -> Vec<PathBuf> {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(base).join("VICUT").join("bin");
+    exe_names(tool).iter().map(|n| dir.join(n)).collect()
+}
+
 fn resolve_tool(tool: &'static str, env_var: &str) -> Option<PathBuf> {
     // 1) Explicit override. An explicitly configured path that does not
     //    exist is ignored rather than silently trusted.
@@ -151,8 +162,10 @@ fn resolve_tool(tool: &'static str, env_var: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    // 2) Sibling of the running executable, 3) PATH, 4) dev fallback.
+    // 2) Sibling of the running executable, 3) downloaded engine cache
+    // (%LOCALAPPDATA%\VICUT\bin), 4) PATH, 5) dev fallback.
     first_existing(sibling_candidates(tool).into_iter())
+        .or_else(|| first_existing(local_bin_candidates(tool).into_iter()))
         .or_else(|| first_existing(path_candidates(tool).into_iter()))
         .or_else(|| first_existing(dev_fallback_candidates(tool).into_iter()))
 }
