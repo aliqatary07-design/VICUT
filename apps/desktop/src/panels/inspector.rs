@@ -1,7 +1,7 @@
 //! Inspector: document summary, lane flags, markers, and interactive
 //! editing controls for the selected clip (split/delete/speed/volume/fades).
 
-use gpui::{Context, Entity, SharedString, Subscription, Window, div, prelude::*};
+use gpui::{Context, Entity, SharedString, Subscription, Window, div, prelude::*, px};
 
 use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label, scrub_number};
 use crate::editor::{EditorState, ScrubTarget, TransformField};
