@@ -57,9 +57,6 @@ const AUDIO_CHUNK_TICKS: i64 = 10 * 120_000;
 /// the buffered chunk's end (2 seconds of decode headroom).
 const AUDIO_PREFETCH_TICKS: i64 = 2 * 120_000;
 
-/// Live MP4 export handle: cancellation flag, progress atomics, and the
-/// finished result, shared between the export thread, the UI poller, and
-/// the cancel action.
 /// One open sequential playback stream plus the index of the next
 /// frame to hand out (0-based from its open tick).
 struct StreamState {
@@ -67,6 +64,21 @@ struct StreamState {
     next_index: u64,
 }
 
+/// Identity of the currently open sequential stream. `source_tick` is
+/// the source timestamp its first frame corresponds to, so the pump can
+/// detect timeline cuts/retimes (source time no longer advancing 1:1
+/// with the playhead) and reopen instead of showing unrelated frames.
+#[derive(Clone, PartialEq, Eq)]
+struct StreamKey {
+    path: PathBuf,
+    tick: i64,
+    source_tick: i64,
+    rev: u64,
+}
+
+/// Live MP4 export handle: cancellation flag, progress atomics, and the
+/// finished result, shared between the export thread, the UI poller, and
+/// the cancel action.
 pub(crate) struct ExportState {
     cancel: Arc<AtomicBool>,
     processed_ticks: Arc<AtomicI64>,
@@ -102,8 +114,11 @@ pub struct EditorState {
     /// path): opened once at a playhead, frames pop from its bounded
     /// ring buffer per tick instead of spawning ffmpeg per frame.
     video_stream: Option<Arc<Mutex<StreamState>>>,
-    /// (asset path, open playhead tick, rev) the stream was opened for.
-    video_stream_key: Option<(PathBuf, i64, u64)>,
+    /// Identity of `video_stream` (asset, open playhead/source tick, rev).
+    video_stream_key: Option<StreamKey>,
+    /// When the playback pump last ran; the next pump advances the
+    /// playhead by the real elapsed time (vsync cadence, not a fixed dt).
+    last_playback_at: Option<Instant>,
     pub preview_decode_pending: bool,
     /// Lazily created decode source (FFmpeg discovery happens on first use).
     preview_source: Option<Arc<Mutex<FfmpegFrameSource>>>,
@@ -231,6 +246,16 @@ fn needed_source_range(
     (start.max(0), end.max(0))
 }
 
+/// Sequential-stream frame index for `tick`, relative to the stream's
+/// open tick. Rounding keeps fractional process frame rates (29.97,
+/// 23.976) aligned frame-for-frame with the playhead grid.
+fn stream_frame_index(open_tick: i64, tick: i64, ticks_per_frame: i64) -> u64 {
+    let tpf = ticks_per_frame.max(1) as f64;
+    (((tick - open_tick) as f64) / tpf)
+        .round()
+        .clamp(0.0, u64::MAX as f64) as u64
+}
+
 /// PowerShell-driven engine bootstrap (Windows-only): download the BtbN
 /// static ffmpeg zip, extract `ffmpeg.exe`, and install it to
 /// `%LOCALAPPDATA%\VICUT\bin\ffmpeg.exe`, where discovery finds it.
@@ -307,6 +332,7 @@ impl EditorState {
             prev_frames_to_drop: Vec::new(),
             video_stream: None,
             video_stream_key: None,
+            last_playback_at: None,
             preview_decode_pending: false,
             preview_source: None,
             preview_cache: Arc::new(Mutex::new(FrameCache::new(32))),
@@ -1402,6 +1428,7 @@ impl EditorState {
             return;
         }
         self.playing = !self.playing;
+        self.last_playback_at = self.playing.then(Instant::now);
         if !self.playing {
             // Pause in place: the buffered chunk and sink survive, so
             // resuming is instant and sample-accurate.
@@ -1414,6 +1441,7 @@ impl EditorState {
 
     pub fn stop(&mut self) {
         self.playing = false;
+        self.last_playback_at = None;
         self.stop_audio_playback();
     }
 
@@ -1432,6 +1460,7 @@ impl EditorState {
             } else {
                 self.timeline.seek(duration, duration);
                 self.playing = false;
+                self.last_playback_at = None;
                 self.stop_audio_playback();
             }
         } else {
@@ -1830,10 +1859,22 @@ impl EditorState {
             if *tick == key.0 && *rev == key.1 {
                 return None;
             }
-            // While playing, a frame decoded moments ago stays acceptable
-            // within a small window; demanding the exact tick every 33ms
-            // would discard nearly every decode before it could land.
-            if self.playing && *rev == key.1 && (key.0 - *tick).abs() <= 36_000 {
+            // While playing, a single-frame decode lands tens of
+            // milliseconds late, so the last image stays acceptable for
+            // one frame — never for 0.3s, which throttled playback to
+            // ~3 preview updates per second (the stutter users saw).
+            let one_frame = self.project.fps.ticks_per_frame().max(1);
+            if self.playing && *rev == key.1 && (key.0 - *tick).abs() <= one_frame {
+                return None;
+            }
+        }
+        if self.playing {
+            // A valid sequential stream feeds this playhead directly from
+            // the playback pump; never spawn a competing per-frame decode.
+            let frame = self.preview_frame();
+            if let Some((path, source_tick, _)) = self.stream_candidate(&frame)
+                && self.stream_is_current(&path, self.timeline.playhead_ticks, source_tick)
+            {
                 return None;
             }
         }
@@ -1863,13 +1904,14 @@ impl EditorState {
         )
     }
 
-    /// (path, source tick) of the single ready layer eligible for the
-    /// sequential playback stream, when playing: exactly one ready layer
-    /// whose clip is plain (speed 1, no time map, no multicam/compound)
-    /// so source time advances 1:1 with the playhead and stream frame
-    /// indices map linearly to ticks. Everything else (paused scrubbing,
-    /// multi-layer, retimed) keeps single-frame decode + LRU cache.
-    fn stream_candidate(&self, frame: &PreviewFrame) -> Option<(PathBuf, i64)> {
+    /// (path, source tick, opacity) of the single ready layer eligible for
+    /// the sequential playback stream, when playing: exactly one ready
+    /// layer whose clip is plain (speed 1, no time map, no multicam or
+    /// compound) so source time advances 1:1 with the playhead and stream
+    /// frame indices map linearly to ticks. Everything else (paused
+    /// scrubbing, multi-layer, retimed) keeps single-frame decode + LRU
+    /// cache.
+    fn stream_candidate(&self, frame: &PreviewFrame) -> Option<(PathBuf, i64, f32)> {
         if !self.playing {
             return None;
         }
@@ -1894,7 +1936,214 @@ impl EditorState {
         {
             return None;
         }
-        Some((layer.path.clone()?, layer.source_ticks))
+        Some((layer.path.clone()?, layer.source_ticks, layer.opacity))
+    }
+
+    /// True when the open stream still maps 1:1 onto this candidate: same
+    /// file and revision, playhead at/after its open tick, source time
+    /// advancing by exactly the elapsed playhead time (no cut to another
+    /// part of the same file, no retime), and the reader still alive.
+    fn stream_is_current(&self, path: &Path, tick: i64, source_tick: i64) -> bool {
+        let (Some(state), Some(key)) = (&self.video_stream, &self.video_stream_key) else {
+            return false;
+        };
+        if key.path != path || key.rev != self.rev || tick < key.tick {
+            return false;
+        }
+        if state.lock().map(|s| s.stream.is_finished()).unwrap_or(true) {
+            return false;
+        }
+        let tpf = self.project.fps.ticks_per_frame().max(1);
+        let expected = key.source_tick.saturating_add(tick - key.tick);
+        (source_tick - expected).abs() <= tpf
+    }
+
+    /// True when the monitor is not already showing a frame for (or
+    /// within one frame of) the playhead.
+    fn preview_needs_frame(&self) -> bool {
+        if self.preview_decode_pending {
+            return false;
+        }
+        let tick = self.timeline.playhead_ticks;
+        match &self.preview_image {
+            Some((image_tick, rev, _)) => {
+                *rev != self.rev
+                    || (tick - *image_tick).abs() > self.project.fps.ticks_per_frame().max(1)
+            }
+            None => true,
+        }
+    }
+
+    /// True when playback is running but no animation-frame pump arrived
+    /// for a while (window occluded or frame callbacks throttled). The
+    /// background ticker then advances by the real elapsed time so the
+    /// playhead never freezes behind the audio clock.
+    #[must_use]
+    pub fn playback_stalled(&self) -> bool {
+        self.playing
+            && self
+                .last_playback_at
+                .map_or(true, |last| last.elapsed() >= Duration::from_millis(120))
+    }
+
+    /// Vsync-driven playback pump: advance the playhead by the real time
+    /// elapsed since the previous animation frame, keep the audio chunks
+    /// fed, and install the next preview frame. Called every frame while
+    /// playing so frames land on vsync instead of a drifting fixed timer.
+    pub fn playback_advance(&mut self, cx: &mut Context<Self>) {
+        if !self.playing {
+            self.last_playback_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let delta = self
+            .last_playback_at
+            .replace(now)
+            .map_or(Duration::ZERO, |previous| now.duration_since(previous));
+        let dt_ticks = (delta.as_secs_f64() * 120_000.0).round() as i64;
+        self.advance(dt_ticks);
+        if !self.playing {
+            // Reached the end: repaint so the transport updates.
+            cx.notify();
+            return;
+        }
+        self.after_playhead_move(cx);
+        self.pump_playback_frame(cx);
+        cx.notify();
+    }
+
+    /// Install this tick's preview frame. With one plain video layer the
+    /// persistent stream supplies it with an O(1) channel pop on the UI
+    /// thread; everything else keeps the coalesced background decode.
+    fn pump_playback_frame(&mut self, cx: &mut Context<Self>) {
+        let tick = self.timeline.playhead_ticks;
+        if let Some((installed, rev, _)) = &self.preview_image
+            && *installed == tick
+            && *rev == self.rev
+        {
+            return; // this playhead already has its frame (watchdog + vsync)
+        }
+        let frame = self.preview_frame();
+        let Some((path, source_tick, opacity)) = self.stream_candidate(&frame) else {
+            // Gap / multi-layer / retimed playback: no single 1:1 stream.
+            self.video_stream = None;
+            self.video_stream_key = None;
+            if self.preview_needs_frame() {
+                self.request_preview_decode(cx);
+            }
+            return;
+        };
+        if !self.stream_is_current(&path, tick, source_tick) {
+            // Open a stream here; the decode path also fills this tick
+            // with one single-frame decode while ffmpeg starts.
+            self.video_stream = None;
+            self.video_stream_key = None;
+            if !self.preview_decode_pending {
+                self.request_preview_decode(cx);
+            }
+            return;
+        }
+        let (Some(state_arc), Some(key)) =
+            (self.video_stream.clone(), self.video_stream_key.clone())
+        else {
+            return;
+        };
+        let target = stream_frame_index(key.tick, tick, self.project.fps.ticks_per_frame());
+        let mut restart = false;
+        let popped = {
+            let Ok(mut state) = state_arc.lock() else {
+                return;
+            };
+            if state.next_index > target {
+                // Stream position ran past the playhead (should only
+                // happen after an unjournaled jump): reopen cleanly.
+                restart = true;
+                None
+            } else {
+                // Drop frames the playhead already passed, bounded so a
+                // long stall can never block the UI thread.
+                let mut skipped = 0;
+                while state.next_index < target && skipped < 12 {
+                    if state.stream.try_next_frame().is_none() {
+                        break;
+                    }
+                    state.next_index += 1;
+                    skipped += 1;
+                }
+                let next = if state.next_index == target {
+                    state.stream.try_next_frame()
+                } else {
+                    None
+                };
+                if next.is_some() {
+                    state.next_index += 1;
+                }
+                next
+            }
+        };
+        if restart {
+            self.video_stream = None;
+            self.video_stream_key = None;
+            return;
+        }
+        let Some(decoded) = popped else {
+            // Buffer underrun (ffmpeg still starting or slower than real
+            // time): hold the previous frame. Spawning a per-frame ffmpeg
+            // here is exactly what used to turn a hitch into stutter.
+            return;
+        };
+        self.install_stream_frame(decoded, tick, opacity);
+    }
+
+    /// Queue one streamed frame for display: opaque full-canvas frames
+    /// skip the per-pixel composite entirely; letterboxed/faded frames
+    /// blend synchronously (cheap at preview resolution).
+    fn install_stream_frame(
+        &mut self,
+        decoded: vicut_media::DecodedFrame,
+        tick: i64,
+        opacity: f32,
+    ) {
+        let (canvas_w, canvas_h) = self.preview_canvas_size();
+        let frame = if decoded.width == canvas_w && decoded.height == canvas_h && opacity >= 0.999 {
+            decoded
+        } else {
+            let background = self.preview_background_hex();
+            let layer = vicut_media::CompositeLayer {
+                frame: &decoded,
+                opacity: opacity.clamp(0.0, 1.0),
+                z_index: 0,
+            };
+            match vicut_media::composite_layers(canvas_w, canvas_h, &background, &[layer]) {
+                Ok(composited) => composited,
+                Err(err) => {
+                    self.status = format!("Preview composite failed: {err}");
+                    return;
+                }
+            }
+        };
+        self.preview_canvas_size = (frame.width, frame.height);
+        match Self::decoded_to_image(frame) {
+            Some(image) => {
+                if let Some(old) = self.preview_image.replace((tick, self.rev, image)) {
+                    self.prev_frames_to_drop.push(old.2);
+                }
+                self.preview_error = None;
+            }
+            None => {
+                self.status = "Preview frame had unexpected dimensions.".to_string();
+            }
+        }
+    }
+
+    /// Flat background color behind preview layers (gradients use their
+    /// start color; capture/export own the real gradient render).
+    fn preview_background_hex(&self) -> String {
+        match &self.project.background {
+            Some(vicut_core::Background::Color(hex)) => hex.clone(),
+            Some(vicut_core::Background::Gradient { from, .. }) => from.clone(),
+            None => "000000".to_string(),
+        }
     }
 
     /// Coalesced background decode + composite of every ready layer at the
@@ -1906,27 +2155,12 @@ impl EditorState {
             return;
         };
         let frame = self.preview_frame();
-        // Sequential-stream fast path plan (see `stream_candidate`): reuse
-        // the open stream when its (path, open tick, rev) still matches,
-        // otherwise open a fresh one inside the background task below.
+        // Single plain layer while playing: open the sequential stream in
+        // the background (the playback pump consumes it from the next
+        // frame). This async path only ever single-frame decodes, so it
+        // can never race the pump for stream frames.
         let stream_candidate = self.stream_candidate(&frame);
-        let (stream_arc, stream_frame_idx) = match &stream_candidate {
-            Some((path, _source_tick)) => {
-                let valid = matches!(&self.video_stream_key, Some((kpath, open_tick, krev))
-                    if kpath == path && *krev == rev && tick >= *open_tick)
-                    && self.video_stream.is_some();
-                if valid {
-                    let open_tick = self.video_stream_key.as_ref().expect("checked above").1;
-                    let tpf = self.project.fps.ticks_per_frame().max(1) as f64;
-                    let idx = ((tick - open_tick) as f64 / tpf).round().max(0.0) as u64;
-                    (self.video_stream.clone(), Some(idx))
-                } else {
-                    (None, None)
-                }
-            }
-            None => (None, None),
-        };
-        let want_open_stream = stream_candidate.is_some() && stream_arc.is_none();
+        let want_open_stream = stream_candidate.is_some();
         let stream_bins = if want_open_stream {
             self.media_binaries().ok()
         } else {
@@ -1948,11 +2182,7 @@ impl EditorState {
             return;
         }
         let (canvas_w, canvas_h) = self.preview_canvas_size();
-        let background_hex = match &self.project.background {
-            Some(vicut_core::Background::Color(hex)) => hex.clone(),
-            Some(vicut_core::Background::Gradient { from, .. }) => from.clone(),
-            None => "000000".to_string(),
-        };
+        let background_hex = self.preview_background_hex();
         if self.preview_source.is_none() {
             match self.media_binaries() {
                 Ok(bins) => {
@@ -2016,40 +2246,6 @@ impl EditorState {
             let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
             let mut errors: Vec<String> = Vec::new();
             for (path, source_tick, opacity, z_index) in &layers {
-                // Sequential stream fast path (single-layer case):
-                // pop frames until the playhead's index; fall through
-                // to single-frame decode when the buffer is
-                // momentarily empty (ffmpeg still catching up).
-                let streamed = match (&stream_arc, stream_frame_idx) {
-                    (Some(state_arc), Some(target_idx)) if layers.len() == 1 => {
-                        match state_arc.lock() {
-                            Ok(mut state) => {
-                                while state.next_index < target_idx {
-                                    match state.stream.try_next_frame() {
-                                        Some(_) => state.next_index += 1,
-                                        None => break,
-                                    }
-                                }
-                                let frame = if state.next_index == target_idx {
-                                    state.stream.try_next_frame()
-                                } else {
-                                    None
-                                };
-                                if frame.is_some() {
-                                    state.next_index += 1;
-                                }
-                                frame
-                            }
-                            Err(_) => None,
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(frame) = streamed {
-                    decoded_frames.push(frame);
-                    metas.push((*opacity, *z_index));
-                    continue;
-                }
                 let key = FrameKey::new(path.as_path(), *source_tick, max_w);
                 let cached = cache
                     .lock()
@@ -2144,10 +2340,15 @@ impl EditorState {
                                     }
                                 }
                                 if let Some(new_stream) = new_stream
-                                    && let Some((path, _src)) = &stream_candidate
+                                    && let Some((path, source_tick, _)) = &stream_candidate
                                 {
                                     editor.video_stream = Some(new_stream);
-                                    editor.video_stream_key = Some((path.clone(), tick, rev));
+                                    editor.video_stream_key = Some(StreamKey {
+                                        path: path.clone(),
+                                        tick,
+                                        source_tick: *source_tick,
+                                        rev,
+                                    });
                                 }
                             }
                         }
@@ -2661,5 +2862,15 @@ mod tests {
         assert_eq!(plan.segments.len(), 1);
         assert_eq!(plan.segments[0].asset_id, frame.layers[0].asset_id);
         assert!(editor.export_edl().starts_with("# VICUT EDL v4"));
+    }
+
+    #[test]
+    fn stream_frame_index_maps_playhead_time_to_frames() {
+        assert_eq!(stream_frame_index(10_000, 10_000, 4_000), 0);
+        assert_eq!(stream_frame_index(10_000, 14_000, 4_000), 1);
+        assert_eq!(stream_frame_index(10_000, 26_000, 4_000), 4);
+        assert_eq!(stream_frame_index(0, 4_004, 4_004), 1);
+        // Playhead before the open tick never maps backwards.
+        assert_eq!(stream_frame_index(10_000, 0, 4_000), 0);
     }
 }

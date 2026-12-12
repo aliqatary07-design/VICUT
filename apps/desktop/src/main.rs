@@ -177,25 +177,20 @@ fn main() {
             )
             .expect("failed to open main window");
 
-        // Transport ticker: advance the playhead by real elapsed time
-        // (~30fps wakeups), stopping cleanly at the project end via
-        // `advance`, and exit the loop if the editor entity is dropped.
+        // Housekeeping ticker: autosave plus a playback watchdog. Frame
+        // pacing itself runs on the preview panel's vsync animation loop
+        // (`Window::on_next_frame`), the documented pattern for video
+        // playback. This 100ms wakeup only saves periodically and rescues
+        // playback when the window stops drawing (occluded/minimized);
+        // it exits if the editor entity is dropped.
         cx.spawn(async move |cx| {
-            let mut last = std::time::Instant::now();
             let _ = editor.update(cx, |e, cx| e.check_ffmpeg(cx));
             loop {
-                gpui::Timer::after(std::time::Duration::from_millis(33)).await;
-                let now = std::time::Instant::now();
-                let elapsed = now.duration_since(last);
-                last = now;
-                let dt_ticks = (elapsed.as_secs_f64() * 120_000.0).round() as i64;
+                gpui::Timer::after(std::time::Duration::from_millis(100)).await;
                 let updated = editor.update(cx, |editor, cx| {
                     editor.maybe_autosave();
-                    if editor.playing {
-                        editor.advance(dt_ticks);
-                        editor.after_playhead_move(cx);
-                        editor.request_preview_decode(cx);
-                        cx.notify();
+                    if editor.playback_stalled() {
+                        editor.playback_advance(cx);
                     }
                 });
                 if updated.is_err() {

@@ -51,6 +51,17 @@ impl Render for Preview {
                 decode_editor.update(cx, |editor, cx| editor.request_preview_decode(cx));
             });
         }
+        if playing {
+            // Sustained animation loop: advance by the real elapsed time
+            // and install the stream's next frame on every vsync — the
+            // documented GPUI pattern for continuously animated content
+            // such as a video player. `playback_stalled` in the ticker
+            // rescues playback if the window stops drawing.
+            let tick_editor = editor.clone();
+            window.on_next_frame(move |_window, cx| {
+                tick_editor.update(cx, |editor, cx| editor.playback_advance(cx));
+            });
+        }
         if !state.prev_frames_to_drop.is_empty() {
             let drop_editor = editor.clone();
             let queued = state.prev_frames_to_drop.clone();

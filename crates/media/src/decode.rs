@@ -255,8 +255,11 @@ impl VideoPlaybackStream {
         }
         args.extend(os_args(&["-ss", &start_sec, "-i"]));
         push_path(&mut args, path);
+        // Video-only output: never decode audio/subtitles/data into the
+        // playback pipe (needless CPU that competes with the frame path).
         args.extend(os_args(&[
-            "-vf", &filter, "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &filter, "-pix_fmt", "bgra", "-f",
+            "rawvideo", "pipe:1",
         ]));
 
         let mut cmd = std::process::Command::new(&binaries.ffmpeg);
