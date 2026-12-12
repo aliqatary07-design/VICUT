@@ -71,3 +71,110 @@ pass; 4–6 are the remaining path to v1.0.
 - [ ] "Open output folder" affordance
 - [ ] Windows icon/metadata for `vicut-desktop.exe`
 - [ ] Portable single-zip + installer release workflow on tags
+
+## Milestone 7+ — Real Editing Suite (خطة بناء محرر مونتاج قوي)
+
+Ordered by dependency, not glamour: every phase below is only "done" when it
+respects the AGENTS.md contract — settings-first, zero silent failures,
+background jobs keyed by a generation token, bounded memory, and no work in
+`render()`.
+
+### P0 — Playback & Stability (must be boring before it is beautiful)
+
+- [ ] Streaming playback hardening: per-layer streams for multi-track/PIP,
+      no reopen on simple cuts, underrun counters visible in Settings → Engine
+- [ ] Proxy media: generate half/quarter-res H.264 proxies on import (settings:
+      "Proxy media: off / on import / 720p / 540p"), auto-swap in preview,
+      originals only for export; progress + cancel; disk-usage cap
+- [ ] Frame-accurate seeking on VFR sources (timestamp-indexed seek table,
+      cached per asset) instead of keyframe-only `-ss`
+- [ ] Decode pipeline diagnostics panel: fps, dropped/held frames, decoder
+      restarts, cache hit-rate, audio chunk state (live, no `println!`)
+- [ ] Crash recovery: autosave on every N edits + restore prompt on launch
+- [ ] Acceptance: 30/60 fps playback of 4K H.264 + 1080p multi-layer for
+      10 minutes with no decoder restarts and < 1 frame of drift
+
+### P1 — Core Editing Depth
+
+- [ ] Trim modes: ripple / roll / slip / slide with keyboard modifiers and
+      live preview during the drag
+- [ ] Track targeting + source patching; more than V1/V2/A1/A2 (settings:
+      max video/audio tracks)
+- [ ] Linked A/V groups, detach/attach, sync-offset repair for drifted audio
+- [ ] Clipboard: cut/copy/paste, duplicate, paste-at-playhead, multi-select
+      with box/rubber-band selection
+- [ ] Snapping engine: clips, playhead, markers, clip edges (settings: snap
+      threshold in px), toggle with `N`; magnetic timeline option
+- [ ] Markers (timeline + per-clip), goto next/prev marker
+- [ ] Acceptance: every edit is one undo step, keyboard-only workflow possible,
+      edits never mutate the project when validation fails
+
+### P2 — Audio That Sounds Professional
+
+- [ ] Per-clip gain (−60…+12 dB), fade-in/out handles, audio crossfades
+- [ ] Channel mixer: mono/stereo, pan, per-track volume + mute/solo
+- [ ] Waveform-accurate scrubbing (decode peaks once, cache in project)
+- [ ] Sidechain ducking (music under voice), loudness normalization to
+      −14 LUFS with true-peak limiter on export
+- [ ] Audio effects: EQ (3-band), compressor, noise gate; presets per genre
+- [ ] Acceptance: A/V sync ≤ 10 ms across 30 minutes, no clicks at chunk
+      boundaries, no silence gaps when a chunk is late
+
+### P3 — Effects, Color & Motion
+
+- [ ] Effect stack per clip (order, enable/disable, copy/paste attributes)
+- [ ] Transitions: crossfade/dissolve/wipe/slide/zoom, duration handles,
+      rendered the same way in preview and export (one shared filter graph)
+- [ ] Speed ramps + freeze frames with keyframed time maps (model already
+      supports `ClipTimeMap`)
+- [ ] Keyframe editor for effect parameters (linear/bezier easing, copy/paste)
+- [ ] Color: exposure/contrast/saturation/temperature/HSL, 3D LUT (.cube)
+      import, scopes (histogram + waveform) on the preview
+- [ ] Masking: rectangle/ellipse/bezier with feather; tracker (P1 of effects)
+- [ ] Acceptance: preview and export pixel-match within tolerance on the same
+      render plan hash (`hash_render_plan` already exists)
+
+### P4 — Text, Captions & Graphics
+
+- [ ] Title templates (lower third, opener, end card) with editable fields
+- [ ] Rich text overlay: font family/weight/size/letter-spacing, outline,
+      shadow, background box, alignment guides
+- [ ] Subtitle import/export (SRT, VTT, ASS), auto-split long lines, burn-in
+      option, caption track on the timeline
+- [ ] Stickers/shapes/emoji, safe-area overlays for 9:16
+- [ ] Speech-to-text captions (local Whisper-class engine, opt-in download)
+- [ ] Acceptance: captions survive project save/load round-trip and burn-in
+      matches the on-screen preview
+
+### P5 — Export & Interchange (creator-grade)
+
+- [ ] Presets: YouTube 1080p/4K, Reels/TikTok 9:16, square, audio-only;
+      bitrate/CRF control, two-pass option
+- [ ] Hardware encoders where available (NVENC/QSV/AMF) with automatic
+      software fallback and honest "encoder used" reporting
+- [ ] Batch/queue export with per-job status, cancel-all, resume after crash
+- [ ] Interchange: EDL export/import, FCPXML/OTIO, Premiere XML (round-trip)
+- [ ] Stills: PNG sequence, GIF/WebP export for socials
+- [ ] Acceptance: export uses the same `RenderPlan` as preview, cancellation
+      never leaves a truncated file presented as success
+
+### P6 — Speed & Ergonomics
+
+- [ ] Command palette (`Ctrl+K`) indexing every action + settings
+- [ ] Fully rebindable shortcuts, conflict detection, presets (Premiere,
+      DaVinci, CapCut)
+- [ ] Context menus on clips/tracks/monitor, drag-drop reorder of tracks
+- [ ] Customizable workspace: panel show/hide, dock widths, saved layouts
+- [ ] Recent projects, project templates, "new from aspect ratio" presets
+- [ ] Acceptance: no action requires a menu more than two levels deep
+
+### P7 — Media Management & Collaboration
+
+- [ ] Bin/collection system with folders, tags, ratings, search, smart bins
+- [ ] Relink flow for moved media; checksum-based auto-relink
+- [ ] Proxy + cache management UI (sizes, clear, relocate — settings-first)
+- [ ] Shared project packages (`.vicutproj` self-contained with media or
+      links), version history snapshots
+- [ ] Optional cloud sync adapter behind a trait (no hard dependency)
+- [ ] Acceptance: opening a project on another machine with relinked media
+      reproduces the exact render plan hash

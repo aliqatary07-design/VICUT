@@ -2054,10 +2054,17 @@ impl EditorState {
             let Ok(mut state) = state_arc.lock() else {
                 return;
             };
-            if state.next_index > target {
-                // Stream position ran past the playhead (should only
-                // happen after an unjournaled jump): reopen cleanly.
+            if state.next_index > target.saturating_add(1) {
+                // Stream position is more than one frame past the playhead
+                // (unjournaled backward jump): reopen cleanly.
                 restart = true;
+                None
+            } else if state.next_index == target.saturating_add(1) {
+                // Normal case: this tick's frame was already handed out on
+                // an earlier pump and the playhead has not crossed into the
+                // next frame yet. Hold it — restarting here used to kill
+                // and respawn ffmpeg almost every frame, which is the
+                // stutter users saw.
                 None
             } else {
                 // Drop frames the playhead already passed, bounded so a
@@ -2084,6 +2091,10 @@ impl EditorState {
         if restart {
             self.video_stream = None;
             self.video_stream_key = None;
+            // Start the replacement immediately instead of waiting a tick.
+            if !self.preview_decode_pending {
+                self.request_preview_decode(cx);
+            }
             return;
         }
         let Some(decoded) = popped else {
@@ -2160,7 +2171,13 @@ impl EditorState {
         // frame). This async path only ever single-frame decodes, so it
         // can never race the pump for stream frames.
         let stream_candidate = self.stream_candidate(&frame);
-        let want_open_stream = stream_candidate.is_some();
+        // Never spawn a second decoder for the same playback: a stream that
+        // already exists is either current (preview_decode_key returned
+        // None) or about to be replaced by the pump after its own seek.
+        // Opening a duplicate here used to leave two ffmpeg children
+        // fighting for CPU while the preview fell behind — one underrun
+        // could snowball into a multi-second stutter cycle.
+        let want_open_stream = stream_candidate.is_some() && self.video_stream.is_none();
         let stream_bins = if want_open_stream {
             self.media_binaries().ok()
         } else {
@@ -2216,13 +2233,16 @@ impl EditorState {
             >,
         > = cx.background_executor().spawn(async move {
             // Open the sequential stream once (handed to the
-            // foreground to store for later ticks; this tick's frame
-            // still comes from single-frame decode below).
+            // foreground to store for later ticks). When it opens, its
+            // first frame IS this tick's preview: no second ffmpeg is
+            // spawned to decode the same instant (that duplicate used to
+            // fight the stream for CPU at every open).
             let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
+            let mut stream_first_frame: Option<vicut_media::DecodedFrame> = None;
             if want_open_stream && let Some(bins) = &stream_bins {
                 let (path0, source_tick0, _, _) = &layers[0];
                 if let Ok(info) = vicut_media::probe_media(bins, path0)
-                    && let Ok(stream) = vicut_media::VideoPlaybackStream::open_with_info(
+                    && let Ok(mut stream) = vicut_media::VideoPlaybackStream::open_with_info(
                         bins,
                         path0,
                         &info,
@@ -2235,10 +2255,13 @@ impl EditorState {
                         },
                     )
                 {
-                    opened_stream = Some(Arc::new(Mutex::new(StreamState {
-                        stream,
-                        next_index: 0,
-                    })));
+                    // Wait briefly for the first frame (seek + keyframe
+                    // decode). On timeout the stream stays open and the
+                    // regular single-frame decode below fills this tick.
+                    let first = stream.next_frame_timeout(Duration::from_millis(1_200));
+                    let next_index = if first.is_some() { 1 } else { 0 };
+                    opened_stream = Some(Arc::new(Mutex::new(StreamState { stream, next_index })));
+                    stream_first_frame = first;
                 }
             }
             let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
@@ -2246,6 +2269,13 @@ impl EditorState {
             let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
             let mut errors: Vec<String> = Vec::new();
             for (path, source_tick, opacity, z_index) in &layers {
+                if let Some(frame) = stream_first_frame.take() {
+                    // Single-layer stream case: use the stream's own
+                    // first frame (already decoded, no extra process).
+                    decoded_frames.push(frame);
+                    metas.push((*opacity, *z_index));
+                    continue;
+                }
                 let key = FrameKey::new(path.as_path(), *source_tick, max_w);
                 let cached = cache
                     .lock()
