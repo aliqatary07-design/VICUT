@@ -3486,9 +3486,9 @@ impl EditorState {
                                 if stale {
                                     let drawn =
                                         editor.scopes.as_deref().and_then(Self::scopes_to_image);
-                                    if let Some(old) = editor
-                                        .scopes_image_cache
-                                        .replace(drawn.map(|img| (key, img)))
+                                    if let Some(img) = drawn
+                                        && let Some(old) =
+                                            editor.scopes_image_cache.replace((key, img))
                                     {
                                         editor.prev_frames_to_drop.push(old.1);
                                     }

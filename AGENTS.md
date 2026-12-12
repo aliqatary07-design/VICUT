@@ -79,8 +79,13 @@ the hard way — violations cost a CI round-trip each:
   on `&RenderImage` silently clones the reference → E0277 only at MSVC CI).
   Panel-cached images are stored as `Arc<RenderImage>` exactly like
   `preview_image`/`decoded_to_image`, and superseded arcs go to
-  `prev_frames_to_drop` for `cx.drop_image`. When unsure, read the precedent
-  site in the same file and copy its exact shape.
+  `prev_frames_to_drop` for `cx.drop_image`. (8) `Option<T>::replace` takes
+  the INNER `T`, not `Option<T>` — passing `drawn.map(...)` to replace an
+  `Option<(usize, Arc<RenderImage>)>` field is E0308. To install from an
+  `Option<U>` result: `if let Some(u) = opt && let Some(old) =
+  field.replace((.., u))` (plain `field = opt.map(...)` only when the old
+  value needs no handling). When unsure, read the precedent site in the
+  same file and copy its exact shape.
 
 ## Pre-Push Desktop Audit (Zero-Warning Gate) — MANDATORY
 
