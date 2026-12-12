@@ -76,6 +76,26 @@ struct StreamKey {
     rev: u64,
 }
 
+/// Text preset inserted by the Browser Text tab (core style presets with
+/// starter copy the Inspector cycler can rotate through).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextPresetKind {
+    Title,
+    LowerThird,
+    Subtitle,
+}
+
+impl TextPresetKind {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            TextPresetKind::Title => "Title",
+            TextPresetKind::LowerThird => "Lower Third",
+            TextPresetKind::Subtitle => "Subtitle",
+        }
+    }
+}
+
 /// Live MP4 export handle: cancellation flag, progress atomics, and the
 /// finished result, shared between the export thread, the UI poller, and
 /// the cancel action.
@@ -249,6 +269,17 @@ fn needed_source_range(
 /// Sequential-stream frame index for `tick`, relative to the stream's
 /// open tick. Rounding keeps fractional process frame rates (29.97,
 /// 23.976) aligned frame-for-frame with the playhead grid.
+/// Copy a core color grade into the media engine's mirror type.
+fn media_grade(grade: &vicut_core::ColorGrade) -> vicut_media::ColorGrade {
+    vicut_media::ColorGrade {
+        exposure: grade.exposure,
+        brightness: grade.brightness,
+        contrast: grade.contrast,
+        saturation: grade.saturation,
+        temperature: grade.temperature,
+    }
+}
+
 fn stream_frame_index(open_tick: i64, tick: i64, ticks_per_frame: i64) -> u64 {
     let tpf = ticks_per_frame.max(1) as f64;
     (((tick - open_tick) as f64) / tpf)
@@ -784,6 +815,17 @@ impl EditorState {
             Some(PathBuf::from(&self.settings.ffmpeg_path))
         };
         MediaBinaries::discover_with_override(override_path.as_deref()).map_err(|e| e.to_string())
+    }
+
+    /// Font file for `drawtext` export: the Settings > Engine override when
+    /// configured, otherwise the media engine's system-font search. Empty
+    /// when nothing was found (export then fails loudly if text exists).
+    pub fn resolved_text_font(&self) -> PathBuf {
+        let configured = self.settings.text_font_path.trim();
+        if !configured.is_empty() {
+            return PathBuf::from(configured);
+        }
+        vicut_media::default_font_path().unwrap_or_default()
     }
 
     /// Probe `ffmpeg -version` in the background and publish the result to
@@ -1358,6 +1400,360 @@ impl EditorState {
                 changed
             },
         )
+    }
+
+    /// Set a clip's color grade (Exposure/Brightness/Contrast/Saturation/
+    /// Temperature) as its effect stack. Non-grade effects are preserved;
+    /// identity fields drop out of the stack entirely.
+    pub fn set_clip_grade(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        grade: vicut_core::ColorGrade,
+    ) -> Result<(), String> {
+        if !grade.is_valid() {
+            return Err(
+                "grade values out of range (exposure ±3, brightness/contrast/saturation \
+                 0..2, temperature ±1)"
+                    .to_string(),
+            );
+        }
+        let grade = grade.clamped();
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "Color grade updated.".to_string(),
+            move |clip| {
+                let changed = vicut_core::ColorGrade::from_effects(&clip.effects) != grade;
+                clip.effects.retain(|effect| {
+                    !matches!(
+                        effect.effect_type,
+                        vicut_core::EffectType::Exposure
+                            | vicut_core::EffectType::Brightness
+                            | vicut_core::EffectType::Contrast
+                            | vicut_core::EffectType::Saturate
+                            | vicut_core::EffectType::Temperature
+                    )
+                });
+                clip.effects.extend(grade.to_effects(clip_id));
+                changed
+            },
+        )
+    }
+
+    /// Grade the first selected clip (Browser Effects presets).
+    pub fn set_selected_grade(&mut self, grade: vicut_core::ColorGrade) -> Result<(), String> {
+        let Some(clip_id) = self.timeline.selection.first().cloned() else {
+            return Err("select a clip to grade it".to_string());
+        };
+        let (track_id, _, _) = self
+            .clip_location(&clip_id)
+            .ok_or_else(|| "selected clip no longer exists".to_string())?;
+        self.set_clip_grade(&track_id, &clip_id, grade)
+    }
+
+    /// Replace a text clip's style. Validated before journaling so an
+    /// invalid style never becomes an undo step.
+    pub fn set_clip_text_style(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        style: vicut_core::TextStyle,
+    ) -> Result<(), String> {
+        if !vicut_core::validate_text_style(&style) {
+            return Err(
+                "invalid text style (font size 8..500px, position fractions 0..1, \
+                 colors as #rrggbb)"
+                    .to_string(),
+            );
+        }
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "Text updated.".to_string(),
+            move |clip| {
+                let changed = clip.text.as_ref() != Some(&style);
+                clip.text = Some(style);
+                changed
+            },
+        )
+    }
+
+    /// Rotate a text clip's copy through the starter samples (the
+    /// Inspector cycles content until a free-text input exists).
+    pub fn cycle_clip_text(&mut self, track_id: &str, clip_id: &str) -> Result<(), String> {
+        const SAMPLES: [&str; 6] = [
+            "Title text",
+            "Your name — Role",
+            "Subtitle text",
+            "VICUT",
+            "My Video",
+            "Episode 1",
+        ];
+        let track = self
+            .project
+            .tracks
+            .find_track(track_id)
+            .ok_or_else(|| format!("track {track_id} not found"))?;
+        let clip = track
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| format!("clip {clip_id} not found"))?;
+        let Some(mut style) = clip.text.clone() else {
+            return Err("selected clip has no text to cycle".to_string());
+        };
+        let index = SAMPLES
+            .iter()
+            .position(|sample| *sample == style.text)
+            .map_or(0, |position| (position + 1) % SAMPLES.len());
+        style.text = SAMPLES[index].to_string();
+        self.set_clip_text_style(track_id, clip_id, style)
+    }
+
+    /// Insert a 3-second text clip from a preset at the playhead (first
+    /// overlay lane when present, else main), nudged past any clips it
+    /// would overlap. One undoable step.
+    pub fn insert_text_preset(&mut self, kind: TextPresetKind) -> Result<String, String> {
+        let style = match kind {
+            TextPresetKind::Title => vicut_core::title_preset("Title text"),
+            TextPresetKind::LowerThird => vicut_core::lower_third_preset("Your name — Role"),
+            TextPresetKind::Subtitle => vicut_core::subtitle_preset("Subtitle text"),
+        };
+        let track_id = self
+            .project
+            .tracks
+            .overlay
+            .first()
+            .map(|track| track.id.clone())
+            .unwrap_or_else(|| self.project.tracks.main.id.clone());
+        let duration = 360_000;
+        let mut start = self.timeline.playhead_ticks.max(0);
+        if let Some(track) = self.project.tracks.find_track(&track_id) {
+            loop {
+                let conflict = track
+                    .clips
+                    .iter()
+                    .find(|c| start < c.end().as_ticks() && start + duration > c.start.as_ticks());
+                match conflict {
+                    Some(clip) => start = clip.end().as_ticks(),
+                    None => break,
+                }
+            }
+        }
+        let clip_id = self.next_id("clip");
+        let name: String = style.text.chars().take(24).collect();
+        let clip = vicut_core::Clip {
+            id: clip_id.clone(),
+            track_id,
+            name,
+            start: MediaTime::from_ticks(start),
+            duration: MediaTime::from_ticks(duration),
+            source_in: MediaTime::ZERO,
+            speed: 1.0,
+            volume: 1.0,
+            fade_in: MediaTime::ZERO,
+            fade_out: MediaTime::ZERO,
+            asset_id: None,
+            keyframes: Vec::new(),
+            effects: Vec::new(),
+            transform: vicut_core::ClipTransform::default(),
+            time_map: vicut_core::ClipTimeMap::default(),
+            text: Some(style),
+            compound: None,
+            adjustment: None,
+            tracking: None,
+            multicam: None,
+        };
+        let saved_future = self.checkpoint();
+        match self.project.add_clip(clip) {
+            Ok(()) => {
+                self.timeline.select(&clip_id);
+                self.dirty = true;
+                self.video_stream = None;
+                self.video_stream_key = None;
+                self.status = format!("Inserted {} text.", kind.label());
+                Ok(clip_id)
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// The transition active under the playhead (id + duration ticks), for
+    /// the Inspector's duration/remove controls.
+    pub fn transition_at_playhead(&self) -> Option<(String, i64)> {
+        let at = MediaTime::from_ticks(self.timeline.playhead_ticks);
+        for track in crate::timeline_state::all_tracks(&self.project) {
+            if let Some(resolved) =
+                vicut_core::resolve_transition_at(track, &self.project.transitions, at)
+            {
+                return Some((
+                    resolved.transition.id,
+                    resolved.transition.duration.as_ticks(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Place a transition at the cut nearest the playhead (or, for Fade, a
+    /// clip edge). Duration defaults to 0.5s, clamped to the neighbours'
+    /// handles so creation succeeds wherever the core allows it. One
+    /// undoable step; core rejection rolls back loudly.
+    pub fn apply_transition_to_nearest_cut(
+        &mut self,
+        kind: vicut_core::TransitionType,
+    ) -> Result<(), String> {
+        let playhead = self.timeline.playhead_ticks;
+        // (distance, track_id, cut tick, max duration the cut can hold)
+        let mut best: Option<(i64, String, i64, i64)> = None;
+        for track in crate::timeline_state::all_tracks(&self.project) {
+            if track.kind == TrackKind::Audio || track.locked || track.muted || !track.visible {
+                continue;
+            }
+            let mut sorted: Vec<&vicut_core::Clip> = track.clips.iter().collect();
+            sorted.sort_by_key(|clip| clip.start.as_ticks());
+            let mut candidates: Vec<(i64, i64)> = Vec::new();
+            for pair in sorted.windows(2) {
+                if pair[0].end().as_ticks() == pair[1].start.as_ticks() {
+                    candidates.push((
+                        pair[1].start.as_ticks(),
+                        pair[0].duration.as_ticks().min(pair[1].duration.as_ticks()),
+                    ));
+                }
+            }
+            if kind == vicut_core::TransitionType::Fade {
+                if let Some(first) = sorted.first() {
+                    candidates.push((first.start.as_ticks(), first.duration.as_ticks()));
+                }
+                if let Some(last) = sorted.last() {
+                    candidates.push((last.end().as_ticks(), last.duration.as_ticks()));
+                }
+            }
+            for (at, max_duration) in candidates {
+                let distance = (at - playhead).abs();
+                if best
+                    .as_ref()
+                    .map_or(true, |(best_distance, _, _, _)| distance < *best_distance)
+                {
+                    best = Some((distance, track.id.clone(), at, max_duration));
+                }
+            }
+        }
+        let Some((_, track_id, at, max_duration)) = best else {
+            return Err("no cut near the playhead to transition".to_string());
+        };
+        let duration = 60_000_i64.min(max_duration).max(1);
+        let direction = matches!(
+            kind,
+            vicut_core::TransitionType::Wipe | vicut_core::TransitionType::Slide
+        )
+        .then_some(vicut_core::TransitionDirection::Left);
+        let id = self.next_id("transition");
+        let saved_future = self.checkpoint();
+        match self.project.add_transition(
+            id,
+            &track_id,
+            MediaTime::from_ticks(at),
+            MediaTime::from_ticks(duration),
+            kind,
+            direction,
+        ) {
+            Ok(()) => {
+                self.dirty = true;
+                self.video_stream = None;
+                self.video_stream_key = None;
+                self.status = format!("Added {kind:?} transition.");
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Grow/shrink a transition's duration by `delta_ticks` (clamped to
+    /// 0.1s..2s). One undoable step.
+    pub fn set_transition_duration(
+        &mut self,
+        transition_id: &str,
+        delta_ticks: i64,
+    ) -> Result<(), String> {
+        let Some(current) = self
+            .project
+            .transitions
+            .iter()
+            .find(|transition| transition.id == transition_id)
+            .map(|transition| transition.duration.as_ticks())
+        else {
+            return Err(format!("transition {transition_id} not found"));
+        };
+        let next = (current + delta_ticks).clamp(12_000, 240_000);
+        if next == current {
+            return Ok(());
+        }
+        let saved_future = self.checkpoint();
+        match self.project.update_transition(
+            transition_id,
+            Some(MediaTime::from_ticks(next)),
+            None,
+            None,
+            None,
+        ) {
+            Ok(()) => {
+                self.dirty = true;
+                self.video_stream = None;
+                self.video_stream_key = None;
+                self.status = format!("Transition duration {:.1}s.", next as f64 / 120_000.0);
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Remove a transition by id. One undoable step.
+    pub fn remove_transition_by_id(&mut self, transition_id: &str) -> Result<(), String> {
+        let saved_future = self.checkpoint();
+        match self.project.remove_transition(transition_id) {
+            Ok(()) => {
+                self.dirty = true;
+                self.video_stream = None;
+                self.video_stream_key = None;
+                self.status = "Removed transition.".to_string();
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Switch the project canvas to an aspect preset (16:9 / 9:16 / 1:1).
+    /// Preview sizing derives from the project aspect and export settings
+    /// come from the same fields, so both follow immediately. One
+    /// undoable step.
+    pub fn set_aspect_preset(&mut self, preset: vicut_core::AspectPreset) -> Result<(), String> {
+        let (width, height) = preset.dimensions();
+        if width == self.project.width && height == self.project.height {
+            return Ok(());
+        }
+        self.checkpoint();
+        self.project.width = width;
+        self.project.height = height;
+        self.dirty = true;
+        self.video_stream = None;
+        self.video_stream_key = None;
+        self.preview_error = None;
+        self.status = format!("Canvas {width}×{height} ({})", preset.label());
+        Ok(())
     }
 
     /// Delete every selected clip as ONE undo step. Ids are resolved to
@@ -2247,28 +2643,50 @@ impl EditorState {
             // here is exactly what used to turn a hitch into stutter.
             return;
         };
-        self.install_stream_frame(decoded, tick, opacity);
+        let layer_view = frame
+            .layers
+            .iter()
+            .find(|layer| layer.status == LayerStatus::Ready);
+        let (reveal, offset, grade) = layer_view.map_or(
+            (None, [0.0, 0.0], vicut_core::ColorGrade::default()),
+            |layer| (layer.reveal, layer.offset, layer.grade),
+        );
+        self.install_stream_frame(decoded, tick, opacity, reveal, offset, grade, frame.grade);
     }
 
     /// Queue one streamed frame for display: opaque full-canvas frames
-    /// skip the per-pixel composite entirely; letterboxed/faded frames
-    /// blend synchronously (cheap at preview resolution).
+    /// skip the per-pixel composite entirely; letterboxed/faded/graded
+    /// frames blend synchronously (cheap at preview resolution). The
+    /// clip grade applies to the raw frame before compositing and the
+    /// adjustment grade to the composited canvas, mirroring export.
     fn install_stream_frame(
         &mut self,
-        decoded: vicut_media::DecodedFrame,
+        mut decoded: vicut_media::DecodedFrame,
         tick: i64,
         opacity: f32,
+        reveal: Option<[f32; 4]>,
+        offset: [f32; 2],
+        grade: vicut_core::ColorGrade,
+        adjustment: vicut_core::ColorGrade,
     ) {
+        let media_clip_grade = media_grade(&grade);
+        if !media_clip_grade.is_identity() {
+            vicut_media::apply_color_grade(&mut decoded, &media_clip_grade);
+        }
         let (canvas_w, canvas_h) = self.preview_canvas_size();
-        let frame = if decoded.width == canvas_w && decoded.height == canvas_h && opacity >= 0.999 {
+        let pass_through = reveal.is_none()
+            && offset == [0.0, 0.0]
+            && opacity >= 0.999
+            && adjustment.is_identity();
+        let mut frame = if decoded.width == canvas_w && decoded.height == canvas_h && pass_through {
             decoded
         } else {
             let background = self.preview_background_hex();
-            let layer = vicut_media::CompositeLayer {
-                frame: &decoded,
-                opacity: opacity.clamp(0.0, 1.0),
-                z_index: 0,
-            };
+            let mut layer = vicut_media::CompositeLayer::new(&decoded, opacity.clamp(0.0, 1.0), 0);
+            if let Some(rect) = reveal {
+                layer = layer.with_reveal(rect);
+            }
+            layer = layer.with_offset(offset[0], offset[1]);
             match vicut_media::composite_layers(canvas_w, canvas_h, &background, &[layer]) {
                 Ok(composited) => composited,
                 Err(err) => {
@@ -2277,6 +2695,9 @@ impl EditorState {
                 }
             }
         };
+        if !adjustment.is_identity() {
+            vicut_media::apply_color_grade(&mut frame, &media_grade(&adjustment));
+        }
         self.preview_canvas_size = (frame.width, frame.height);
         match Self::decoded_to_image(frame) {
             Some(image) => {
@@ -2327,18 +2748,27 @@ impl EditorState {
         } else {
             None
         };
-        // (path, source_tick, opacity, z_index) per ready layer, bottom→top.
+        // (path, source_tick, opacity, z_index, reveal, offset, grade) per
+        // ready layer, bottom→top.
         let layers: Vec<_> = frame
             .layers
             .iter()
             .filter(|layer| layer.status == LayerStatus::Ready)
             .filter_map(|layer| {
-                layer
-                    .path
-                    .clone()
-                    .map(|path| (path, layer.source_ticks, layer.opacity, layer.order as i32))
+                layer.path.clone().map(|path| {
+                    (
+                        path,
+                        layer.source_ticks,
+                        layer.opacity,
+                        layer.order as i32,
+                        layer.reveal,
+                        layer.offset,
+                        layer.grade,
+                    )
+                })
             })
             .collect();
+        let adjustment_media = media_grade(&frame.grade);
         if layers.is_empty() {
             return;
         }
@@ -2384,7 +2814,7 @@ impl EditorState {
             let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
             let mut stream_first_frame: Option<vicut_media::DecodedFrame> = None;
             if want_open_stream && let Some(bins) = &stream_bins {
-                let (path0, source_tick0, _, _) = &layers[0];
+                let (path0, source_tick0, ..) = &layers[0];
                 if let Ok(info) = vicut_media::probe_media(bins, path0)
                     && let Ok(mut stream) = vicut_media::VideoPlaybackStream::open_with_info(
                         bins,
@@ -2410,14 +2840,20 @@ impl EditorState {
             }
             let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
                 Vec::with_capacity(layers.len());
-            let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
+            let mut metas: Vec<(f32, i32, Option<[f32; 4]>, [f32; 2])> =
+                Vec::with_capacity(layers.len());
             let mut errors: Vec<String> = Vec::new();
-            for (path, source_tick, opacity, z_index) in &layers {
-                if let Some(frame) = stream_first_frame.take() {
+            for (path, source_tick, opacity, z_index, reveal, offset, grade) in &layers {
+                if let Some(mut frame) = stream_first_frame.take() {
                     // Single-layer stream case: use the stream's own
-                    // first frame (already decoded, no extra process).
+                    // first frame (already decoded, no extra process),
+                    // graded like every other layer below.
+                    let media = media_grade(grade);
+                    if !media.is_identity() {
+                        vicut_media::apply_color_grade(&mut frame, &media);
+                    }
                     decoded_frames.push(frame);
-                    metas.push((*opacity, *z_index));
+                    metas.push((*opacity, *z_index, *reveal, *offset));
                     continue;
                 }
                 let key = FrameKey::new(path.as_path(), *source_tick, max_w);
@@ -2450,9 +2886,13 @@ impl EditorState {
                         }
                     }
                 };
-                if let Some(frame) = decoded {
+                if let Some(mut frame) = decoded {
+                    let media = media_grade(grade);
+                    if !media.is_identity() {
+                        vicut_media::apply_color_grade(&mut frame, &media);
+                    }
                     decoded_frames.push(frame);
-                    metas.push((*opacity, *z_index));
+                    metas.push((*opacity, *z_index, *reveal, *offset));
                 }
             }
             if decoded_frames.is_empty() {
@@ -2466,15 +2906,20 @@ impl EditorState {
             let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
                 .iter()
                 .zip(&metas)
-                .map(|(frame, &(opacity, z_index))| vicut_media::CompositeLayer {
-                    frame,
-                    opacity,
-                    z_index,
+                .map(|(frame, &(opacity, z_index, reveal, offset))| {
+                    let mut layer = vicut_media::CompositeLayer::new(frame, opacity, z_index);
+                    if let Some(rect) = reveal {
+                        layer = layer.with_reveal(rect);
+                    }
+                    layer.with_offset(offset[0], offset[1])
                 })
                 .collect();
-            let frame =
+            let mut frame =
                 vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
                     .map_err(|err| err.to_string())?;
+            if !adjustment_media.is_identity() {
+                vicut_media::apply_color_grade(&mut frame, &adjustment_media);
+            }
             let warning = if errors.is_empty() {
                 None
             } else {
@@ -2551,9 +2996,11 @@ impl EditorState {
                 "MP4 export already in progress — cancel it before starting another.".to_string(),
             );
         }
+        let font_file = self.resolved_text_font();
         let spec = crate::render_plan::build_export_spec(
             &self.project,
             &self.assets,
+            &font_file,
             output.to_path_buf(),
         )?;
         let bins = self.media_binaries()?;

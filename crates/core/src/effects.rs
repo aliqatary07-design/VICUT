@@ -35,7 +35,12 @@ impl EffectType {
     #[must_use]
     pub fn default_amount(self) -> f32 {
         match self {
-            Self::Blur | Self::Grayscale | Self::Sharpen | Self::Tint | Self::Vignette | Self::Grain => 0.0,
+            Self::Blur
+            | Self::Grayscale
+            | Self::Sharpen
+            | Self::Tint
+            | Self::Vignette
+            | Self::Grain => 0.0,
             Self::Brightness | Self::Contrast | Self::Saturate => 1.0,
             Self::Exposure | Self::Temperature => 0.0,
             Self::Chroma => 0.4,
@@ -48,7 +53,9 @@ impl EffectType {
         match self {
             Self::Blur => (0.0, 50.0),
             Self::Brightness | Self::Contrast | Self::Saturate => (0.0, 2.0),
-            Self::Grayscale | Self::Tint | Self::Vignette | Self::Grain | Self::Chroma => (0.0, 1.0),
+            Self::Grayscale | Self::Tint | Self::Vignette | Self::Grain | Self::Chroma => {
+                (0.0, 1.0)
+            }
             Self::Sharpen => (0.0, 2.0),
             Self::Exposure => (-3.0, 3.0),
             Self::Temperature => (-1.0, 1.0),
@@ -267,13 +274,158 @@ pub fn validate_effect(effect: &Effect) -> bool {
     true
 }
 
+/// Mission 5 — one coherent color-grade intent (Inspector sliders, preview
+/// pixel pass and export filter graph all read this, so they cannot drift).
+/// Identity: exposure `0`, brightness/contrast/saturation `1`,
+/// temperature `0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGrade {
+    /// Stops, `-3.0 ..= 3.0`.
+    pub exposure: f32,
+    /// Multiplier, `0.0 ..= 2.0` (`1` = unchanged).
+    pub brightness: f32,
+    /// Multiplier, `0.0 ..= 2.0` (`1` = unchanged).
+    pub contrast: f32,
+    /// Multiplier, `0.0 ..= 2.0` (`1` = unchanged).
+    pub saturation: f32,
+    /// `-1.0` (cool) ..= `1.0` (warm), `0` = unchanged.
+    pub temperature: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            temperature: 0.0,
+        }
+    }
+}
+
+impl ColorGrade {
+    /// True when every control sits at its identity value.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        (self.exposure - 0.0).abs() < 1e-6
+            && (self.brightness - 1.0).abs() < 1e-6
+            && (self.contrast - 1.0).abs() < 1e-6
+            && (self.saturation - 1.0).abs() < 1e-6
+            && (self.temperature - 0.0).abs() < 1e-6
+    }
+
+    /// Clamp every slider into its documented range (UI-safe).
+    #[must_use]
+    pub fn clamped(&self) -> Self {
+        Self {
+            exposure: self.exposure.clamp(-3.0, 3.0),
+            brightness: self.brightness.clamp(0.0, 2.0),
+            contrast: self.contrast.clamp(0.0, 2.0),
+            saturation: self.saturation.clamp(0.0, 2.0),
+            temperature: self.temperature.clamp(-1.0, 1.0),
+        }
+    }
+
+    /// Shape validation (finite + in range).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let finite = [
+            self.exposure,
+            self.brightness,
+            self.contrast,
+            self.saturation,
+            self.temperature,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        finite && self.clamped() == *self
+    }
+
+    /// Materialise the grade as a filter stack (non-identity entries only,
+    /// in a fixed order). `prefix` keeps effect ids unique per clip.
+    #[must_use]
+    pub fn to_effects(&self, prefix: &str) -> Vec<Effect> {
+        let grade = self.clamped();
+        let mut effects = Vec::new();
+        let mut push = |effect_type: EffectType, amount: f32| {
+            effects.push(Effect {
+                id: format!("{prefix}-{}", effect_type_slug(effect_type)),
+                effect_type,
+                amount,
+                opacity: None,
+                mask: None,
+                params: None,
+            });
+        };
+        if (grade.exposure - 0.0).abs() > 1e-6 {
+            push(EffectType::Exposure, grade.exposure);
+        }
+        if (grade.brightness - 1.0).abs() > 1e-6 {
+            push(EffectType::Brightness, grade.brightness);
+        }
+        if (grade.contrast - 1.0).abs() > 1e-6 {
+            push(EffectType::Contrast, grade.contrast);
+        }
+        if (grade.saturation - 1.0).abs() > 1e-6 {
+            push(EffectType::Saturate, grade.saturation);
+        }
+        if (grade.temperature - 0.0).abs() > 1e-6 {
+            push(EffectType::Temperature, grade.temperature);
+        }
+        effects
+    }
+
+    /// Read the grade back from a stack (last entry of each type wins, which
+    /// matches "stack order = application order" when the grade is appended).
+    #[must_use]
+    pub fn from_effects(effects: &[Effect]) -> Self {
+        let mut grade = ColorGrade::default();
+        for effect in effects {
+            match effect.effect_type {
+                EffectType::Exposure => grade.exposure = effect.amount,
+                EffectType::Brightness => grade.brightness = effect.amount,
+                EffectType::Contrast => grade.contrast = effect.amount,
+                EffectType::Saturate => grade.saturation = effect.amount,
+                EffectType::Temperature => grade.temperature = effect.amount,
+                _ => {}
+            }
+        }
+        grade.clamped()
+    }
+}
+
+/// Stable slug used in grade effect ids (matches `project_file` keys).
+#[must_use]
+pub fn effect_type_slug(effect_type: EffectType) -> &'static str {
+    match effect_type {
+        EffectType::Blur => "blur",
+        EffectType::Brightness => "brightness",
+        EffectType::Contrast => "contrast",
+        EffectType::Grayscale => "grayscale",
+        EffectType::Saturate => "saturate",
+        EffectType::Sharpen => "sharpen",
+        EffectType::Exposure => "exposure",
+        EffectType::Temperature => "temperature",
+        EffectType::Tint => "tint",
+        EffectType::Vignette => "vignette",
+        EffectType::Grain => "grain",
+        EffectType::Chroma => "chroma",
+        EffectType::Hsl => "hsl",
+        EffectType::Curves => "curves",
+        EffectType::Wheels => "wheels",
+        EffectType::Lut => "lut",
+    }
+}
+
 fn valid_curve_channel(points: &[CurvePoint]) -> bool {
     if points.len() < 2 || points.len() > 64 {
         return false;
     }
     let mut prev = f32::NEG_INFINITY;
     for p in points {
-        if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 {
+        if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0
+        {
             return false;
         }
         if !(p.x > prev) {
@@ -289,21 +441,31 @@ fn valid_curve_data(curve: &CurveData) -> bool {
     if channels.iter().all(|c| c.is_empty()) {
         return false;
     }
-    channels.iter().filter(|c| !c.is_empty()).all(|c| valid_curve_channel(c))
+    channels
+        .iter()
+        .filter(|c| !c.is_empty())
+        .all(|c| valid_curve_channel(c))
 }
 
 fn valid_wheel_triple(triple: &[f32; 3]) -> bool {
-    triple.iter().all(|v| v.is_finite() && *v >= -1.0 && *v <= 1.0)
+    triple
+        .iter()
+        .all(|v| v.is_finite() && *v >= -1.0 && *v <= 1.0)
 }
 
 fn valid_wheels_data(wheels: &WheelsData) -> bool {
-    valid_wheel_triple(&wheels.lift) && valid_wheel_triple(&wheels.gamma) && valid_wheel_triple(&wheels.gain)
+    valid_wheel_triple(&wheels.lift)
+        && valid_wheel_triple(&wheels.gamma)
+        && valid_wheel_triple(&wheels.gain)
 }
 
 /// Known built-in LUT preset ids (mirrors the TS `LUT_PRESETS`).
 #[must_use]
 pub fn is_known_lut_preset(id: &str) -> bool {
-    matches!(id, "identity" | "warm" | "cool" | "noir" | "sepia" | "teal-orange")
+    matches!(
+        id,
+        "identity" | "warm" | "cool" | "noir" | "sepia" | "teal-orange"
+    )
 }
 
 fn valid_lut_data(lut: &LutData) -> bool {
@@ -386,7 +548,11 @@ mod tests {
         masked.mask.as_mut().unwrap().feather = 5.0;
         assert!(!validate_effect(&masked));
         let mut chroma = effect(EffectType::Chroma, 0.4);
-        chroma.params = Some(EffectParams { color: Some("#00ff00".into()), smooth: Some(0.2), ..Default::default() });
+        chroma.params = Some(EffectParams {
+            color: Some("#00ff00".into()),
+            smooth: Some(0.2),
+            ..Default::default()
+        });
         assert!(validate_effect(&chroma));
         chroma.params.as_mut().unwrap().color = Some("green".into());
         assert!(!validate_effect(&chroma));
@@ -394,54 +560,163 @@ mod tests {
     }
 
     #[test]
+    fn color_grade_roundtrips_through_effects() {
+        assert!(ColorGrade::default().is_identity());
+        assert!(ColorGrade::default().to_effects("c").is_empty());
+        let grade = ColorGrade {
+            exposure: 0.5,
+            brightness: 1.2,
+            contrast: 0.9,
+            saturation: 1.4,
+            temperature: -0.3,
+        };
+        assert!(grade.is_valid());
+        let stack = grade.to_effects("c");
+        assert_eq!(stack.len(), 5, "{stack:?}");
+        assert!(stack.iter().all(validate_effect));
+        assert_eq!(stack[0].id, "c-exposure");
+        assert_eq!(ColorGrade::from_effects(&stack), grade);
+    }
+
+    #[test]
+    fn color_grade_clamps_and_rejects_non_finite() {
+        let wild = ColorGrade {
+            exposure: 99.0,
+            brightness: -3.0,
+            contrast: 12.0,
+            saturation: 0.0,
+            temperature: 4.0,
+        };
+        let clamped = wild.clamped();
+        assert_eq!(
+            clamped,
+            ColorGrade {
+                exposure: 3.0,
+                brightness: 0.0,
+                contrast: 2.0,
+                saturation: 0.0,
+                temperature: 1.0,
+            }
+        );
+        assert!(!wild.is_valid());
+        let nan = ColorGrade {
+            exposure: f32::NAN,
+            ..Default::default()
+        };
+        assert!(!nan.is_valid());
+    }
+
+    #[test]
+    fn effect_slugs_cover_every_type() {
+        let all = [
+            EffectType::Blur,
+            EffectType::Brightness,
+            EffectType::Contrast,
+            EffectType::Grayscale,
+            EffectType::Saturate,
+            EffectType::Sharpen,
+            EffectType::Exposure,
+            EffectType::Temperature,
+            EffectType::Tint,
+            EffectType::Vignette,
+            EffectType::Grain,
+            EffectType::Chroma,
+            EffectType::Hsl,
+            EffectType::Curves,
+            EffectType::Wheels,
+            EffectType::Lut,
+        ];
+        for effect_type in all {
+            let slug = effect_type_slug(effect_type);
+            assert!(!slug.is_empty() && slug.chars().all(|c| c.is_ascii_lowercase()));
+        }
+    }
+
+    #[test]
     fn validates_color_grades() {
         // HSL shifts live in −1..1 and only on hsl.
         let mut hsl = effect(EffectType::Hsl, 90.0);
         assert!(validate_effect(&hsl));
-        hsl.params = Some(EffectParams { saturation: Some(0.5), ..Default::default() });
+        hsl.params = Some(EffectParams {
+            saturation: Some(0.5),
+            ..Default::default()
+        });
         assert!(validate_effect(&hsl));
         hsl.params.as_mut().unwrap().saturation = Some(2.0);
         assert!(!validate_effect(&hsl));
         let mut misplaced = effect(EffectType::Blur, 1.0);
-        misplaced.params = Some(EffectParams { lightness: Some(0.1), ..Default::default() });
+        misplaced.params = Some(EffectParams {
+            lightness: Some(0.1),
+            ..Default::default()
+        });
         assert!(!validate_effect(&misplaced));
         // Curves need a shaped channel map.
         let mut curves = effect(EffectType::Curves, 1.0);
         assert!(!validate_effect(&curves));
         curves.params = Some(EffectParams {
             curve: Some(CurveData {
-                master: vec![
-                    CurvePoint { x: 0.0, y: 0.0 },
-                    CurvePoint { x: 1.0, y: 1.0 },
-                ],
+                master: vec![CurvePoint { x: 0.0, y: 0.0 }, CurvePoint { x: 1.0, y: 1.0 }],
                 ..Default::default()
             }),
             ..Default::default()
         });
         assert!(validate_effect(&curves));
-        curves.params.as_mut().unwrap().curve.as_mut().unwrap().master[1].x = 0.0;
+        curves
+            .params
+            .as_mut()
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .master[1]
+            .x = 0.0;
         assert!(!validate_effect(&curves));
         // Wheels need finite triples in −1..1.
         let mut wheels = effect(EffectType::Wheels, 1.0);
         wheels.params = Some(EffectParams {
-            wheels: Some(WheelsData { lift: [0.1, 0.0, -0.1], gamma: [0.0; 3], gain: [0.0; 3] }),
+            wheels: Some(WheelsData {
+                lift: [0.1, 0.0, -0.1],
+                gamma: [0.0; 3],
+                gain: [0.0; 3],
+            }),
             ..Default::default()
         });
         assert!(validate_effect(&wheels));
-        wheels.params.as_mut().unwrap().wheels.as_mut().unwrap().gain[0] = 5.0;
+        wheels
+            .params
+            .as_mut()
+            .unwrap()
+            .wheels
+            .as_mut()
+            .unwrap()
+            .gain[0] = 5.0;
         assert!(!validate_effect(&wheels));
         // LUT presets must be known; inline tables must match size^3×3.
         let mut lut = effect(EffectType::Lut, 1.0);
-        lut.params = Some(EffectParams { lut_preset: Some("noir".into()), ..Default::default() });
+        lut.params = Some(EffectParams {
+            lut_preset: Some("noir".into()),
+            ..Default::default()
+        });
         assert!(validate_effect(&lut));
         lut.params.as_mut().unwrap().lut_preset = Some("vaporwave".into());
         assert!(!validate_effect(&lut));
         lut.params = Some(EffectParams {
-            lut: Some(LutData { size: 2, table: vec![0.0; 2 * 2 * 2 * 3], title: None }),
+            lut: Some(LutData {
+                size: 2,
+                table: vec![0.0; 2 * 2 * 2 * 3],
+                title: None,
+            }),
             ..Default::default()
         });
         assert!(validate_effect(&lut));
-        lut.params.as_mut().unwrap().lut.as_mut().unwrap().table.pop();
+        lut.params
+            .as_mut()
+            .unwrap()
+            .lut
+            .as_mut()
+            .unwrap()
+            .table
+            .pop();
         assert!(!validate_effect(&lut));
         // New defaults and ranges.
         assert_eq!(EffectType::Hsl.default_amount(), 0.0);

@@ -40,6 +40,10 @@ pub struct AppSettings {
     /// Custom `ffmpeg.exe` path override; empty means auto-discovery.
     #[serde(default)]
     pub ffmpeg_path: String,
+    /// Font file (`drawtext`) for text-clip export; empty means the
+    /// system-font search in `vicut_media::default_font_path`.
+    #[serde(default)]
+    pub text_font_path: String,
     /// Default directory for the export dialog; empty means the project dir.
     #[serde(default)]
     pub default_export_dir: String,
@@ -90,6 +94,7 @@ impl Default for AppSettings {
             cache_mb: default_cache_mb(),
             hw_accel: default_hw(),
             ffmpeg_path: String::new(),
+            text_font_path: String::new(),
             default_export_dir: String::new(),
             theme: default_theme(),
             ui_scale: default_ui_scale(),
@@ -168,6 +173,7 @@ impl AppSettings {
         match self.default_resolution.as_str() {
             "720p" => (1280, 720),
             "1080x1920" => (1080, 1920),
+            "1080x1080" => (1080, 1080),
             _ => (1920, 1080),
         }
     }

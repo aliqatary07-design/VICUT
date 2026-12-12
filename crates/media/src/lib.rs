@@ -26,6 +26,7 @@ pub mod composite;
 pub mod decode;
 pub mod error;
 pub mod export;
+pub mod grade;
 pub mod probe;
 pub mod process;
 pub mod thumbnail;
@@ -42,9 +43,11 @@ pub use decode::{
 };
 pub use error::MediaError;
 pub use export::{
-    ExportAudioSegment, ExportProgress, ExportSettings, ExportSpec, ExportVideoSegment,
-    build_export_args, run_export,
+    ExportAudioSegment, ExportProgress, ExportSettings, ExportSpec, ExportTextOverlay,
+    ExportTransition, ExportVideoSegment, TransitionDirection, TransitionKind, build_export_args,
+    default_font_path, run_export,
 };
+pub use grade::{ColorGrade, apply_color_grade};
 pub use probe::{MediaInfo, probe_media};
 pub use process::{MediaBinaries, ffmpeg_version};
 pub use thumbnail::thumbnail_png;

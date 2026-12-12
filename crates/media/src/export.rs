@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::ColorGrade;
 use crate::TICKS_PER_SECOND;
 use crate::error::{MediaError, bounded_stderr};
 use crate::process::MediaBinaries;
@@ -76,6 +77,64 @@ pub struct ExportVideoSegment {
     pub fade_out_ticks: i64,
     /// Lower composites first; higher overlays on top.
     pub z_index: i32,
+    /// Per-clip colour grade (preview applies the same numbers in Rust).
+    pub grade: Option<ColorGrade>,
+    /// Transition entering this segment (render-plan extends the window by
+    /// the core `d/2` handle before the cut).
+    pub transition_in: Option<ExportTransition>,
+    /// Transition leaving this segment (window ends after the cut).
+    pub transition_out: Option<ExportTransition>,
+}
+
+/// Transition families mirrored from `vicut-core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionKind {
+    CrossDissolve,
+    Fade,
+    Wipe,
+    Slide,
+    Zoom,
+    Blur,
+}
+
+/// Wipe/slide travel direction (left = reveals from the left edge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// One rendered transition window in ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportTransition {
+    pub kind: TransitionKind,
+    pub direction: TransitionDirection,
+    pub duration_ticks: i64,
+}
+
+/// One text/title overlay burned in with `drawtext` (after compositing, so
+/// titles always sit on top — matching the preview's overlay layer).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportTextOverlay {
+    pub text: String,
+    pub font_file: PathBuf,
+    /// Font size in export-canvas pixels.
+    pub font_size_px: f32,
+    /// `#RRGGBB` fill colour.
+    pub color_hex: String,
+    /// Anchor point as canvas fractions (`0.5, 0.5` = centre).
+    pub position_x: f32,
+    pub position_y: f32,
+    /// Which point of the text box sits on the anchor (`0.5, 0.5` = centre).
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    /// Optional background box (`#RRGGBB`).
+    pub box_color: Option<String>,
+    pub box_padding_px: f32,
+    pub start_ticks: i64,
+    pub end_ticks: i64,
 }
 
 /// One audio instance in the mix.
@@ -100,6 +159,8 @@ pub struct ExportSpec {
     pub settings: ExportSettings,
     pub video_segments: Vec<ExportVideoSegment>,
     pub audio_segments: Vec<ExportAudioSegment>,
+    /// Burned-in titles (rendered after the video composite).
+    pub text_overlays: Vec<ExportTextOverlay>,
     pub output_path: PathBuf,
 }
 
@@ -240,6 +301,40 @@ fn validate_spec(spec: &ExportSpec) -> Result<String, MediaError> {
             )));
         }
     }
+    for (i, text) in spec.text_overlays.iter().enumerate() {
+        let ok = !text.text.trim().is_empty()
+            && !text.font_file.as_os_str().is_empty()
+            && text.font_size_px.is_finite()
+            && text.font_size_px > 0.0
+            && text.position_x.is_finite()
+            && text.position_y.is_finite()
+            && text.anchor_x.is_finite()
+            && text.anchor_y.is_finite()
+            && text.box_padding_px.is_finite()
+            && text.box_padding_px >= 0.0
+            && text.start_ticks >= 0
+            && text.end_ticks > text.start_ticks
+            && text.end_ticks <= spec.total_duration_ticks;
+        if !ok {
+            return Err(invalid_export(format!(
+                "text overlay {i}: text/font must be set, sizes finite, position within the timeline"
+            )));
+        }
+        for (what, color) in [
+            ("text color", text.color_hex.as_str()),
+            ("box color", text.box_color.as_deref().unwrap_or("")),
+        ] {
+            if color.is_empty() && what == "box color" {
+                continue;
+            }
+            let digits = color.trim().trim_start_matches('#');
+            if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid_export(format!(
+                    "text overlay {i}: {what} must be #RRGGBB, got {color:?}"
+                )));
+            }
+        }
+    }
     Ok(background)
 }
 
@@ -287,6 +382,94 @@ fn validate_segment(
 
 fn path_arg(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+/// Default font for `drawtext` exports when the user has not configured one
+/// in Settings. Checks the usual system font directories; returns `None`
+/// when nothing usable exists (callers must surface that loudly, since a
+/// text clip without a font cannot render).
+pub fn default_font_path() -> Option<PathBuf> {
+    if let Ok(env_font) = std::env::var("VICUT_FONT") {
+        let candidate = PathBuf::from(env_font);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let fonts = PathBuf::from(windir).join("Fonts");
+        candidates.push(fonts.join("segoeui.ttf"));
+        candidates.push(fonts.join("arial.ttf"));
+    }
+    candidates.push(PathBuf::from(
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ));
+    candidates.push(PathBuf::from("/Library/Fonts/Arial.ttf"));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// `#RRGGBB` / `RRGGBB` → `0xRRGGBB` (drawtext/boxcolor syntax).
+fn hex_to_ffmpeg(color: &str) -> String {
+    let digits = color.trim().trim_start_matches('#');
+    format!("0x{digits}")
+}
+
+/// Escape a value for a `drawtext` `text='…'` argument (the three specials
+/// ffmpeg's filter parser treats as syntax, plus newlines flattened).
+fn escape_drawtext(text: &str) -> String {
+    text.replace('\r', " ")
+        .replace('\n', " ")
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace(':', "\\:")
+        .replace('%', "\\%")
+}
+
+/// Escape a Windows/Unix path for a filter argument (`:` is the filter
+/// separator; backslashes become forward slashes before escaping).
+fn escape_filter_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace(':', "\\:")
+}
+
+/// FFmpeg equivalent of [`crate::grade::apply_color_grade`]: exposure and
+/// brightness fold into `eq`'s additive brightness, contrast/saturation map
+/// 1:1, temperature rides mid-tone `colorbalance` (preview shifts +/-60).
+fn grade_filters(grade: &ColorGrade) -> Vec<String> {
+    let grade = grade.clamped();
+    if grade.is_identity() {
+        return Vec::new();
+    }
+    let gain = grade.exposure.exp2() * grade.brightness;
+    let brightness = (gain - 1.0).clamp(-1.0, 1.0);
+    let mut filters = vec![format!(
+        "eq=brightness={}:contrast={}:saturation={}",
+        fmt_num(brightness as f64),
+        fmt_num(grade.contrast as f64),
+        fmt_num(grade.saturation as f64)
+    )];
+    if grade.temperature.abs() > 1e-6 {
+        let shift = (grade.temperature * 0.2) as f64;
+        filters.push(format!(
+            "colorbalance=rm={}:bm={}",
+            fmt_num(shift),
+            fmt_num(-shift)
+        ));
+    }
+    filters
+}
+
+/// Timeline-aligned progress expression for a transition on this segment.
+/// Segment timestamps are shifted to timeline time by `setpts`, so `t` is
+/// absolute: progress runs 0→1 starting at the segment's timeline start.
+fn transition_progress(start_ticks: i64, duration_ticks: i64) -> (String, String) {
+    let duration = fmt_secs(duration_ticks.max(1));
+    let start = fmt_secs(start_ticks.max(0));
+    (
+        duration.clone(),
+        format!("clip((t-{start})/{duration},0,1)"),
+    )
 }
 
 /// Build the complete ffmpeg argv (without the program name) that renders
@@ -364,18 +547,79 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
             st.height,
         );
         chain = chain.replace('\n', "").replace("             ", "");
+        if let Some(grade) = &seg.grade {
+            for filter in grade_filters(grade) {
+                chain.push(',');
+                chain.push_str(&filter);
+            }
+        }
+        // `fade` compares against frame timestamps, which `setpts` shifted
+        // to timeline time — every `st` below is timeline-based (verified
+        // empirically: st=0 on an offset segment never fades).
         let fade_in = seg.fade_in_ticks.min(seg.duration_ticks);
         if fade_in > 0 {
-            chain.push_str(&format!(",fade=t=in:st=0:d={}", fmt_secs(fade_in)));
+            chain.push_str(&format!(
+                ",fade=t=in:st={}:d={}",
+                fmt_secs(seg.timeline_start_ticks),
+                fmt_secs(fade_in)
+            ));
         }
         let fade_out = seg.fade_out_ticks.min(seg.duration_ticks);
         if fade_out > 0 {
-            let st_ticks = (seg.duration_ticks - fade_out).max(0);
+            let st_ticks = (seg.timeline_start_ticks + seg.duration_ticks - fade_out).max(0);
             chain.push_str(&format!(
                 ",fade=t=out:st={}:d={}",
                 fmt_secs(st_ticks),
                 fmt_secs(fade_out)
             ));
+        }
+        if let Some(transition) = &seg.transition_in {
+            let window = transition.duration_ticks.clamp(1, seg.duration_ticks);
+            let (duration, progress) = transition_progress(seg.timeline_start_ticks, window);
+            match transition.kind {
+                TransitionKind::Wipe => match transition.direction {
+                    TransitionDirection::Left => {
+                        chain.push_str(&format!(",crop=w='iw*{progress}':h=ih:x=0:y=0"))
+                    }
+                    TransitionDirection::Right => chain.push_str(&format!(
+                        ",crop=w='iw*{progress}':h=ih:x='iw-iw*{progress}':y=0"
+                    )),
+                    TransitionDirection::Up => chain.push_str(&format!(
+                        ",crop=w=iw:h='ih*{progress}':x=0:y='ih-ih*{progress}'"
+                    )),
+                    TransitionDirection::Down => {
+                        chain.push_str(&format!(",crop=w=iw:h='ih*{progress}':x=0:y=0"))
+                    }
+                },
+                // Slide positions are applied on the overlay step; the
+                // segment itself only needs a clean alpha.
+                TransitionKind::Slide => {}
+                TransitionKind::CrossDissolve
+                | TransitionKind::Fade
+                | TransitionKind::Zoom
+                | TransitionKind::Blur => chain.push_str(&format!(
+                    ",fade=t=in:st={}:d={duration}:alpha=1",
+                    fmt_secs(seg.timeline_start_ticks)
+                )),
+            }
+        }
+        if let Some(transition) = &seg.transition_out {
+            let window = transition.duration_ticks.clamp(1, seg.duration_ticks);
+            let (duration, _) = transition_progress(seg.timeline_start_ticks, window);
+            match transition.kind {
+                TransitionKind::CrossDissolve
+                | TransitionKind::Fade
+                | TransitionKind::Zoom
+                | TransitionKind::Blur => {
+                    let start = (seg.timeline_start_ticks + seg.duration_ticks - window).max(0);
+                    chain.push_str(&format!(
+                        ",fade=t=out:st={}:d={duration}:alpha=1",
+                        fmt_secs(start)
+                    ));
+                }
+                // Wipes/slides cover the outgoing clip; it stays opaque.
+                TransitionKind::Wipe | TransitionKind::Slide => {}
+            }
         }
         if seg.opacity < 1.0 {
             chain.push_str(&format!(
@@ -387,22 +631,85 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
         graph.push(chain);
     }
 
-    // Composite lowest z first onto the canvas.
+    // Incoming slide/wipe overlays position themselves per direction.
+    let overlay_pos: Vec<(String, String)> = spec
+        .video_segments
+        .iter()
+        .map(|seg| {
+            let Some(transition) = &seg.transition_in else {
+                return ("0".to_string(), "0".to_string());
+            };
+            let window = transition.duration_ticks.clamp(1, seg.duration_ticks);
+            let duration = fmt_secs(window);
+            let progress = format!(
+                "clip((t-{})/{duration},0,1)",
+                fmt_secs(seg.timeline_start_ticks)
+            );
+            match (transition.kind, transition.direction) {
+                (TransitionKind::Slide, TransitionDirection::Left) => {
+                    (format!("main_w*(1-{progress})"), "0".to_string())
+                }
+                (TransitionKind::Slide, TransitionDirection::Right) => {
+                    (format!("-main_w*(1-{progress})"), "0".to_string())
+                }
+                (TransitionKind::Slide, TransitionDirection::Up) => {
+                    ("0".to_string(), format!("main_h*(1-{progress})"))
+                }
+                (TransitionKind::Slide, TransitionDirection::Down) => {
+                    ("0".to_string(), format!("-main_h*(1-{progress})"))
+                }
+                (TransitionKind::Wipe, TransitionDirection::Right) => {
+                    ("main_w-overlay_w".to_string(), "0".to_string())
+                }
+                (TransitionKind::Wipe, TransitionDirection::Up) => {
+                    ("0".to_string(), "main_h-overlay_h".to_string())
+                }
+                _ => ("0".to_string(), "0".to_string()),
+            }
+        })
+        .collect();
+
+    // Composite lowest z first onto the canvas, then burn in titles.
     let mut order: Vec<usize> = (0..spec.video_segments.len()).collect();
     order.sort_by_key(|&i| (spec.video_segments[i].z_index, i));
+    let mut tail = "format=yuv420p".to_string();
+    for text in &spec.text_overlays {
+        tail.push_str(&format!(
+            ",drawtext=fontfile='{}':text='{}':fontsize={}:fontcolor={}:x={}-{}*text_w:y={}-{}*text_h:enable='between(t,{},{})'",
+            escape_filter_path(&text.font_file),
+            escape_drawtext(&text.text),
+            fmt_num(text.font_size_px as f64),
+            hex_to_ffmpeg(&text.color_hex),
+            fmt_num(text.position_x as f64 * st.width as f64),
+            fmt_num(text.anchor_x as f64),
+            fmt_num(text.position_y as f64 * st.height as f64),
+            fmt_num(text.anchor_y as f64),
+            fmt_secs(text.start_ticks),
+            fmt_secs(text.end_ticks),
+        ));
+        if let Some(color) = &text.box_color {
+            tail.push_str(&format!(
+                ":box=1:boxcolor={}@0.75:boxborderw={}",
+                hex_to_ffmpeg(color),
+                fmt_num(text.box_padding_px as f64)
+            ));
+        }
+    }
+    tail.push_str("[vout]");
     if order.is_empty() {
-        graph.push("[canvas]format=yuv420p[vout]".to_string());
+        graph.push(format!("[canvas]{tail}"));
     } else {
         let mut prev = "canvas".to_string();
         let last_step = order.len() - 1;
         for (step, &vi) in order.iter().enumerate() {
+            let (x, y) = &overlay_pos[vi];
             if step == last_step {
                 graph.push(format!(
-                    "[{prev}][vseg{vi}]overlay=0:0:eof_action=pass,format=yuv420p[vout]"
+                    "[{prev}][vseg{vi}]overlay='{x}':'{y}':eof_action=pass,{tail}"
                 ));
             } else {
                 graph.push(format!(
-                    "[{prev}][vseg{vi}]overlay=0:0:eof_action=pass[cmp{step}]"
+                    "[{prev}][vseg{vi}]overlay='{x}':'{y}':eof_action=pass[cmp{step}]"
                 ));
                 prev = format!("cmp{step}");
             }
@@ -765,6 +1072,9 @@ mod tests {
             fade_in_ticks: 0,
             fade_out_ticks: 0,
             z_index: 0,
+            grade: None,
+            transition_in: None,
+            transition_out: None,
         }
     }
 
@@ -788,6 +1098,7 @@ mod tests {
             settings: settings(),
             video_segments: vec![video("a.mp4", 0, 2), video("b.mp4", 2, 2)],
             audio_segments: vec![audio("a.mp4", 0, 2)],
+            text_overlays: Vec::new(),
             output_path: PathBuf::from("out.mp4"),
         }
     }
@@ -811,7 +1122,7 @@ mod tests {
                 .any(|a| a == "color=c=0x112233:s=64x48:r=10:d=4"),
             "canvas lavfi input missing: {args:?}"
         );
-        assert!(g.contains("overlay=0:0:eof_action=pass"), "{g}");
+        assert!(g.contains("overlay='0':'0':eof_action=pass"), "{g}");
         // Output flags.
         let joined = args.join(" ");
         for needle in [
@@ -976,6 +1287,7 @@ mod tests {
                 audio(a.to_str().unwrap(), 0, 2),
                 audio(b.to_str().unwrap(), 2, 2),
             ],
+            text_overlays: Vec::new(),
             output_path: out.clone(),
         };
 
@@ -1051,6 +1363,7 @@ mod tests {
                 audio(a.to_str().unwrap(), 0, 2),
                 audio(b.to_str().unwrap(), 2, 2),
             ],
+            text_overlays: Vec::new(),
             output_path: out.clone(),
         };
 
@@ -1076,6 +1389,160 @@ mod tests {
         let drift = (info.duration_ticks - sec(4)).abs();
         assert!(drift <= sec(4) / 10, "duration drift {drift}: {info:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn grade_seg() -> ExportVideoSegment {
+        let mut seg = video("a.mp4", 0, 2);
+        seg.grade = Some(ColorGrade {
+            exposure: 0.5,
+            brightness: 1.2,
+            contrast: 1.1,
+            saturation: 0.6,
+            temperature: 0.5,
+        });
+        seg.transition_in = Some(ExportTransition {
+            kind: TransitionKind::Wipe,
+            direction: TransitionDirection::Left,
+            duration_ticks: sec(1),
+        });
+        seg
+    }
+
+    #[test]
+    fn graph_carries_grade_wipe_and_drawtext() {
+        let mut sp = spec();
+        sp.video_segments = vec![grade_seg(), video("b.mp4", 2, 2)];
+        sp.video_segments[1].transition_in = Some(ExportTransition {
+            kind: TransitionKind::Slide,
+            direction: TransitionDirection::Left,
+            duration_ticks: sec(1),
+        });
+        sp.text_overlays = vec![ExportTextOverlay {
+            text: "Hello: VICUT".to_string(),
+            font_file: PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
+            font_size_px: 24.0,
+            color_hex: "#ffffff".to_string(),
+            position_x: 0.5,
+            position_y: 0.88,
+            anchor_x: 0.5,
+            anchor_y: 1.0,
+            box_color: Some("#000000".to_string()),
+            box_padding_px: 10.0,
+            start_ticks: sec(1),
+            end_ticks: sec(3),
+        }];
+        let args = build_export_args(&sp, Path::new("out.mp4")).unwrap();
+        let g = graph_of(&args);
+        // Grade: exposure+brightness fold into eq brightness gain.
+        assert!(g.contains("eq=brightness=0.697"), "eq gain: {g}");
+        assert!(g.contains("contrast=1.1"), "{g}");
+        assert!(g.contains("saturation=0.6"), "{g}");
+        assert!(g.contains("colorbalance=rm=0.1:bm=-0.1"), "{g}");
+        // Wipe crops the incoming segment; slide moves its overlay.
+        assert!(g.contains("crop=w='iw*clip"), "wipe crop: {g}");
+        assert!(g.contains("[vseg1]overlay='main_w*(1-clip"), "slide: {g}");
+        // drawtext escapes ':' in the payload and windows the title.
+        assert!(
+            g.contains("drawtext=fontfile='C\\:/Windows/Fonts/segoeui.ttf'"),
+            "font path: {g}"
+        );
+        assert!(g.contains("text='Hello\\: VICUT'"), "escaped text: {g}");
+        assert!(g.contains("enable='between(t,1,3)'"), "window: {g}");
+        assert!(
+            g.contains("box=1:boxcolor=0x000000@0.75:boxborderw=10"),
+            "{g}"
+        );
+        assert!(g.contains("[vout]"), "{g}");
+    }
+
+    #[test]
+    fn invalid_text_overlay_is_rejected() {
+        let mut sp = spec();
+        sp.text_overlays = vec![ExportTextOverlay {
+            text: "  ".to_string(),
+            font_file: PathBuf::from("font.ttf"),
+            font_size_px: 24.0,
+            color_hex: "#ffffff".to_string(),
+            position_x: 0.5,
+            position_y: 0.5,
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            box_color: None,
+            box_padding_px: 0.0,
+            start_ticks: 0,
+            end_ticks: sec(1),
+        }];
+        assert!(build_export_args(&sp, Path::new("out.mp4")).is_err());
+    }
+
+    /// End-to-end: grade + wipe + slide + burned-in title export to a
+    /// valid timed MP4. Skipped without ffmpeg or a system font.
+    #[test]
+    fn export_with_grade_transition_and_text() {
+        let bins = match MediaBinaries::discover() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let font = PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf");
+        if !font.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vicut_export_m5_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mp4");
+        let b = dir.join("b.mp4");
+        gen_clip(&bins.ffmpeg, "red", 440, 2, "64x48", &a);
+        gen_clip(&bins.ffmpeg, "blue", 660, 2, "64x48", &b);
+
+        let mut first = video(a.to_str().unwrap(), 0, 2);
+        first.grade = Some(ColorGrade {
+            exposure: 0.3,
+            brightness: 1.1,
+            contrast: 1.05,
+            saturation: 1.2,
+            temperature: -0.4,
+        });
+        let mut second = video(b.to_str().unwrap(), 2, 2);
+        second.transition_in = Some(ExportTransition {
+            kind: TransitionKind::Slide,
+            direction: TransitionDirection::Left,
+            duration_ticks: sec(1),
+        });
+        let out = dir.join("m5.mp4");
+        let sp = ExportSpec {
+            total_duration_ticks: sec(4),
+            background_hex: "#000000".to_string(),
+            settings: settings(),
+            video_segments: vec![first, second],
+            audio_segments: vec![
+                audio(a.to_str().unwrap(), 0, 2),
+                audio(b.to_str().unwrap(), 2, 2),
+            ],
+            text_overlays: vec![ExportTextOverlay {
+                text: "VICUT Title".to_string(),
+                font_file: font,
+                font_size_px: 16.0,
+                color_hex: "#ffffff".to_string(),
+                position_x: 0.5,
+                position_y: 0.85,
+                anchor_x: 0.5,
+                anchor_y: 0.5,
+                box_color: Some("#111111".to_string()),
+                box_padding_px: 4.0,
+                start_ticks: 0,
+                end_ticks: sec(4),
+            }],
+            output_path: out.clone(),
+        };
+        let cancel = AtomicBool::new(false);
+        run_export(&bins, &sp, &cancel, |_| {}).expect("M5 export should succeed");
+        assert!(out.is_file(), "output mp4 missing");
+        let info = probe_media(&bins, &out).expect("probe M5 export");
+        assert!(info.has_video && info.has_audio, "{info:?}");
+        let drift = (info.duration_ticks - sec(4)).abs();
+        assert!(drift <= sec(4) / 10, "duration drift {drift}: {info:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

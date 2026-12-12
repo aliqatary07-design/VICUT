@@ -375,6 +375,11 @@ impl Render for TimelinePanel {
                         l: 1.0,
                         a: 0.7,
                     };
+                    // Amplitude follows clip volume (visual mirror of the
+                    // mix/export gain); the source window crop above comes
+                    // from `source_in` + `duration × speed`, so trims and
+                    // retimes reshape the strip without re-decoding peaks.
+                    let volume_scale = clip.volume.clamp(0.0, 2.0);
                     let bars: Vec<_> = (0..count)
                         .map(|i| {
                             let frac = (i as f64 + 0.5) / count as f64;
@@ -389,7 +394,7 @@ impl Render for TimelinePanel {
                             div()
                                 .flex_none()
                                 .w(px(2.0))
-                                .h(px((peak.clamp(0.0, 1.0) * 12.0).max(1.0)))
+                                .h(px((peak.clamp(0.0, 1.0) * volume_scale * 12.0).max(1.0)))
                                 .bg(bar_bg)
                         })
                         .collect();

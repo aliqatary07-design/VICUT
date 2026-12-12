@@ -58,13 +58,26 @@ pass; 4–6 are the remaining path to v1.0.
 - [x] Duplicate clip (slip/slide core ops exist; inspector wiring is
       Milestone 5 polish)
 
-## Milestone 5 — Creative Tools & Presets ⏳
+## Milestone 5 — Creative Tools & Presets ✅
 
-- [ ] Text/Title overlays rendered in preview & export
-- [ ] Transitions: fade/dissolve/wipe/slide in preview & export
-- [ ] Basic color/filter sliders (exposure, saturation, temperature)
-- [ ] Audio fades/volume polish, waveform accuracy
-- [ ] Aspect-ratio presets: 16:9 YouTube, 9:16 TikTok/Reels, 1:1
+- [x] Text/Title overlays rendered in preview & export (Browser Text tab
+      presets insert real text clips; Inspector edits size/color/9-point
+      position/box, content cycles starter copy — no free-text input yet;
+      preview paints native monitor overlays, export uses drawtext with
+      the Settings → Engine font)
+- [x] Transitions: fade/dissolve/wipe/slide in preview & export (Browser
+      Transitions tab applies at the nearest cut; Inspector duration
+      ±0.1s + remove; Zoom/Blur ride the crossfade without geometry)
+- [x] Basic color/filter sliders (exposure, saturation, temperature)
+      (Inspector Effects steppers with per-control Reset + Reset All and
+      Browser grade presets; one `ColorGrade` model drives the preview
+      pixel pass and the export `eq`/`colorbalance` chain identically)
+- [x] Audio fades/volume polish, waveform accuracy (Inspector Audio tab:
+      volume % + dB readout, fade steppers; timeline waveforms crop by
+      trimmed `source_in`/`duration×speed` and scale with clip volume)
+- [x] Aspect-ratio presets: 16:9 YouTube, 9:16 TikTok/Reels, 1:1
+      (Inspector → Project one-click canvas switch + Settings default
+      resolution incl. 1080×1080; preview framing and export follow)
 
 ## Milestone 6 — Export Engine & Release Packaging ⏳
 

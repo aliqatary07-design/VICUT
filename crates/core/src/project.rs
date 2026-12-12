@@ -10,11 +10,11 @@
 //! - Validation is explicit and returns [`ValidationError`] — no panics on
 //!   bad user input.
 
-use crate::captions::CaptionCue;
 use crate::advanced::{
     AdjustmentContent, CompoundContent, MotionTrack, MulticamContent, validate_adjustment,
     validate_compound, validate_multicam, validate_tracking,
 };
+use crate::captions::CaptionCue;
 use crate::effects::Effect;
 use crate::motion::{ClipTimeMap, ClipTransform, Keyframe};
 use crate::text::{CaptionStyle, TextStyle, validate_caption_style, validate_text_style};
@@ -450,7 +450,11 @@ impl SceneTracks {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Background {
     Color(String),
-    Gradient { from: String, to: String, angle: f32 },
+    Gradient {
+        from: String,
+        to: String,
+        angle: f32,
+    },
 }
 
 fn is_hex_color(s: &str) -> bool {
@@ -574,7 +578,9 @@ fn validate_clip_effects(clip: &Clip) -> Result<(), ValidationError> {
             return Err(ValidationError::InvalidEffect);
         }
         if !seen.insert(effect.id.as_str()) {
-            return Err(ValidationError::DuplicateId { id: effect.id.clone() });
+            return Err(ValidationError::DuplicateId {
+                id: effect.id.clone(),
+            });
         }
         if !crate::effects::validate_effect(effect) {
             return Err(ValidationError::InvalidEffect);
@@ -682,11 +688,7 @@ impl Project {
             width,
             height,
             fps,
-            tracks: SceneTracks::with_main(Track::new(
-                main_track_id,
-                TrackKind::Main,
-                "Main",
-            )),
+            tracks: SceneTracks::with_main(Track::new(main_track_id, TrackKind::Main, "Main")),
             captions: Vec::new(),
             caption_style: None,
             markers: Vec::new(),
@@ -726,9 +728,7 @@ impl Project {
                 Ok(())
             }
             TrackKind::Overlay => {
-                self.tracks
-                    .overlay
-                    .push(Track::new(id, kind, name));
+                self.tracks.overlay.push(Track::new(id, kind, name));
                 Ok(())
             }
             TrackKind::Audio => {
@@ -739,24 +739,23 @@ impl Project {
     }
 
     pub fn add_clip(&mut self, clip: Clip) -> Result<(), ValidationError> {
-        let track = self
-            .tracks
-            .find_track_mut(&clip.track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
+        let track = self.tracks.find_track_mut(&clip.track_id).ok_or_else(|| {
+            ValidationError::TrackNotFound {
                 track_id: clip.track_id.clone(),
-            })?;
+            }
+        })?;
         check_unlocked(track)?;
         track.add_clip(clip)
     }
 
     /// Remove a clip (locked lanes refuse).
     pub fn remove_clip(&mut self, track_id: &str, clip_id: &str) -> Result<(), ValidationError> {
-        let track = self
-            .tracks
-            .find_track_mut(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track_mut(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         track.remove_clip(clip_id).map(|_| ())
     }
@@ -791,17 +790,21 @@ impl Project {
     }
 
     /// Rename a lane (non-destructive; allowed on locked tracks).
-    pub fn rename_track(&mut self, track_id: &str, name: impl Into<String>) -> Result<(), ValidationError> {
+    pub fn rename_track(
+        &mut self,
+        track_id: &str,
+        name: impl Into<String>,
+    ) -> Result<(), ValidationError> {
         let name = name.into();
         if name.trim().is_empty() {
             return Err(ValidationError::EmptyTrackName);
         }
-        let track = self
-            .tracks
-            .find_track_mut(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track_mut(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         track.name = name;
         Ok(())
     }
@@ -826,12 +829,11 @@ impl Project {
         } else {
             &mut self.tracks.audio
         };
-        let index = list
-            .iter()
-            .position(|t| t.id == track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
+        let index = list.iter().position(|t| t.id == track_id).ok_or_else(|| {
+            ValidationError::TrackNotFound {
                 track_id: track_id.to_string(),
-            })?;
+            }
+        })?;
         let swap_with = index as i32 + direction;
         if swap_with < 0 || swap_with >= list.len() as i32 {
             return Ok(());
@@ -849,12 +851,12 @@ impl Project {
         visible: Option<bool>,
         solo: Option<bool>,
     ) -> Result<(), ValidationError> {
-        let track = self
-            .tracks
-            .find_track_mut(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track_mut(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         if let Some(muted) = muted {
             track.muted = muted;
         }
@@ -940,18 +942,17 @@ impl Project {
         to_track_id: &str,
         new_start: Option<MediaTime>,
     ) -> Result<(), ValidationError> {
-        let from = self
-            .tracks
-            .find_track(from_track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
+        let from = self.tracks.find_track(from_track_id).ok_or_else(|| {
+            ValidationError::TrackNotFound {
                 track_id: from_track_id.to_string(),
-            })?;
-        let to = self
-            .tracks
-            .find_track(to_track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: to_track_id.to_string(),
-            })?;
+            }
+        })?;
+        let to =
+            self.tracks
+                .find_track(to_track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: to_track_id.to_string(),
+                })?;
         if !are_kinds_compatible(from.kind, to.kind) {
             return Err(ValidationError::IncompatibleTrack {
                 from: from.kind,
@@ -981,19 +982,17 @@ impl Project {
         // Validate against the destination lane before mutating.
         clip.validate_new(&to.clips, None)?;
 
-        let from_track = self
-            .tracks
-            .find_track_mut(from_track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
+        let from_track = self.tracks.find_track_mut(from_track_id).ok_or_else(|| {
+            ValidationError::TrackNotFound {
                 track_id: from_track_id.to_string(),
-            })?;
+            }
+        })?;
         from_track.remove_clip(clip_id)?;
-        let to_track = self
-            .tracks
-            .find_track_mut(to_track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
+        let to_track = self.tracks.find_track_mut(to_track_id).ok_or_else(|| {
+            ValidationError::TrackNotFound {
                 track_id: to_track_id.to_string(),
-            })?;
+            }
+        })?;
         to_track.add_clip(clip)
     }
 
@@ -1002,12 +1001,12 @@ impl Project {
         track_id: &str,
         clip_id: &str,
     ) -> Result<(Clip, crate::time::MediaTime, crate::time::MediaTime), ValidationError> {
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         let clip = track
             .clips
             .iter()
@@ -1021,12 +1020,12 @@ impl Project {
     }
 
     fn apply_updated(&mut self, track_id: &str, updated: Clip) -> Result<(), ValidationError> {
-        let track = self
-            .tracks
-            .find_track_mut(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track_mut(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         track.update_clip(updated)
     }
@@ -1109,12 +1108,12 @@ impl Project {
             return Err(ValidationError::NonPositiveDuration);
         }
         let second_id = second_id.into();
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         if track.clips.iter().any(|c| c.id == second_id) {
             return Err(ValidationError::DuplicateId { id: second_id });
         }
@@ -1129,8 +1128,7 @@ impl Project {
                 let child_end = child_start + child.duration.as_ticks();
                 if child_start < delta && child_end > delta {
                     return Err(ValidationError::InvalidCompound {
-                        reason: "cannot split a compound clip through a child clip"
-                            .to_string(),
+                        reason: "cannot split a compound clip through a child clip".to_string(),
                     });
                 }
             }
@@ -1158,13 +1156,25 @@ impl Project {
         for k in &mut second.keyframes {
             k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
         }
-        first.time_map.speed_keys.retain(|k| k.time.as_ticks() <= delta);
-        second.time_map.speed_keys.retain(|k| k.time.as_ticks() >= delta);
+        first
+            .time_map
+            .speed_keys
+            .retain(|k| k.time.as_ticks() <= delta);
+        second
+            .time_map
+            .speed_keys
+            .retain(|k| k.time.as_ticks() >= delta);
         for k in &mut second.time_map.speed_keys {
             k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
         }
-        first.time_map.remap_keys.retain(|k| k.time.as_ticks() <= delta);
-        second.time_map.remap_keys.retain(|k| k.time.as_ticks() >= delta);
+        first
+            .time_map
+            .remap_keys
+            .retain(|k| k.time.as_ticks() <= delta);
+        second
+            .time_map
+            .remap_keys
+            .retain(|k| k.time.as_ticks() >= delta);
         for k in &mut second.time_map.remap_keys {
             k.time = MediaTime::from_ticks(k.time.as_ticks() - delta);
         }
@@ -1184,24 +1194,30 @@ impl Project {
             }
         }
         if let Some(compound) = &mut first.compound {
-            compound.clips.retain(|c| {
-                c.start.as_ticks() + c.duration.as_ticks() <= delta
-            });
+            compound
+                .clips
+                .retain(|c| c.start.as_ticks() + c.duration.as_ticks() <= delta);
         }
 
         // Validate BOTH halves (via a whole-lane rewrite, which assigns
         // only on success) BEFORE mutating the track — a rejected second
         // half can no longer truncate and lose the first clip's tail.
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         let mut next: Vec<Clip> = track
             .clips
             .iter()
-            .map(|c| if c.id == clip_id { first.clone() } else { c.clone() })
+            .map(|c| {
+                if c.id == clip_id {
+                    first.clone()
+                } else {
+                    c.clone()
+                }
+            })
             .collect();
         next.push(second);
         self.replace_lane_clips(track_id, next)
@@ -1209,14 +1225,18 @@ impl Project {
 
     /// Whole-lane rewrite with full validation (Mission 10 batch ops).
     /// Locked lanes refuse; overlaps/duplicates/bad fields are rejected.
-    fn replace_lane_clips(&mut self, track_id: &str, clips: Vec<Clip>) -> Result<(), ValidationError> {
+    fn replace_lane_clips(
+        &mut self,
+        track_id: &str,
+        clips: Vec<Clip>,
+    ) -> Result<(), ValidationError> {
         use std::collections::HashSet;
-        let track = self
-            .tracks
-            .find_track_mut(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track_mut(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         let mut ids: HashSet<&str> = HashSet::new();
         for clip in &clips {
@@ -1225,7 +1245,9 @@ impl Project {
                 return Err(ValidationError::InvalidTrack);
             }
             if !ids.insert(clip.id.as_str()) {
-                return Err(ValidationError::DuplicateId { id: clip.id.clone() });
+                return Err(ValidationError::DuplicateId {
+                    id: clip.id.clone(),
+                });
             }
         }
         let mut sorted = clips;
@@ -1246,21 +1268,22 @@ impl Project {
     /// earlier by its duration, closing the gap.
     pub fn ripple_delete(&mut self, track_id: &str, clip_id: &str) -> Result<(), ValidationError> {
         {
-            let track = self.tracks.find_track(track_id).ok_or_else(|| {
-                ValidationError::TrackNotFound {
-                    track_id: track_id.to_string(),
-                }
-            })?;
+            let track =
+                self.tracks
+                    .find_track(track_id)
+                    .ok_or_else(|| ValidationError::TrackNotFound {
+                        track_id: track_id.to_string(),
+                    })?;
             check_unlocked(track)?;
         }
         let (clip, _, end) = self.clip_mut(track_id, clip_id)?;
         let duration = clip.duration.as_ticks();
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         let rest: Vec<Clip> = track
             .clips
             .iter()
@@ -1287,11 +1310,12 @@ impl Project {
         new_end: MediaTime,
     ) -> Result<(), ValidationError> {
         {
-            let track = self.tracks.find_track(track_id).ok_or_else(|| {
-                ValidationError::TrackNotFound {
-                    track_id: track_id.to_string(),
-                }
-            })?;
+            let track =
+                self.tracks
+                    .find_track(track_id)
+                    .ok_or_else(|| ValidationError::TrackNotFound {
+                        track_id: track_id.to_string(),
+                    })?;
             check_unlocked(track)?;
         }
         let (_, s, e) = self.clip_mut(track_id, clip_id)?;
@@ -1302,12 +1326,12 @@ impl Project {
             return Ok(());
         }
         let delta = new_end.as_ticks() - e.as_ticks();
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         let next: Vec<Clip> = track
             .clips
             .iter()
@@ -1337,11 +1361,12 @@ impl Project {
         new_start: MediaTime,
     ) -> Result<(), ValidationError> {
         {
-            let track = self.tracks.find_track(track_id).ok_or_else(|| {
-                ValidationError::TrackNotFound {
-                    track_id: track_id.to_string(),
-                }
-            })?;
+            let track =
+                self.tracks
+                    .find_track(track_id)
+                    .ok_or_else(|| ValidationError::TrackNotFound {
+                        track_id: track_id.to_string(),
+                    })?;
             check_unlocked(track)?;
         }
         let (clip, s, e) = self.clip_mut(track_id, clip_id)?;
@@ -1356,12 +1381,12 @@ impl Project {
         if source_in < 0 {
             return Err(ValidationError::InvalidSourceIn);
         }
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         let next: Vec<Clip> = track
             .clips
             .iter()
@@ -1390,12 +1415,12 @@ impl Project {
         left_clip_id: &str,
         new_boundary: MediaTime,
     ) -> Result<(), ValidationError> {
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         let left = track
             .clips
@@ -1408,7 +1433,9 @@ impl Project {
         let mut right: Option<Clip> = None;
         for c in &track.clips {
             if c.start.as_ticks() >= left.end().as_ticks()
-                && right.as_ref().map_or(true, |r: &Clip| c.start.as_ticks() < r.start.as_ticks())
+                && right
+                    .as_ref()
+                    .map_or(true, |r: &Clip| c.start.as_ticks() < r.start.as_ticks())
             {
                 right = Some(c.clone());
             }
@@ -1438,7 +1465,8 @@ impl Project {
             .map(|c| {
                 let mut c = c.clone();
                 if c.id == left.id {
-                    c.duration = MediaTime::from_ticks(new_boundary.as_ticks() - c.start.as_ticks());
+                    c.duration =
+                        MediaTime::from_ticks(new_boundary.as_ticks() - c.start.as_ticks());
                 } else if c.id == right.id {
                     c.start = new_boundary;
                     c.duration =
@@ -1469,11 +1497,12 @@ impl Project {
             return Ok(());
         }
         {
-            let track = self.tracks.find_track(track_id).ok_or_else(|| {
-                ValidationError::TrackNotFound {
-                    track_id: track_id.to_string(),
-                }
-            })?;
+            let track =
+                self.tracks
+                    .find_track(track_id)
+                    .ok_or_else(|| ValidationError::TrackNotFound {
+                        track_id: track_id.to_string(),
+                    })?;
             check_unlocked(track)?;
         }
         let (clip, _, _) = self.clip_mut(track_id, clip_id)?;
@@ -1497,12 +1526,12 @@ impl Project {
         if delta_ticks == 0 {
             return Ok(());
         }
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         let clip = track
             .clips
@@ -1596,12 +1625,12 @@ impl Project {
         if self.transitions.iter().any(|t| t.id == id) {
             return Err(ValidationError::DuplicateId { id });
         }
-        let track = self
-            .tracks
-            .find_track(track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound {
-                track_id: track_id.to_string(),
-            })?;
+        let track =
+            self.tracks
+                .find_track(track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
         check_unlocked(track)?;
         if track.kind == TrackKind::Audio {
             return Err(ValidationError::InvalidTransition);
@@ -1646,10 +1675,12 @@ impl Project {
             .position(|t| t.id == transition_id)
             .ok_or(ValidationError::InvalidTransition)?;
         let track_id = self.transitions[idx].track_id.clone();
-        let track = self
-            .tracks
-            .find_track(&track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound { track_id: track_id.clone() })?;
+        let track =
+            self.tracks
+                .find_track(&track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.clone(),
+                })?;
         check_unlocked(track)?;
         self.transitions.remove(idx);
         Ok(())
@@ -1673,10 +1704,12 @@ impl Project {
             .position(|t| t.id == transition_id)
             .ok_or(ValidationError::InvalidTransition)?;
         let track_id = self.transitions[idx].track_id.clone();
-        let track = self
-            .tracks
-            .find_track(&track_id)
-            .ok_or_else(|| ValidationError::TrackNotFound { track_id: track_id.clone() })?;
+        let track =
+            self.tracks
+                .find_track(&track_id)
+                .ok_or_else(|| ValidationError::TrackNotFound {
+                    track_id: track_id.clone(),
+                })?;
         check_unlocked(track)?;
         let mut next = self.transitions[idx].clone();
         if let Some(d) = duration {
@@ -1719,10 +1752,7 @@ impl Project {
     /// Returns the first problem, or `Ok` when the doc is clean.
     /// Asset-registry checks are TS-only; `asset_id` shape is checked here.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_all()
-            .into_iter()
-            .next()
-            .map_or(Ok(()), Err)
+        self.validate_all().into_iter().next().map_or(Ok(()), Err)
     }
 
     /// All problems, in deterministic order (tracks, then clips, captions…).
@@ -1757,7 +1787,9 @@ impl Project {
             if track.id.trim().is_empty() {
                 out.push(ValidationError::InvalidTrack);
             } else if !track_ids.insert(track.id.as_str()) {
-                out.push(ValidationError::DuplicateId { id: track.id.clone() });
+                out.push(ValidationError::DuplicateId {
+                    id: track.id.clone(),
+                });
             }
             if track.kind != *expected {
                 out.push(ValidationError::InvalidTrack);
@@ -1777,7 +1809,9 @@ impl Project {
                 if clip.id.trim().is_empty() {
                     out.push(ValidationError::InvalidClipName);
                 } else if !clip_ids.insert(clip.id.as_str()) {
-                    out.push(ValidationError::DuplicateId { id: clip.id.clone() });
+                    out.push(ValidationError::DuplicateId {
+                        id: clip.id.clone(),
+                    });
                 }
                 if let Err(e) = clip.validate_fields() {
                     // Overlap is reported by the scan below; fields here.
@@ -1835,7 +1869,9 @@ impl Project {
                 if marker.id.trim().is_empty() {
                     out.push(ValidationError::InvalidMarker);
                 } else if !marker_ids.insert(marker.id.as_str()) {
-                    out.push(ValidationError::DuplicateId { id: marker.id.clone() });
+                    out.push(ValidationError::DuplicateId {
+                        id: marker.id.clone(),
+                    });
                 }
                 if validate_marker(marker).is_err() {
                     out.push(ValidationError::InvalidMarker);
@@ -1864,9 +1900,7 @@ impl Project {
                 } else if !transition_ids.insert(t.id.as_str()) {
                     out.push(ValidationError::DuplicateId { id: t.id.clone() });
                 }
-                if t.track_id.trim().is_empty()
-                    || t.at.as_ticks() < 0
-                    || t.duration.as_ticks() <= 0
+                if t.track_id.trim().is_empty() || t.at.as_ticks() < 0 || t.duration.as_ticks() <= 0
                 {
                     out.push(ValidationError::InvalidTransition);
                 }
@@ -1942,10 +1976,7 @@ mod tests {
         assert_eq!(p.tracks.main.clips[0].id, "c1");
 
         let err = p.add_clip(clip("c3", "main", 2_000, 4_000)).unwrap_err();
-        assert!(matches!(
-            err,
-            ValidationError::OverlapsExistingClip { .. }
-        ));
+        assert!(matches!(err, ValidationError::OverlapsExistingClip { .. }));
     }
 
     #[test]
@@ -1960,7 +1991,10 @@ mod tests {
         assert_eq!(p.add_clip(bad).unwrap_err(), ValidationError::InvalidSpeed);
         let mut bad_fade = clip("f", "main", 0, 4_000);
         bad_fade.fade_in = MediaTime::from_ticks(-1);
-        assert_eq!(p.add_clip(bad_fade).unwrap_err(), ValidationError::InvalidFade);
+        assert_eq!(
+            p.add_clip(bad_fade).unwrap_err(),
+            ValidationError::InvalidFade
+        );
     }
 
     #[test]
@@ -1995,18 +2029,13 @@ mod tests {
         let mut p = test_project();
         p.add_clip(clip("a", "main", 0, 4_000)).unwrap();
         p.add_clip(clip("b", "main", 8_000, 4_000)).unwrap();
-        p.move_clip("main", "b", MediaTime::from_ticks(4_000)).unwrap();
-        assert_eq!(
-            p.tracks.main.clips[1].start,
-            MediaTime::from_ticks(4_000)
-        );
+        p.move_clip("main", "b", MediaTime::from_ticks(4_000))
+            .unwrap();
+        assert_eq!(p.tracks.main.clips[1].start, MediaTime::from_ticks(4_000));
         let err = p
             .move_clip("main", "b", MediaTime::from_ticks(2_000))
             .unwrap_err();
-        assert!(matches!(
-            err,
-            ValidationError::OverlapsExistingClip { .. }
-        ));
+        assert!(matches!(err, ValidationError::OverlapsExistingClip { .. }));
     }
 
     #[test]
@@ -2033,11 +2062,11 @@ mod tests {
         p.split_clip("main", "a", MediaTime::from_ticks(3_000), "b")
             .unwrap();
         assert_eq!(p.tracks.main.clips.len(), 2);
-        let (first, second) = (
-            &p.tracks.main.clips[0],
-            &p.tracks.main.clips[1],
+        let (first, second) = (&p.tracks.main.clips[0], &p.tracks.main.clips[1]);
+        assert_eq!(
+            (first.start.as_ticks(), first.duration.as_ticks()),
+            (0, 3_000)
         );
-        assert_eq!((first.start.as_ticks(), first.duration.as_ticks()), (0, 3_000));
         assert_eq!(
             (second.start.as_ticks(), second.duration.as_ticks()),
             (3_000, 5_000)
@@ -2091,8 +2120,22 @@ mod tests {
         p.split_clip("main", "a", MediaTime::from_ticks(3_000), "b")
             .unwrap();
         let (first, second) = (&p.tracks.main.clips[0], &p.tracks.main.clips[1]);
-        assert_eq!(first.keyframes.iter().map(|k| k.time.as_ticks()).collect::<Vec<_>>(), vec![1_000]);
-        assert_eq!(second.keyframes.iter().map(|k| k.time.as_ticks()).collect::<Vec<_>>(), vec![4_000]);
+        assert_eq!(
+            first
+                .keyframes
+                .iter()
+                .map(|k| k.time.as_ticks())
+                .collect::<Vec<_>>(),
+            vec![1_000]
+        );
+        assert_eq!(
+            second
+                .keyframes
+                .iter()
+                .map(|k| k.time.as_ticks())
+                .collect::<Vec<_>>(),
+            vec![4_000]
+        );
         assert_eq!(second.time_map.speed_keys[0].time.as_ticks(), 4_000);
         assert_eq!(p.validate(), Ok(()));
     }
@@ -2101,7 +2144,8 @@ mod tests {
     fn failed_split_leaves_original_clip_untouched() {
         let mut p = test_project();
         p.add_clip(clip("a", "main", 0, 8_000)).unwrap();
-        p.set_track_flags("main", None, Some(true), None, None).unwrap();
+        p.set_track_flags("main", None, Some(true), None, None)
+            .unwrap();
         let err = p
             .split_clip("main", "a", MediaTime::from_ticks(3_000), "b")
             .unwrap_err();
@@ -2126,13 +2170,8 @@ mod tests {
         let mut p = test_project();
         p.add_track("au1", TrackKind::Audio, "Audio").unwrap();
         p.add_clip(clip("a", "main", 0, 4_000)).unwrap();
-        let err = p
-            .move_clip_to_track("main", "a", "au1", None)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            ValidationError::IncompatibleTrack { .. }
-        ));
+        let err = p.move_clip_to_track("main", "a", "au1", None).unwrap_err();
+        assert!(matches!(err, ValidationError::IncompatibleTrack { .. }));
         // Source lane untouched on failure.
         assert_eq!(p.tracks.main.clips.len(), 1);
     }
@@ -2149,14 +2188,20 @@ mod tests {
         let mut c = clip("a", "main", 0, 4_000);
         c.name = "  ".to_string();
         bad.tracks.main.clips.push(c);
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidClipName);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidClipName
+        );
 
         // Bad source_in.
         let mut bad = test_project();
         let mut c = clip("a", "main", 0, 4_000);
         c.source_in = MediaTime::from_ticks(-1);
         bad.tracks.main.clips.push(c);
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidSourceIn);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidSourceIn
+        );
 
         // Duplicate clip ids across lanes.
         let mut bad = test_project();
@@ -2188,7 +2233,10 @@ mod tests {
             easing: crate::motion::Easing::Linear,
         });
         bad.tracks.main.clips.push(c);
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidKeyframe);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidKeyframe
+        );
 
         // Bad effect amount.
         let mut bad = test_project();
@@ -2206,40 +2254,52 @@ mod tests {
 
         // Bad caption range.
         let mut bad = test_project();
-        bad.captions.push(
-            crate::captions::CaptionCue {
-                id: "c".to_string(),
-                start: MediaTime::from_ticks(10),
-                end: MediaTime::from_ticks(5),
-                text: "x".to_string(),
-            },
-        );
+        bad.captions.push(crate::captions::CaptionCue {
+            id: "c".to_string(),
+            start: MediaTime::from_ticks(10),
+            end: MediaTime::from_ticks(5),
+            text: "x".to_string(),
+        });
         assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidCaption);
 
         // Bad background.
         let mut bad = test_project();
         bad.background = Some(Background::Color("red".to_string()));
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidBackground);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidBackground
+        );
 
         // Bad fps / canvas / project id.
         let mut bad = test_project();
         // NOTE: FrameRate::new(0,0) falls back to 30fps by design, so force
         // a raw zero struct to exercise the validator.
-        bad.fps = FrameRate { numerator: 0, denominator: 1 };
+        bad.fps = FrameRate {
+            numerator: 0,
+            denominator: 1,
+        };
         assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidFps);
 
         let mut bad = test_project();
         bad.width = 0;
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidCanvasSize);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidCanvasSize
+        );
 
         let mut bad = test_project();
         bad.id = "  ".to_string();
-        assert_eq!(bad.validate().unwrap_err(), ValidationError::InvalidProjectId);
+        assert_eq!(
+            bad.validate().unwrap_err(),
+            ValidationError::InvalidProjectId
+        );
 
         // Duplicate track ids.
         let mut bad = test_project();
         bad.add_track("ov1", TrackKind::Overlay, "Ov").unwrap();
-        bad.tracks.audio.push(Track::new("ov1", TrackKind::Audio, "Au"));
+        bad.tracks
+            .audio
+            .push(Track::new("ov1", TrackKind::Audio, "Au"));
         assert!(matches!(
             bad.validate().unwrap_err(),
             ValidationError::DuplicateId { .. }
@@ -2270,21 +2330,25 @@ mod tests {
     fn locked_tracks_reject_clip_mutations() {
         let mut p = test_project();
         p.add_clip(clip("a", "main", 0, 4_000)).unwrap();
-        p.set_track_flags("main", None, Some(true), None, None).unwrap();
+        p.set_track_flags("main", None, Some(true), None, None)
+            .unwrap();
         assert!(matches!(
             p.add_clip(clip("b", "main", 8_000, 4_000)).unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
         assert!(matches!(
-            p.move_clip("main", "a", MediaTime::from_ticks(8_000)).unwrap_err(),
+            p.move_clip("main", "a", MediaTime::from_ticks(8_000))
+                .unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
         assert!(matches!(
-            p.trim_clip_end("main", "a", MediaTime::from_ticks(2_000)).unwrap_err(),
+            p.trim_clip_end("main", "a", MediaTime::from_ticks(2_000))
+                .unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
         assert!(matches!(
-            p.split_clip("main", "a", MediaTime::from_ticks(2_000), "b").unwrap_err(),
+            p.split_clip("main", "a", MediaTime::from_ticks(2_000), "b")
+                .unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
         assert!(matches!(
@@ -2294,8 +2358,10 @@ mod tests {
         // The failed mutations left the lane untouched.
         assert_eq!(p.tracks.main.clips.len(), 1);
         // Unlocking restores editing.
-        p.set_track_flags("main", None, Some(false), None, None).unwrap();
-        p.move_clip("main", "a", MediaTime::from_ticks(8_000)).unwrap();
+        p.set_track_flags("main", None, Some(false), None, None)
+            .unwrap();
+        p.move_clip("main", "a", MediaTime::from_ticks(8_000))
+            .unwrap();
     }
 
     #[test]
@@ -2312,7 +2378,8 @@ mod tests {
         p.move_track("ov1", 1).unwrap();
         assert_eq!(p.tracks.overlay[0].id, "ov2");
         assert_eq!(p.tracks.overlay[1].id, "ov1");
-        p.set_track_flags("ov1", Some(true), Some(true), Some(false), Some(true)).unwrap();
+        p.set_track_flags("ov1", Some(true), Some(true), Some(false), Some(true))
+            .unwrap();
         let ov1 = &p.tracks.overlay[1];
         assert!(ov1.muted && ov1.locked && !ov1.visible && ov1.solo);
         assert_eq!(
@@ -2326,7 +2393,8 @@ mod tests {
             p.remove_track("ov1").unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
-        p.set_track_flags("ov1", None, Some(false), None, None).unwrap();
+        p.set_track_flags("ov1", None, Some(false), None, None)
+            .unwrap();
         p.remove_track("ov1").unwrap();
         assert!(p.tracks.overlay.is_empty());
     }
@@ -2335,23 +2403,28 @@ mod tests {
     fn validate_accepts_track_flag_states() {
         let mut p = test_project();
         p.add_track("au1", TrackKind::Audio, "Audio").unwrap();
-        p.set_track_flags("au1", Some(true), None, None, Some(true)).unwrap();
+        p.set_track_flags("au1", Some(true), None, None, Some(true))
+            .unwrap();
         assert_eq!(p.validate(), Ok(()));
     }
 
     #[test]
     fn marker_crud_and_validation() {
         let mut p = test_project();
-        p.add_marker("m1", MediaTime::from_ticks(4_000), Some("Intro")).unwrap();
-        p.add_marker("m2", MediaTime::from_ticks(8_000), None::<String>).unwrap();
+        p.add_marker("m1", MediaTime::from_ticks(4_000), Some("Intro"))
+            .unwrap();
+        p.add_marker("m2", MediaTime::from_ticks(8_000), None::<String>)
+            .unwrap();
         assert_eq!(p.markers[1].name, "Marker 2");
         assert_eq!(p.validate(), Ok(()));
         assert!(matches!(
-            p.add_marker("m1", MediaTime::ZERO, None::<String>).unwrap_err(),
+            p.add_marker("m1", MediaTime::ZERO, None::<String>)
+                .unwrap_err(),
             ValidationError::DuplicateId { .. }
         ));
         assert_eq!(
-            p.add_marker("m3", MediaTime::from_ticks(-1), None::<String>).unwrap_err(),
+            p.add_marker("m3", MediaTime::from_ticks(-1), None::<String>)
+                .unwrap_err(),
             ValidationError::InvalidMarker
         );
         p.rename_marker("m1", "Start").unwrap();
@@ -2386,7 +2459,13 @@ mod tests {
     fn ripple_delete_closes_the_gap() {
         let mut p = ripple_lane();
         p.ripple_delete("main", "a").unwrap();
-        let starts: Vec<i64> = p.tracks.main.clips.iter().map(|c| c.start.as_ticks()).collect();
+        let starts: Vec<i64> = p
+            .tracks
+            .main
+            .clips
+            .iter()
+            .map(|c| c.start.as_ticks())
+            .collect();
         assert_eq!(starts, vec![4_000, 12_000]);
         // Boundary: deleting the last clip shifts nothing.
         p.ripple_delete("main", "c").unwrap();
@@ -2398,23 +2477,45 @@ mod tests {
     fn ripple_trims_shift_downstream() {
         let mut p = ripple_lane();
         // Extend b's end to 14_000: c shifts right by 2_000.
-        p.ripple_trim_end("main", "b", MediaTime::from_ticks(14_000)).unwrap();
-        let starts: Vec<i64> = p.tracks.main.clips.iter().map(|c| c.start.as_ticks()).collect();
+        p.ripple_trim_end("main", "b", MediaTime::from_ticks(14_000))
+            .unwrap();
+        let starts: Vec<i64> = p
+            .tracks
+            .main
+            .clips
+            .iter()
+            .map(|c| c.start.as_ticks())
+            .collect();
         assert_eq!(starts, vec![0, 8_000, 18_000]);
         assert_eq!(p.tracks.main.clips[1].duration.as_ticks(), 6_000);
         // Shorten a's head to 2_000: timeline start stays, source shifts,
         // downstream pulls left.
-        p.ripple_trim_start("main", "a", MediaTime::from_ticks(2_000)).unwrap();
+        p.ripple_trim_start("main", "a", MediaTime::from_ticks(2_000))
+            .unwrap();
         let a = &p.tracks.main.clips[0];
-        assert_eq!((a.start.as_ticks(), a.duration.as_ticks(), a.source_in.as_ticks()), (0, 2_000, 2_000));
-        let starts: Vec<i64> = p.tracks.main.clips.iter().map(|c| c.start.as_ticks()).collect();
+        assert_eq!(
+            (
+                a.start.as_ticks(),
+                a.duration.as_ticks(),
+                a.source_in.as_ticks()
+            ),
+            (0, 2_000, 2_000)
+        );
+        let starts: Vec<i64> = p
+            .tracks
+            .main
+            .clips
+            .iter()
+            .map(|c| c.start.as_ticks())
+            .collect();
         // Uniform ripple: every downstream clip pulls left by exactly the
         // 2_000 trim delta (b 8_000→6_000, c 18_000→16_000).
         assert_eq!(starts, vec![0, 6_000, 16_000]);
         assert_eq!(p.validate(), Ok(()));
         // Zero-duration trims are rejected.
         assert_eq!(
-            p.ripple_trim_end("main", "b", MediaTime::from_ticks(6_000)).unwrap_err(),
+            p.ripple_trim_end("main", "b", MediaTime::from_ticks(6_000))
+                .unwrap_err(),
             ValidationError::NonPositiveDuration
         );
     }
@@ -2425,7 +2526,8 @@ mod tests {
         // Give b source headroom first: leftward rolls consume right source.
         p.slip_clip("main", "b", 4_000).unwrap();
         // a is [0,4000), b starts at 8000: roll the boundary to 6000.
-        p.roll_edit("main", "a", MediaTime::from_ticks(6_000)).unwrap();
+        p.roll_edit("main", "a", MediaTime::from_ticks(6_000))
+            .unwrap();
         let (a, b) = (&p.tracks.main.clips[0], &p.tracks.main.clips[1]);
         assert_eq!((a.start.as_ticks(), a.duration.as_ticks()), (0, 6_000));
         assert_eq!((b.start.as_ticks(), b.duration.as_ticks()), (6_000, 6_000));
@@ -2435,16 +2537,19 @@ mod tests {
         assert_eq!(p.validate(), Ok(()));
         // Collapsing either side is rejected.
         assert_eq!(
-            p.roll_edit("main", "a", MediaTime::from_ticks(0)).unwrap_err(),
+            p.roll_edit("main", "a", MediaTime::from_ticks(0))
+                .unwrap_err(),
             ValidationError::NonPositiveDuration
         );
         assert_eq!(
-            p.roll_edit("main", "a", MediaTime::from_ticks(12_000)).unwrap_err(),
+            p.roll_edit("main", "a", MediaTime::from_ticks(12_000))
+                .unwrap_err(),
             ValidationError::NonPositiveDuration
         );
         // No following clip: clear error, nothing applied.
         assert!(matches!(
-            p.roll_edit("main", "c", MediaTime::from_ticks(18_000)).unwrap_err(),
+            p.roll_edit("main", "c", MediaTime::from_ticks(18_000))
+                .unwrap_err(),
             ValidationError::ClipNotFound { .. }
         ));
     }
@@ -2478,8 +2583,22 @@ mod tests {
             &p.tracks.main.clips[2],
         );
         assert_eq!((a.start.as_ticks(), a.duration.as_ticks()), (0, 5_000));
-        assert_eq!((b.start.as_ticks(), b.duration.as_ticks(), b.source_in.as_ticks()), (5_000, 4_000, 1_000));
-        assert_eq!((c.start.as_ticks(), c.duration.as_ticks(), c.source_in.as_ticks()), (9_000, 3_000, 1_000));
+        assert_eq!(
+            (
+                b.start.as_ticks(),
+                b.duration.as_ticks(),
+                b.source_in.as_ticks()
+            ),
+            (5_000, 4_000, 1_000)
+        );
+        assert_eq!(
+            (
+                c.start.as_ticks(),
+                c.duration.as_ticks(),
+                c.source_in.as_ticks()
+            ),
+            (9_000, 3_000, 1_000)
+        );
         assert_eq!(p.validate(), Ok(()));
         // Gaps make compensation ambiguous: rejected.
         let mut gapped = ripple_lane();
@@ -2497,7 +2616,8 @@ mod tests {
     #[test]
     fn advanced_ops_respect_locks() {
         let mut p = ripple_lane();
-        p.set_track_flags("main", None, Some(true), None, None).unwrap();
+        p.set_track_flags("main", None, Some(true), None, None)
+            .unwrap();
         assert!(matches!(
             p.ripple_delete("main", "a").unwrap_err(),
             ValidationError::TrackLocked { .. }
@@ -2507,7 +2627,8 @@ mod tests {
             ValidationError::TrackLocked { .. }
         ));
         assert!(matches!(
-            p.roll_edit("main", "a", MediaTime::from_ticks(2_000)).unwrap_err(),
+            p.roll_edit("main", "a", MediaTime::from_ticks(2_000))
+                .unwrap_err(),
             ValidationError::TrackLocked { .. }
         ));
     }

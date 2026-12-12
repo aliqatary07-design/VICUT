@@ -123,7 +123,7 @@ impl Render for Shell {
                         |e| {
                             let next = cycle_string(
                                 &e.settings.default_resolution,
-                                &["1080p", "720p", "1080x1920"],
+                                &["1080p", "720p", "1080x1920", "1080x1080"],
                             );
                             e.settings.default_resolution = next;
                         },
@@ -195,6 +195,7 @@ impl Render for Shell {
             2 => {
                 let test_editor = self.editor.clone();
                 let clear_editor = self.editor.clone();
+                let font_editor = self.editor.clone();
                 let download_editor = self.editor.clone();
                 settings_body = settings_body
                     .child(Label::new(editor.ffmpeg_status.clone()).muted())
@@ -237,6 +238,44 @@ impl Render for Shell {
                                             cx.notify();
                                         });
                                     }),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "Text font: {}",
+                            if settings.text_font_path.trim().is_empty() {
+                                vicut_media::default_font_path()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| "(none found)".to_string())
+                            } else {
+                                settings.text_font_path.clone()
+                            }
+                        ))
+                        .muted(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("settings-font-clear", "Clear font override")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(move |_, _, cx| {
+                                        font_editor.update(cx, |e, cx| {
+                                            e.settings.text_font_path.clear();
+                                            e.apply_settings(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Label::new(
+                                    "Used by drawtext export for text clips; set text_font_path in settings.json to override.",
+                                )
+                                .muted(),
                             ),
                     )
                     .child(

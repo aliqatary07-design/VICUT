@@ -19,6 +19,38 @@ pub struct CompositeLayer<'a> {
     pub frame: &'a DecodedFrame,
     pub opacity: f32,
     pub z_index: i32,
+    /// Fractional source crop `(x, y, w, h)` — animated wipes reveal only
+    /// this window of the fitted frame (values outside are transparent).
+    pub reveal: Option<[f32; 4]>,
+    /// Canvas-fraction translation `(dx, dy)` — slide/zoom transitions.
+    pub offset: [f32; 2],
+}
+
+impl<'a> CompositeLayer<'a> {
+    #[must_use]
+    pub fn new(frame: &'a DecodedFrame, opacity: f32, z_index: i32) -> Self {
+        Self {
+            frame,
+            opacity,
+            z_index,
+            reveal: None,
+            offset: [0.0, 0.0],
+        }
+    }
+
+    /// Restrict painting to a fractional source window (wipe reveal).
+    #[must_use]
+    pub fn with_reveal(mut self, rect: [f32; 4]) -> Self {
+        self.reveal = Some(rect);
+        self
+    }
+
+    /// Translate the fitted layer by canvas-fraction offsets (slide).
+    #[must_use]
+    pub fn with_offset(mut self, dx: f32, dy: f32) -> Self {
+        self.offset = [dx, dy];
+        self
+    }
 }
 
 fn invalid(reason: impl Into<String>) -> MediaError {
@@ -75,7 +107,15 @@ pub fn composite_layers(
             continue;
         }
         let opacity = layer.opacity.clamp(0.0, 1.0);
-        blend_layer(&mut out, canvas_w, canvas_h, layer.frame, opacity)?;
+        blend_layer(
+            &mut out,
+            canvas_w,
+            canvas_h,
+            layer.frame,
+            opacity,
+            layer.reveal,
+            layer.offset,
+        )?;
     }
 
     Ok(DecodedFrame {
@@ -92,6 +132,8 @@ fn blend_layer(
     canvas_h: u32,
     frame: &DecodedFrame,
     opacity: f32,
+    reveal: Option<[f32; 4]>,
+    offset: [f32; 2],
 ) -> Result<(), MediaError> {
     let (fw, fh) = (frame.width, frame.height);
     if fw == 0 || fh == 0 || frame.bgra.len() != (fw as usize) * (fh as usize) * 4 {
@@ -105,23 +147,10 @@ fn blend_layer(
     let scale = (canvas_w as f64 / fw as f64).min(canvas_h as f64 / fh as f64);
     let fit_w = ((fw as f64 * scale).round() as u32).clamp(1, canvas_w);
     let fit_h = ((fh as f64 * scale).round() as u32).clamp(1, canvas_h);
-    let off_x = (canvas_w - fit_w) / 2;
-    let off_y = (canvas_h - fit_h) / 2;
-
-    // Per-axis bilinear sampling tables: (lo index, hi index, fraction).
-    let sample_axis = |fit: u32, src: u32| -> Vec<(u32, u32, f32)> {
-        let step = src as f64 / fit as f64;
-        (0..fit)
-            .map(|i| {
-                let center = ((i as f64 + 0.5) * step - 0.5).clamp(0.0, (src - 1) as f64);
-                let lo = center.floor() as u32;
-                let hi = (lo + 1).min(src - 1);
-                (lo, hi, (center - lo as f64) as f32)
-            })
-            .collect()
-    };
-    let xs = sample_axis(fit_w, fw);
-    let ys = sample_axis(fit_h, fh);
+    let base_x = ((canvas_w - fit_w) / 2) as i64;
+    let base_y = ((canvas_h - fit_h) / 2) as i64;
+    let shift_x = (offset[0] * canvas_w as f32).round() as i64;
+    let shift_y = (offset[1] * canvas_h as f32).round() as i64;
 
     let src = &frame.bgra[..];
     let at = |x: u32, y: u32| -> [f32; 4] {
@@ -134,9 +163,47 @@ fn blend_layer(
         ]
     };
 
-    for (dy, &(y0, y1, fy)) in ys.iter().enumerate() {
-        let row = ((off_y as usize + dy) * (canvas_w as usize)) * 4 + (off_x as usize) * 4;
-        for (dx, &(x0, x1, fx)) in xs.iter().enumerate() {
+    for dy in 0..fit_h {
+        let dest_y = base_y + shift_y + dy as i64;
+        if dest_y < 0 || dest_y >= canvas_h as i64 {
+            continue;
+        }
+        // Vertical source coordinate in frame fractions.
+        let v = (dy as f32 + 0.5) / fit_h as f32;
+        let v = match reveal {
+            Some([_, y, _, h]) => {
+                if v < y || v >= y + h {
+                    continue;
+                }
+                (v - y) / h
+            }
+            None => v,
+        };
+        let sy = (v * fh as f32 - 0.5).clamp(0.0, (fh - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(fh - 1);
+        let fy = sy - y0 as f32;
+
+        for dx in 0..fit_w {
+            let dest_x = base_x + shift_x + dx as i64;
+            if dest_x < 0 || dest_x >= canvas_w as i64 {
+                continue;
+            }
+            let u = (dx as f32 + 0.5) / fit_w as f32;
+            let u = match reveal {
+                Some([x, _, w, _]) => {
+                    if u < x || u >= x + w {
+                        continue;
+                    }
+                    (u - x) / w
+                }
+                None => u,
+            };
+            let sx = (u * fw as f32 - 0.5).clamp(0.0, (fw - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(fw - 1);
+            let fx = sx - x0 as f32;
+
             let p00 = at(x0, y0);
             let p10 = at(x1, y0);
             let p01 = at(x0, y1);
@@ -146,7 +213,7 @@ fn blend_layer(
                 let bottom = p01[c] * (1.0 - fx) + p11[c] * fx;
                 top * (1.0 - fy) + bottom * fy
             });
-            let dst_i = row + dx * 4;
+            let dst_i = ((dest_y as usize) * (canvas_w as usize) + dest_x as usize) * 4;
             let alpha_s = (sampled[3] / 255.0) * opacity;
             if alpha_s <= 0.0 {
                 continue;
@@ -223,16 +290,8 @@ mod tests {
             2,
             "#000000",
             &[
-                CompositeLayer {
-                    frame: &bottom,
-                    opacity: 1.0,
-                    z_index: 0,
-                },
-                CompositeLayer {
-                    frame: &top,
-                    opacity: 1.0,
-                    z_index: 1,
-                },
+                CompositeLayer::new(&bottom, 1.0, 0),
+                CompositeLayer::new(&top, 1.0, 1),
             ],
         )
         .expect("composite");
@@ -252,16 +311,8 @@ mod tests {
             1,
             "#000000",
             &[
-                CompositeLayer {
-                    frame: &bottom,
-                    opacity: 1.0,
-                    z_index: 0,
-                },
-                CompositeLayer {
-                    frame: &top,
-                    opacity: 0.5,
-                    z_index: 1,
-                },
+                CompositeLayer::new(&bottom, 1.0, 0),
+                CompositeLayer::new(&top, 0.5, 1),
             ],
         )
         .expect("composite");
@@ -273,17 +324,8 @@ mod tests {
     fn letterbox_fit_centers_with_aspect_preserved() {
         // 2x2 source into 8x4 canvas: scale 2 => 4x4 fit, x offset 2.
         let layer = solid(2, 2, GREEN);
-        let out = composite_layers(
-            8,
-            4,
-            "#000000",
-            &[CompositeLayer {
-                frame: &layer,
-                opacity: 1.0,
-                z_index: 0,
-            }],
-        )
-        .expect("composite");
+        let out = composite_layers(8, 4, "#000000", &[CompositeLayer::new(&layer, 1.0, 0)])
+            .expect("composite");
         for y in 0..4 {
             assert_eq!(pixel(&out, 0, y), [0, 0, 0, 255], "left bar at y={y}");
             assert_eq!(pixel(&out, 1, y), [0, 0, 0, 255], "left bar at y={y}");
@@ -304,16 +346,8 @@ mod tests {
             1,
             "#000000",
             &[
-                CompositeLayer {
-                    frame: &high,
-                    opacity: 1.0,
-                    z_index: 5,
-                },
-                CompositeLayer {
-                    frame: &low,
-                    opacity: 1.0,
-                    z_index: -1,
-                },
+                CompositeLayer::new(&high, 1.0, 5),
+                CompositeLayer::new(&low, 1.0, -1),
             ],
         )
         .expect("composite");
@@ -323,17 +357,8 @@ mod tests {
     #[test]
     fn zero_opacity_layer_is_skipped() {
         let layer = solid(2, 2, WHITE);
-        let out = composite_layers(
-            2,
-            2,
-            "#102030",
-            &[CompositeLayer {
-                frame: &layer,
-                opacity: 0.0,
-                z_index: 0,
-            }],
-        )
-        .expect("composite");
+        let out = composite_layers(2, 2, "#102030", &[CompositeLayer::new(&layer, 0.0, 0)])
+            .expect("composite");
         for y in 0..2 {
             for x in 0..2 {
                 assert_eq!(pixel(&out, x, y), [0x30, 0x20, 0x10, 255]);
@@ -351,16 +376,7 @@ mod tests {
             height: 2,
             bgra: vec![0; 3],
         };
-        let err = composite_layers(
-            4,
-            4,
-            "#000000",
-            &[CompositeLayer {
-                frame: &bad,
-                opacity: 1.0,
-                z_index: 0,
-            }],
-        );
+        let err = composite_layers(4, 4, "#000000", &[CompositeLayer::new(&bad, 1.0, 0)]);
         assert!(err.is_err());
     }
 }

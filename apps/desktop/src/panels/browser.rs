@@ -9,7 +9,7 @@ use gpui::{Context, Entity, ObjectFit, Subscription, Window, div, img, prelude::
 
 use crate::components::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Label};
 use crate::dialogs;
-use crate::editor::EditorState;
+use crate::editor::{EditorState, TextPresetKind};
 use crate::media::MediaKind;
 use crate::theme::ActiveTheme;
 
@@ -94,23 +94,260 @@ impl Render for Browser {
             .id("browser-scroll")
             .overflow_y_scroll();
         if assets.is_empty() {
-            let empty_text = match left_tab {
+            list = match left_tab {
                 1 => {
-                    "Text overlays arrive in Milestone 5 — captions already render in the preview."
+                    let title_editor = self.editor.clone();
+                    let lower_editor = self.editor.clone();
+                    let subtitle_editor = self.editor.clone();
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .child(Label::new("Insert a 3s text clip at the playhead.").muted())
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-text-title", "Title")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            title_editor.update(cx, |editor, cx| {
+                                                if let Err(message) = editor
+                                                    .insert_text_preset(TextPresetKind::Title)
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-text-lower", "Lower Third")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            lower_editor.update(cx, |editor, cx| {
+                                                if let Err(message) = editor.insert_text_preset(
+                                                    TextPresetKind::LowerThird,
+                                                ) {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-text-subtitle", "Subtitle")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            subtitle_editor.update(cx, |editor, cx| {
+                                                if let Err(message) = editor.insert_text_preset(
+                                                    TextPresetKind::Subtitle,
+                                                ) {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            ),
+                    )
                 }
-                2 => "The transitions editor arrives in Milestone 5.",
-                3 => "The effects editor arrives in Milestone 5.",
-                _ => {
-                    "No media yet — Import files to begin. Clips placed from the bin appear on the timeline."
+                2 => {
+                    let fade_editor = self.editor.clone();
+                    let dissolve_editor = self.editor.clone();
+                    let wipe_editor = self.editor.clone();
+                    let slide_editor = self.editor.clone();
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .child(
+                                Label::new("Applies at the cut nearest the playhead (0.5s).")
+                                    .muted(),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-transition-fade", "Fade")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            fade_editor.update(cx, |editor, cx| {
+                                                if let Err(message) =
+                                                    editor.apply_transition_to_nearest_cut(
+                                                        vicut_core::TransitionType::Fade,
+                                                    )
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-transition-dissolve", "Dissolve")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            dissolve_editor.update(cx, |editor, cx| {
+                                                if let Err(message) =
+                                                    editor.apply_transition_to_nearest_cut(
+                                                        vicut_core::TransitionType::CrossDissolve,
+                                                    )
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-transition-wipe", "Wipe")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            wipe_editor.update(cx, |editor, cx| {
+                                                if let Err(message) =
+                                                    editor.apply_transition_to_nearest_cut(
+                                                        vicut_core::TransitionType::Wipe,
+                                                    )
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-transition-slide", "Slide")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            slide_editor.update(cx, |editor, cx| {
+                                                if let Err(message) =
+                                                    editor.apply_transition_to_nearest_cut(
+                                                        vicut_core::TransitionType::Slide,
+                                                    )
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            ),
+                    )
                 }
+                3 => {
+                    let vivid_editor = self.editor.clone();
+                    let warm_editor = self.editor.clone();
+                    let cool_editor = self.editor.clone();
+                    let reset_editor = self.editor.clone();
+                    list.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .child(Label::new("Grade presets for the selected clip.").muted())
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-grade-vivid", "Vivid")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            vivid_editor.update(cx, |editor, cx| {
+                                                let grade = vicut_core::ColorGrade {
+                                                    saturation: 1.4,
+                                                    contrast: 1.1,
+                                                    ..vicut_core::ColorGrade::default()
+                                                };
+                                                if let Err(message) =
+                                                    editor.set_selected_grade(grade)
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-grade-warm", "Warm")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            warm_editor.update(cx, |editor, cx| {
+                                                let grade = vicut_core::ColorGrade {
+                                                    temperature: 0.5,
+                                                    saturation: 1.1,
+                                                    ..vicut_core::ColorGrade::default()
+                                                };
+                                                if let Err(message) =
+                                                    editor.set_selected_grade(grade)
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-grade-cool", "Cool")
+                                        .size(ButtonSize::Small)
+                                        .on_click(move |_, _, cx| {
+                                            cool_editor.update(cx, |editor, cx| {
+                                                let grade = vicut_core::ColorGrade {
+                                                    temperature: -0.5,
+                                                    ..vicut_core::ColorGrade::default()
+                                                };
+                                                if let Err(message) =
+                                                    editor.set_selected_grade(grade)
+                                                {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .child(
+                                div().flex().flex_wrap().gap_1().child(
+                                    Button::new("browser-grade-reset", "Reset grade")
+                                        .size(ButtonSize::Small)
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_click(move |_, _, cx| {
+                                            reset_editor.update(cx, |editor, cx| {
+                                                if let Err(message) = editor.set_selected_grade(
+                                                    vicut_core::ColorGrade::default(),
+                                                ) {
+                                                    editor.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            ),
+                    )
+                }
+                _ => list.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(colors.muted_foreground)
+                        .child(
+                            "No media yet — Import files to begin. Clips placed from the bin appear on the timeline.",
+                        ),
+                ),
             };
-            list = list.child(
-                div()
-                    .p_3()
-                    .text_sm()
-                    .text_color(colors.muted_foreground)
-                    .child(empty_text),
-            );
         }
         for (index, asset) in assets.iter().enumerate() {
             let asset_id = asset.id.clone();

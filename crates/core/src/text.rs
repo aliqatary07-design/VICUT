@@ -6,8 +6,6 @@
 //! the field pass untouched. Rendering always appends a deterministic
 //! fallback stack, so unknown fonts degrade instead of vanishing.
 
-use crate::time::MediaTime;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextAlign {
     Left,
@@ -220,7 +218,11 @@ pub fn validate_caption_style(s: &CaptionStyle) -> bool {
 pub fn font_family_css(family: &str) -> String {
     let clean = family.trim();
     let clean = if clean.is_empty() { "Inter" } else { clean };
-    let quoted = if clean.contains(' ') || clean.contains('"') || clean.contains('\'') || clean.contains(',') {
+    let quoted = if clean.contains(' ')
+        || clean.contains('"')
+        || clean.contains('\'')
+        || clean.contains(',')
+    {
         format!("\"{}\"", clean.replace('"', ""))
     } else {
         clean.to_string()
@@ -257,6 +259,60 @@ pub fn lower_third_preset(text: impl Into<String>) -> TextStyle {
     }
 }
 
+/// Title preset — large, centred, top-third card.
+#[must_use]
+pub fn title_preset(text: impl Into<String>) -> TextStyle {
+    TextStyle {
+        text: text.into(),
+        font_family: "Inter".to_string(),
+        font_size_px: 84.0,
+        font_weight: 800,
+        align: TextAlign::Center,
+        color: "#ffffff".to_string(),
+        stroke: None,
+        shadow: Some(TextShadow {
+            color: "#000000".to_string(),
+            blur_px: 12.0,
+            offset_x: 0.0,
+            offset_y: 4.0,
+        }),
+        background: None,
+        position: TextPosition { x: 0.5, y: 0.42 },
+        anchor: Some(TextPosition { x: 0.5, y: 0.5 }),
+        max_width_frac: Some(0.8),
+        line_height: Some(1.2),
+    }
+}
+
+/// Subtitle preset — bottom-centred caption card.
+#[must_use]
+pub fn subtitle_preset(text: impl Into<String>) -> TextStyle {
+    TextStyle {
+        text: text.into(),
+        font_family: "Inter".to_string(),
+        font_size_px: 44.0,
+        font_weight: 600,
+        align: TextAlign::Center,
+        color: "#ffffff".to_string(),
+        stroke: None,
+        shadow: Some(TextShadow {
+            color: "#000000".to_string(),
+            blur_px: 8.0,
+            offset_x: 0.0,
+            offset_y: 2.0,
+        }),
+        background: Some(TextBackground {
+            color: "#000000".to_string(),
+            padding_px: Some(10.0),
+            radius_px: Some(6.0),
+        }),
+        position: TextPosition { x: 0.5, y: 0.88 },
+        anchor: Some(TextPosition { x: 0.5, y: 1.0 }),
+        max_width_frac: Some(0.9),
+        line_height: Some(1.2),
+    }
+}
+
 /// Strip `<...>` styling tags + VTT entities to plain text.
 #[must_use]
 pub fn strip_caption_tags(raw: &str) -> String {
@@ -266,7 +322,9 @@ pub fn strip_caption_tags(raw: &str) -> String {
         // Voice + timestamp + generic tags drop out (single-pass, no regex dep).
         loop {
             let Some(start) = s.find('<') else { break };
-            let Some(end_rel) = s[start..].find('>') else { break };
+            let Some(end_rel) = s[start..].find('>') else {
+                break;
+            };
             let end = start + end_rel;
             s = format!("{}{}", &s[..start], &s[end + 1..]);
             if s.len() > 4000 {
@@ -284,9 +342,6 @@ pub fn strip_caption_tags(raw: &str) -> String {
     }
     out_lines.join("\n").trim().to_string()
 }
-
-#[allow(dead_code)]
-fn _ticks_hint(_t: MediaTime) {}
 
 #[cfg(test)]
 mod tests {
@@ -330,6 +385,19 @@ mod tests {
         );
         // Unknown fonts still get the stack (graceful degradation).
         assert!(font_family_css("NoSuchFontXYZ").contains("system-ui"));
+    }
+
+    #[test]
+    fn title_and_subtitle_presets_are_valid_and_distinct() {
+        let title = title_preset("Opening");
+        let subtitle = subtitle_preset("Line one");
+        assert!(validate_text_style(&title));
+        assert!(validate_text_style(&subtitle));
+        assert!(title.font_size_px > subtitle.font_size_px);
+        assert_eq!(title.anchor, Some(TextPosition { x: 0.5, y: 0.5 }));
+        assert_eq!(subtitle.anchor, Some(TextPosition { x: 0.5, y: 1.0 }));
+        assert!(title.background.is_none());
+        assert!(subtitle.background.is_some());
     }
 
     #[test]

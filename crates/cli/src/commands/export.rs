@@ -175,7 +175,11 @@ fn map_audio_codec(codec: &str) -> String {
 }
 
 /// Translate a project into an export spec. Policy mirrors the desktop
-/// adapter: muted/hidden video lanes and adjustment/text clips are skipped,
+/// adapter: muted/hidden video lanes and adjustment clips are skipped,
+/// text clips become `drawtext` overlays (system font; a hard error when
+/// none exists), clip grades and transitions ride their segments
+/// (transitions extend into source handles; without probed asset
+/// durations the outgoing extension is bounded only by the timeline),
 /// compound children are expanded (fades zeroed), multicam uses the active
 /// angle, and an unresolvable asset id is a hard error (no silent drops).
 /// Here asset ids are paths relative to the project file's directory.
@@ -225,6 +229,7 @@ fn build_export_spec(
     };
 
     let mut video_segments = Vec::new();
+    let mut text_overlays: Vec<vicut_media::ExportTextOverlay> = Vec::new();
     let mut video_lanes: Vec<&vicut_core::Track> = vec![&project.tracks.main];
     video_lanes.extend(project.tracks.overlay.iter());
     for (order, track) in video_lanes.iter().enumerate() {
@@ -257,26 +262,95 @@ fn build_export_spec(
                         fade_in_ticks: 0,
                         fade_out_ticks: 0,
                         z_index: order as i32,
+                        grade: None,
+                        transition_in: None,
+                        transition_out: None,
                     });
                 }
                 continue;
             }
-            if clip.adjustment.is_some() || clip.text.is_some() {
+            if let Some(style) = &clip.text {
+                let font_file = vicut_media::default_font_path().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "clip {} is text but no font file was found for drawtext export \
+                         (install a system font or set VICUT_FONT)",
+                        clip.id
+                    )
+                })?;
+                let anchor = style
+                    .anchor
+                    .clone()
+                    .unwrap_or(vicut_core::TextPosition { x: 0.5, y: 0.5 });
+                text_overlays.push(vicut_media::ExportTextOverlay {
+                    text: style.text.clone(),
+                    font_file,
+                    font_size_px: style.font_size_px * (settings.width as f32 / 1920.0),
+                    color_hex: style.color.clone(),
+                    position_x: style.position.x,
+                    position_y: style.position.y,
+                    anchor_x: anchor.x,
+                    anchor_y: anchor.y,
+                    box_color: style
+                        .background
+                        .as_ref()
+                        .map(|background| background.color.clone()),
+                    box_padding_px: style
+                        .background
+                        .as_ref()
+                        .and_then(|background| background.padding_px)
+                        .unwrap_or(10.0),
+                    start_ticks: clip.start.as_ticks(),
+                    end_ticks: clip.end().as_ticks(),
+                });
+                continue;
+            }
+            if clip.adjustment.is_some() {
                 continue;
             }
             let Some((asset_id, source_in)) = resolved(clip) else {
                 continue;
             };
+            let grade = cli_media_grade(&vicut_core::ColorGrade::from_effects(&clip.effects));
+            let speed = clip.speed as f64;
+            let mut seg_start = clip.start.as_ticks();
+            let mut seg_duration = clip.duration.as_ticks();
+            let mut seg_source_in = source_in.as_ticks();
+            let mut transition_in = None;
+            if let Some(transition) =
+                cli_active_transition(&project.transitions, track, clip.start.as_ticks())
+            {
+                let half = transition.duration.as_ticks() / 2;
+                let max_ext = ((seg_source_in as f64 / speed).floor()).max(0.0) as i64;
+                let ext = half.min(max_ext).min(seg_start).min(seg_duration);
+                seg_start -= ext;
+                seg_source_in = seg_source_in.saturating_sub((ext as f64 * speed).round() as i64);
+                seg_duration += ext;
+                transition_in = Some(cli_media_transition(transition));
+            }
+            let mut transition_out = None;
+            if let Some(transition) =
+                cli_active_transition(&project.transitions, track, clip.end().as_ticks())
+            {
+                let half = transition.duration.as_ticks() / 2;
+                let ext = half
+                    .min((total_duration_ticks - clip.end().as_ticks()).max(0))
+                    .min(seg_duration);
+                seg_duration += ext;
+                transition_out = Some(cli_media_transition(transition));
+            }
             video_segments.push(vicut_media::ExportVideoSegment {
                 path: resolve_path(&clip.id, &asset_id)?,
-                timeline_start_ticks: clip.start.as_ticks(),
-                duration_ticks: clip.duration.as_ticks(),
-                source_in_ticks: source_in.as_ticks(),
-                speed: clip.speed as f64,
+                timeline_start_ticks: seg_start,
+                duration_ticks: seg_duration,
+                source_in_ticks: seg_source_in,
+                speed,
                 opacity,
                 fade_in_ticks: clip.fade_in.as_ticks(),
                 fade_out_ticks: clip.fade_out.as_ticks(),
                 z_index: order as i32,
+                grade,
+                transition_in,
+                transition_out,
             });
         }
     }
@@ -332,6 +406,57 @@ fn build_export_spec(
         settings,
         video_segments,
         audio_segments,
+        text_overlays,
         output_path,
+    })
+}
+
+/// Copy a core grade into the media mirror type (`None` when identity).
+fn cli_media_grade(grade: &vicut_core::ColorGrade) -> Option<vicut_media::ColorGrade> {
+    if grade.is_identity() {
+        None
+    } else {
+        Some(vicut_media::ColorGrade {
+            exposure: grade.exposure,
+            brightness: grade.brightness,
+            contrast: grade.contrast,
+            saturation: grade.saturation,
+            temperature: grade.temperature,
+        })
+    }
+}
+
+/// Copy a core transition into the media mirror type.
+fn cli_media_transition(transition: &vicut_core::ClipTransition) -> vicut_media::ExportTransition {
+    vicut_media::ExportTransition {
+        kind: match transition.kind {
+            vicut_core::TransitionType::CrossDissolve => vicut_media::TransitionKind::CrossDissolve,
+            vicut_core::TransitionType::Fade => vicut_media::TransitionKind::Fade,
+            vicut_core::TransitionType::Wipe => vicut_media::TransitionKind::Wipe,
+            vicut_core::TransitionType::Slide => vicut_media::TransitionKind::Slide,
+            vicut_core::TransitionType::Zoom => vicut_media::TransitionKind::Zoom,
+            vicut_core::TransitionType::Blur => vicut_media::TransitionKind::Blur,
+        },
+        direction: match vicut_core::transition_direction_of(transition) {
+            vicut_core::TransitionDirection::Left => vicut_media::TransitionDirection::Left,
+            vicut_core::TransitionDirection::Right => vicut_media::TransitionDirection::Right,
+            vicut_core::TransitionDirection::Up => vicut_media::TransitionDirection::Up,
+            vicut_core::TransitionDirection::Down => vicut_media::TransitionDirection::Down,
+        },
+        duration_ticks: transition.duration.as_ticks(),
+    }
+}
+
+/// Non-dangling transition anchored at `at` on `track`, if any.
+fn cli_active_transition<'a>(
+    transitions: &'a [vicut_core::ClipTransition],
+    track: &vicut_core::Track,
+    at: i64,
+) -> Option<&'a vicut_core::ClipTransition> {
+    transitions.iter().find(|transition| {
+        transition.track_id == track.id
+            && transition.at.as_ticks() == at
+            && vicut_core::place_transition(&track.clips, transition).kind
+                != vicut_core::TransitionPlacementKind::Dangling
     })
 }

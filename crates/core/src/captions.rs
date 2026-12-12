@@ -102,8 +102,16 @@ fn parse_timestamp(raw: &str) -> Result<MediaTime, CaptionError> {
         };
         let fields: Vec<&str> = clock.split(':').collect();
         let (h, m, s) = match fields.len() {
-            3 => (fields[0].parse::<i64>().ok()?, fields[1].parse::<i64>().ok()?, fields[2].parse::<i64>().ok()?),
-            2 => (0, fields[0].parse::<i64>().ok()?, fields[1].parse::<i64>().ok()?),
+            3 => (
+                fields[0].parse::<i64>().ok()?,
+                fields[1].parse::<i64>().ok()?,
+                fields[2].parse::<i64>().ok()?,
+            ),
+            2 => (
+                0,
+                fields[0].parse::<i64>().ok()?,
+                fields[1].parse::<i64>().ok()?,
+            ),
             _ => return None,
         };
         if !(0..=59).contains(&m) || !(0..=59).contains(&s) || h < 0 {
@@ -114,7 +122,9 @@ fn parse_timestamp(raw: &str) -> Result<MediaTime, CaptionError> {
     match parts(t) {
         Some((h, m, s, ms)) => {
             let total_ms = h * 3_600_000 + m * 60_000 + s * 1_000 + ms;
-            Ok(MediaTime::from_ticks((total_ms * TICKS_PER_SECOND / 1000) as i64))
+            Ok(MediaTime::from_ticks(
+                (total_ms * TICKS_PER_SECOND / 1000) as i64,
+            ))
         }
         None => Err(CaptionError::BadTimestamp(raw.to_string())),
     }
@@ -131,7 +141,12 @@ fn format_timestamp(ticks: MediaTime, sep: char) -> String {
 
 fn split_timing_line(line: &str) -> Result<(String, String), CaptionError> {
     let idx = line.find("-->").ok_or(CaptionError::BlockWithoutTiming)?;
-    let raw_start = line[..idx].trim().split_whitespace().next().unwrap_or("").to_string();
+    let raw_start = line[..idx]
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
     let after = line[idx + 3..].trim();
     let raw_end = after.split_whitespace().next().unwrap_or("").to_string();
     if raw_start.is_empty() || raw_end.is_empty() {
@@ -172,7 +187,10 @@ pub fn parse_srt(text: &str) -> Result<Vec<CaptionCue>, CaptionError> {
     let mut cues = Vec::new();
     for (i, block) in split_blocks(text).iter().enumerate() {
         let lines: Vec<&str> = block.split('\n').collect();
-        let time_idx = lines.iter().position(|l| l.contains("-->")).ok_or(CaptionError::BlockWithoutTiming)?;
+        let time_idx = lines
+            .iter()
+            .position(|l| l.contains("-->"))
+            .ok_or(CaptionError::BlockWithoutTiming)?;
         let (raw_start, raw_end) = split_timing_line(lines[time_idx])?;
         let payload = strip_caption_tags(&lines[time_idx + 1..].join("\n"));
         if payload.is_empty() {
@@ -282,17 +300,29 @@ mod tests {
             Err(CaptionError::InvalidRange)
         );
         assert_eq!(
-            CaptionCue::new("a", MediaTime::from_ticks(0), MediaTime::from_ticks(10), "  "),
+            CaptionCue::new(
+                "a",
+                MediaTime::from_ticks(0),
+                MediaTime::from_ticks(10),
+                "  "
+            ),
             Err(CaptionError::EmptyText)
         );
-        let cue = CaptionCue::new("a", MediaTime::from_ticks(0), MediaTime::from_ticks(10), "Hi").unwrap();
+        let cue = CaptionCue::new(
+            "a",
+            MediaTime::from_ticks(0),
+            MediaTime::from_ticks(10),
+            "Hi",
+        )
+        .unwrap();
         assert_eq!(cues_at(&[cue], MediaTime::from_ticks(5)).len(), 1);
         assert!(cues_at(&[], MediaTime::from_ticks(5)).is_empty());
     }
 
     #[test]
     fn srt_round_trip() {
-        let srt = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
+        let srt =
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n";
         let cues = parse_srt(srt).unwrap();
         assert_eq!(cues.len(), 2);
         let back = serialize_srt(&cues);

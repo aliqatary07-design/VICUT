@@ -75,8 +75,7 @@ pub fn expand_compound(
             start: MediaTime::from_ticks(clipped_start),
             duration: MediaTime::from_ticks(clipped_end - clipped_start),
             source_in: MediaTime::from_ticks(
-                child.source_in.as_ticks()
-                    + (cut_front as f64 * child.speed as f64).round() as i64,
+                child.source_in.as_ticks() + (cut_front as f64 * child.speed as f64).round() as i64,
             ),
             speed: child.speed,
             volume: child.volume,
@@ -120,9 +119,7 @@ pub fn validate_compound(
         ));
     }
     if has_render_fields {
-        return Err(err_compound(
-            "compound parent must not carry render fields",
-        ));
+        return Err(err_compound("compound parent must not carry render fields"));
     }
     if source_in_ticks != 0 {
         return Err(err_compound("compound parent source_in must be 0"));
@@ -416,7 +413,9 @@ pub fn validate_multicam(content: &MulticamContent) -> Result<(), ValidationErro
         .iter()
         .any(|a| a.id == content.active_angle_id)
     {
-        return Err(err_multicam("multicam active angle must reference an existing angle"));
+        return Err(err_multicam(
+            "multicam active angle must reference an existing angle",
+        ));
     }
     Ok(())
 }
@@ -562,7 +561,10 @@ mod tests {
         let (x, y) = evaluate_track_at(&track, MediaTime::from_ticks(2000));
         assert!((x - 4.0).abs() < 1e-6 && (y - 2.0).abs() < 1e-6);
         // Ends hold.
-        assert_eq!(evaluate_track_at(&track, MediaTime::from_ticks(9000)), (8.0, 4.0));
+        assert_eq!(
+            evaluate_track_at(&track, MediaTime::from_ticks(9000)),
+            (8.0, 4.0)
+        );
         // Out-of-bounds sample / unordered / exclusivity fail.
         let mut oob = track.clone();
         oob.samples.push(TrackSample {

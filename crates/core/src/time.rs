@@ -219,10 +219,7 @@ mod tests {
     fn timecode_formatting() {
         let fps = FrameRate::fps30();
         assert_eq!(fps.timecode(MediaTime::ZERO), "00:00:00:00");
-        assert_eq!(
-            fps.timecode(MediaTime::from_frames(90, fps)),
-            "00:00:03:00"
-        );
+        assert_eq!(fps.timecode(MediaTime::from_frames(90, fps)), "00:00:03:00");
     }
 
     #[test]

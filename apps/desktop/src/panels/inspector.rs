@@ -34,6 +34,8 @@ struct SelectedClip {
     duration: i64,
     compound: bool,
     effects: Vec<String>,
+    text: Option<vicut_core::TextStyle>,
+    grade: vicut_core::ColorGrade,
 }
 
 /// Fade stepper increment: 0.25s in ticks.
@@ -43,6 +45,27 @@ fn fmt_factor(value: f32, suffix: &str) -> String {
     let text = format!("{value:.2}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     format!("{text}{suffix}")
+}
+
+/// Linear gain (0..2) as a decibel readout for the volume row.
+fn fmt_db(volume: f32) -> String {
+    if volume <= 0.0 {
+        "-∞ dB".to_string()
+    } else {
+        format!("{:+.1} dB", 20.0 * f64::from(volume).log10())
+    }
+}
+
+/// Set one grade field by inspector row key (keeps the stepper loop
+/// table-driven instead of five near-identical blocks).
+fn set_grade_field(grade: &mut vicut_core::ColorGrade, key: &str, value: f32) {
+    match key {
+        "exposure" => grade.exposure = value,
+        "brightness" => grade.brightness = value,
+        "contrast" => grade.contrast = value,
+        "saturation" => grade.saturation = value,
+        _ => grade.temperature = value,
+    }
 }
 
 /// One inspector stepper button: runs `apply` on the editor and surfaces any
@@ -90,6 +113,8 @@ impl Render for Inspector {
                         fade_out: c.fade_out.as_ticks(),
                         duration: c.duration.as_ticks(),
                         compound: c.compound.is_some(),
+                        text: c.text.clone(),
+                        grade: vicut_core::ColorGrade::from_effects(&c.effects),
                         effects: c
                             .effects
                             .iter()
@@ -204,6 +229,7 @@ impl Render for Inspector {
 
         // Interactive controls for the selected clip (empty when none).
         let mut clip_controls = div().flex().flex_col().gap_2();
+        let mut audio_controls = div().flex().flex_col().gap_2();
         if let Some(sel) = &selected {
             let editor = self.editor.clone();
             let track_id = sel.track_id.clone();
@@ -267,7 +293,12 @@ impl Render for Inspector {
                 .items_center()
                 .gap_1()
                 .child(
-                    Label::new(format!("Volume {}", fmt_factor(sel.volume * 100.0, "%"))).muted(),
+                    Label::new(format!(
+                        "Volume {} ({})",
+                        fmt_factor(sel.volume * 100.0, "%"),
+                        fmt_db(sel.volume)
+                    ))
+                    .muted(),
                 );
             for (suffix, label, value) in [
                 ("m10", "-10%", sel.volume - 0.10),
@@ -286,11 +317,11 @@ impl Render for Inspector {
                     move |e, t, c| e.set_clip_volume(t, c, value),
                 ));
             }
-            clip_controls = clip_controls.child(volume_row);
+            audio_controls = audio_controls.child(volume_row);
 
             if sel.compound {
                 // Core gives compound parents no fades of their own.
-                clip_controls = clip_controls
+                audio_controls = audio_controls
                     .child(Label::new("Compound clip — fades live on its children.").muted());
             } else {
                 for (key, label, current, other) in [
@@ -315,8 +346,179 @@ impl Render for Inspector {
                             move |e, t, c| e.set_clip_fades(t, c, fade_in, fade_out),
                         ));
                     }
-                    clip_controls = clip_controls.child(row);
+                    audio_controls = audio_controls.child(row);
                 }
+            }
+
+            if let Some(style) = &sel.text {
+                clip_controls = clip_controls.child(Label::new("Text").muted());
+                let shown: String = style.text.chars().take(28).collect();
+                clip_controls = clip_controls.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new(format!("Text: {shown}")))
+                        .child(insp_button(
+                            format!("insp-text-cycle-{clip_id}"),
+                            "Cycle",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, t, c| e.cycle_clip_text(t, c),
+                        )),
+                );
+                let size_minus = style.clone();
+                let size_plus = style.clone();
+                clip_controls = clip_controls.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Label::new(format!("Size {}px", style.font_size_px.round() as i64))
+                                .muted(),
+                        )
+                        .child(insp_button(
+                            format!("insp-text-size-m-{clip_id}"),
+                            "-4px",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, t, c| {
+                                let mut next = size_minus.clone();
+                                next.font_size_px = (next.font_size_px - 4.0).clamp(8.0, 500.0);
+                                e.set_clip_text_style(t, c, next)
+                            },
+                        ))
+                        .child(insp_button(
+                            format!("insp-text-size-p-{clip_id}"),
+                            "+4px",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, t, c| {
+                                let mut next = size_plus.clone();
+                                next.font_size_px = (next.font_size_px + 4.0).clamp(8.0, 500.0);
+                                e.set_clip_text_style(t, c, next)
+                            },
+                        )),
+                );
+                let mut color_row = div().flex().flex_none().items_center().gap_1();
+                for (key, label, hex) in [
+                    ("indigo", "Indigo", "#4F46E5"),
+                    ("ice", "Ice", "#F8FAFC"),
+                    ("amber", "Amber", "#F59E0B"),
+                    ("black", "Black", "#000000"),
+                ] {
+                    let base = style.clone();
+                    color_row = color_row.child(insp_button(
+                        format!("insp-text-color-{key}-{clip_id}"),
+                        label,
+                        editor.clone(),
+                        track_id.clone(),
+                        clip_id.clone(),
+                        move |e, t, c| {
+                            let mut next = base.clone();
+                            next.color = hex.to_string();
+                            e.set_clip_text_style(t, c, next)
+                        },
+                    ));
+                }
+                clip_controls = clip_controls.child(color_row);
+                for (yi, y) in [0.12f32, 0.5, 0.88].into_iter().enumerate() {
+                    let mut grid_row = div().flex().flex_none().items_center().gap_1();
+                    for (xi, x) in [0.08f32, 0.5, 0.92].into_iter().enumerate() {
+                        let label = ["↖", "↑", "↗", "←", "●", "→", "↙", "↓", "↘"][yi * 3 + xi];
+                        let base = style.clone();
+                        grid_row = grid_row.child(insp_button(
+                            format!("insp-text-pos-{xi}-{yi}-{clip_id}"),
+                            label,
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, t, c| {
+                                let mut next = base.clone();
+                                next.position = vicut_core::TextPosition { x, y };
+                                next.anchor = Some(vicut_core::TextPosition { x: 0.5, y: 0.5 });
+                                e.set_clip_text_style(t, c, next)
+                            },
+                        ));
+                    }
+                    clip_controls = clip_controls.child(grid_row);
+                }
+                let box_base = style.clone();
+                let box_on = style.background.is_some();
+                clip_controls =
+                    clip_controls.child(div().flex().flex_none().items_center().gap_1().child(
+                        insp_button(
+                            format!("insp-text-box-{clip_id}"),
+                            if box_on { "Box: On" } else { "Box: Off" },
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, t, c| {
+                                let mut next = box_base.clone();
+                                next.background = if next.background.is_some() {
+                                    None
+                                } else {
+                                    Some(vicut_core::TextBackground {
+                                        color: "#000000".to_string(),
+                                        padding_px: Some(10.0),
+                                        radius_px: Some(6.0),
+                                    })
+                                };
+                                e.set_clip_text_style(t, c, next)
+                            },
+                        ),
+                    ));
+            }
+
+            if let Some((transition_id, duration_ticks)) = state.transition_at_playhead() {
+                let minus_id = transition_id.clone();
+                let plus_id = transition_id.clone();
+                let remove_id = transition_id.clone();
+                clip_controls = clip_controls.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Label::new(format!(
+                                "Transition {:.2}s",
+                                duration_ticks as f64 / 120_000.0
+                            ))
+                            .muted(),
+                        )
+                        .child(insp_button(
+                            format!("insp-transition-m-{transition_id}"),
+                            "-0.1s",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, _t, _c| e.set_transition_duration(&minus_id, -12_000),
+                        ))
+                        .child(insp_button(
+                            format!("insp-transition-p-{transition_id}"),
+                            "+0.1s",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, _t, _c| e.set_transition_duration(&plus_id, 12_000),
+                        ))
+                        .child(insp_button(
+                            format!("insp-transition-x-{transition_id}"),
+                            "Remove",
+                            editor.clone(),
+                            track_id.clone(),
+                            clip_id.clone(),
+                            move |e, _t, _c| e.remove_transition_by_id(&remove_id),
+                        )),
+                );
             }
         }
 
@@ -390,7 +592,47 @@ impl Render for Inspector {
                     .id("inspector-scroll")
                     .overflow_y_scroll()
                     .when(state.inspector_tab == 3, |this| {
-                        this.child(Label::new(format!(
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(Label::new("Canvas").muted())
+                                .children(vicut_core::AspectPreset::all().into_iter().map(
+                                    |preset| {
+                                        let editor = self.editor.clone();
+                                        let active = vicut_core::AspectPreset::detect(
+                                            project.width,
+                                            project.height,
+                                        ) == Some(preset);
+                                        Button::new(
+                                            SharedString::from(format!(
+                                                "aspect-{}",
+                                                preset.label()
+                                            )),
+                                            preset.label(),
+                                        )
+                                        .size(ButtonSize::XSmall)
+                                        .variant(if active {
+                                            ButtonVariant::Default
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            editor.update(cx, |e, cx| {
+                                                if let Err(message) = e.set_aspect_preset(preset) {
+                                                    e.status = message;
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .into_any_element()
+                                    },
+                                )),
+                        )
+                        .child(Label::new(format!(
                             "{} — {}x{} @ {}/{}",
                             project.name,
                             project.width,
@@ -423,20 +665,143 @@ impl Render for Inspector {
                     })
                     .when(state.inspector_tab == 2, |this| {
                         this.child(match &selected {
-                            Some(sel) if !sel.effects.is_empty() => {
-                                Label::new(format!("Effects: {}", sel.effects.join(", ")))
-                                    .into_any_element()
+                            Some(sel) => {
+                                let editor = self.editor.clone();
+                                let track_id = sel.track_id.clone();
+                                let clip_id = sel.clip_id.clone();
+                                let mut rows = div().flex().flex_col().gap_2();
+                                for (key, label, current, step, min, max, identity) in [
+                                    (
+                                        "exposure",
+                                        "Exposure",
+                                        sel.grade.exposure,
+                                        0.1,
+                                        -3.0,
+                                        3.0,
+                                        0.0,
+                                    ),
+                                    (
+                                        "brightness",
+                                        "Brightness",
+                                        sel.grade.brightness,
+                                        0.05,
+                                        0.0,
+                                        2.0,
+                                        1.0,
+                                    ),
+                                    (
+                                        "contrast",
+                                        "Contrast",
+                                        sel.grade.contrast,
+                                        0.05,
+                                        0.0,
+                                        2.0,
+                                        1.0,
+                                    ),
+                                    (
+                                        "saturation",
+                                        "Saturation",
+                                        sel.grade.saturation,
+                                        0.05,
+                                        0.0,
+                                        2.0,
+                                        1.0,
+                                    ),
+                                    (
+                                        "temperature",
+                                        "Temperature",
+                                        sel.grade.temperature,
+                                        0.1,
+                                        -1.0,
+                                        1.0,
+                                        0.0,
+                                    ),
+                                ] {
+                                    let mut minus_grade = sel.grade.clone();
+                                    set_grade_field(
+                                        &mut minus_grade,
+                                        key,
+                                        (current - step).clamp(min, max),
+                                    );
+                                    let mut plus_grade = sel.grade.clone();
+                                    set_grade_field(
+                                        &mut plus_grade,
+                                        key,
+                                        (current + step).clamp(min, max),
+                                    );
+                                    let mut reset_grade = sel.grade.clone();
+                                    set_grade_field(&mut reset_grade, key, identity);
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!("{label} {current:.2}")).muted(),
+                                            )
+                                            .child(insp_button(
+                                                format!("insp-grade-{key}m-{clip_id}"),
+                                                "-",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                move |e, t, c| e.set_clip_grade(t, c, minus_grade),
+                                            ))
+                                            .child(insp_button(
+                                                format!("insp-grade-{key}p-{clip_id}"),
+                                                "+",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                move |e, t, c| e.set_clip_grade(t, c, plus_grade),
+                                            ))
+                                            .child(insp_button(
+                                                format!("insp-grade-{key}r-{clip_id}"),
+                                                "Reset",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                move |e, t, c| e.set_clip_grade(t, c, reset_grade),
+                                            )),
+                                    );
+                                }
+                                rows = rows.child(
+                                    div().flex().flex_none().items_center().gap_1().child(
+                                        insp_button(
+                                            format!("insp-grade-all-{clip_id}"),
+                                            "Reset all",
+                                            editor.clone(),
+                                            track_id.clone(),
+                                            clip_id.clone(),
+                                            move |e, t, c| {
+                                                e.set_clip_grade(
+                                                    t,
+                                                    c,
+                                                    vicut_core::ColorGrade::default(),
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                );
+                                if !sel.effects.is_empty() {
+                                    rows = rows.child(
+                                        Label::new(format!("Effects: {}", sel.effects.join(", ")))
+                                            .muted(),
+                                    );
+                                }
+                                rows.into_any_element()
                             }
-                            Some(_) => Label::new("No effects on the selected clip.")
-                                .muted()
-                                .into_any_element(),
                             None => Label::new("Nothing selected — click a clip in the timeline.")
                                 .muted()
                                 .into_any_element(),
                         })
                     })
                     .when(state.inspector_tab == 1, |this| {
-                        this.child(Label::new("Lanes").muted()).child(lanes)
+                        this.child(Label::new("Lanes").muted())
+                            .child(lanes)
+                            .child(audio_controls)
                     }),
             )
     }

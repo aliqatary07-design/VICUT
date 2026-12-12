@@ -232,7 +232,12 @@ pub fn place_transition(clips: &[Clip], transition: &ClipTransition) -> Transiti
     match (&left, &right) {
         (Some(l), Some(r)) => {
             if duration > l.duration.as_ticks().min(r.duration.as_ticks()) {
-                return TransitionPlacement { kind: TransitionPlacementKind::Dangling, left, right, window: None };
+                return TransitionPlacement {
+                    kind: TransitionPlacementKind::Dangling,
+                    left,
+                    right,
+                    window: None,
+                };
             }
             TransitionPlacement {
                 kind: TransitionPlacementKind::Cross,
@@ -243,7 +248,12 @@ pub fn place_transition(clips: &[Clip], transition: &ClipTransition) -> Transiti
         }
         (None, Some(r)) if transition.kind == TransitionType::Fade => {
             if duration > r.duration.as_ticks() {
-                return TransitionPlacement { kind: TransitionPlacementKind::Dangling, left, right, window: None };
+                return TransitionPlacement {
+                    kind: TransitionPlacementKind::Dangling,
+                    left,
+                    right,
+                    window: None,
+                };
             }
             let end = MediaTime::from_ticks(transition.at.as_ticks() + duration);
             TransitionPlacement {
@@ -255,7 +265,12 @@ pub fn place_transition(clips: &[Clip], transition: &ClipTransition) -> Transiti
         }
         (Some(l), None) if transition.kind == TransitionType::Fade => {
             if duration > l.duration.as_ticks() {
-                return TransitionPlacement { kind: TransitionPlacementKind::Dangling, left, right, window: None };
+                return TransitionPlacement {
+                    kind: TransitionPlacementKind::Dangling,
+                    left,
+                    right,
+                    window: None,
+                };
             }
             let start = MediaTime::from_ticks(transition.at.as_ticks() - duration);
             TransitionPlacement {
@@ -265,7 +280,12 @@ pub fn place_transition(clips: &[Clip], transition: &ClipTransition) -> Transiti
                 window: Some((start, transition.at)),
             }
         }
-        _ => TransitionPlacement { kind: TransitionPlacementKind::Dangling, left, right, window: None },
+        _ => TransitionPlacement {
+            kind: TransitionPlacementKind::Dangling,
+            left,
+            right,
+            window: None,
+        },
     }
 }
 
@@ -298,10 +318,14 @@ pub fn resolve_transition_at(
     transitions: &[ClipTransition],
     at: MediaTime,
 ) -> Option<ResolvedTransition> {
-    let mut mine: Vec<&ClipTransition> =
-        transitions.iter().filter(|t| t.track_id == track.id).collect();
+    let mut mine: Vec<&ClipTransition> = transitions
+        .iter()
+        .filter(|t| t.track_id == track.id)
+        .collect();
     mine.sort_by(|a, b| {
-        a.at.as_ticks().cmp(&b.at.as_ticks()).then_with(|| a.id.cmp(&b.id))
+        a.at.as_ticks()
+            .cmp(&b.at.as_ticks())
+            .then_with(|| a.id.cmp(&b.id))
     });
     for transition in mine {
         let placement = place_transition(&track.clips, transition);
@@ -311,7 +335,8 @@ pub fn resolve_transition_at(
         };
         if at.as_ticks() >= start.as_ticks() && at.as_ticks() < end.as_ticks() {
             let duration = transition.duration.as_ticks().max(1) as f32;
-            let progress = ((at.as_ticks() - start.as_ticks()) as f32 / duration).clamp(0.0, 0.999_999_999);
+            let progress =
+                ((at.as_ticks() - start.as_ticks()) as f32 / duration).clamp(0.0, 0.999_999_999);
             let kind = match placement.kind {
                 TransitionPlacementKind::Cross => TransitionPlacementKind::Cross,
                 TransitionPlacementKind::FadeIn => TransitionPlacementKind::FadeIn,
@@ -371,44 +396,125 @@ mod tests {
     #[test]
     fn centered_windows_total_duration() {
         assert_eq!(
-            centered_window(MediaTime::from_ticks(100_000), MediaTime::from_ticks(20_000)),
-            (MediaTime::from_ticks(90_000), MediaTime::from_ticks(110_000))
+            centered_window(
+                MediaTime::from_ticks(100_000),
+                MediaTime::from_ticks(20_000)
+            ),
+            (
+                MediaTime::from_ticks(90_000),
+                MediaTime::from_ticks(110_000)
+            )
         );
         assert_eq!(
-            centered_window(MediaTime::from_ticks(100_000), MediaTime::from_ticks(21_000)),
-            (MediaTime::from_ticks(89_500), MediaTime::from_ticks(110_500))
+            centered_window(
+                MediaTime::from_ticks(100_000),
+                MediaTime::from_ticks(21_000)
+            ),
+            (
+                MediaTime::from_ticks(89_500),
+                MediaTime::from_ticks(110_500)
+            )
         );
     }
 
     #[test]
     fn dissolve_crossfades_linearly() {
         use TransitionPlacementKind as P;
-        assert!((transition_opacity(TransitionType::CrossDissolve, 0.0, TransitionRole::Outgoing, P::Cross) - 1.0).abs() < 1e-6);
-        assert!((transition_opacity(TransitionType::CrossDissolve, 0.5, TransitionRole::Incoming, P::Cross) - 0.5).abs() < 1e-6);
+        assert!(
+            (transition_opacity(
+                TransitionType::CrossDissolve,
+                0.0,
+                TransitionRole::Outgoing,
+                P::Cross
+            ) - 1.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (transition_opacity(
+                TransitionType::CrossDissolve,
+                0.5,
+                TransitionRole::Incoming,
+                P::Cross
+            ) - 0.5)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
     fn fade_dips_through_black() {
         use TransitionPlacementKind as P;
-        assert!((transition_opacity(TransitionType::Fade, 0.25, TransitionRole::Outgoing, P::Cross) - 0.5).abs() < 1e-6);
+        assert!(
+            (transition_opacity(
+                TransitionType::Fade,
+                0.25,
+                TransitionRole::Outgoing,
+                P::Cross
+            ) - 0.5)
+                .abs()
+                < 1e-6
+        );
         assert_eq!(
-            transition_opacity(TransitionType::Fade, 0.25, TransitionRole::Incoming, P::Cross),
+            transition_opacity(
+                TransitionType::Fade,
+                0.25,
+                TransitionRole::Incoming,
+                P::Cross
+            ),
             0.0
         );
-        assert!((transition_opacity(TransitionType::Fade, 0.75, TransitionRole::Incoming, P::Cross) - 0.5).abs() < 1e-6);
-        assert!((transition_opacity(TransitionType::Fade, 0.3, TransitionRole::Incoming, P::FadeIn) - 0.3).abs() < 1e-6);
-        assert!((transition_opacity(TransitionType::Fade, 0.3, TransitionRole::Outgoing, P::FadeOut) - 0.7).abs() < 1e-6);
+        assert!(
+            (transition_opacity(
+                TransitionType::Fade,
+                0.75,
+                TransitionRole::Incoming,
+                P::Cross
+            ) - 0.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (transition_opacity(
+                TransitionType::Fade,
+                0.3,
+                TransitionRole::Incoming,
+                P::FadeIn
+            ) - 0.3)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (transition_opacity(
+                TransitionType::Fade,
+                0.3,
+                TransitionRole::Outgoing,
+                P::FadeOut
+            ) - 0.7)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
     fn wipe_slide_stay_opaque() {
         use TransitionPlacementKind as P;
         assert_eq!(
-            transition_opacity(TransitionType::Wipe, 0.3, TransitionRole::Outgoing, P::Cross),
+            transition_opacity(
+                TransitionType::Wipe,
+                0.3,
+                TransitionRole::Outgoing,
+                P::Cross
+            ),
             1.0
         );
         assert_eq!(
-            transition_opacity(TransitionType::Slide, 0.7, TransitionRole::Incoming, P::Cross),
+            transition_opacity(
+                TransitionType::Slide,
+                0.7,
+                TransitionRole::Incoming,
+                P::Cross
+            ),
             1.0
         );
     }
@@ -475,34 +581,58 @@ mod tests {
 
     #[test]
     fn placement_needs_adjacency_and_handles() {
-        let clips = [lane_clip("a", "main", 0, 120_000), lane_clip("b", "main", 120_000, 120_000)];
+        let clips = [
+            lane_clip("a", "main", 0, 120_000),
+            lane_clip("b", "main", 120_000, 120_000),
+        ];
         let placed = place_transition(&clips, &cross_at(120_000, 20_000));
         assert_eq!(placed.kind, TransitionPlacementKind::Cross);
         assert_eq!(
             placed.window,
-            Some((MediaTime::from_ticks(110_000), MediaTime::from_ticks(130_000)))
+            Some((
+                MediaTime::from_ticks(110_000),
+                MediaTime::from_ticks(130_000)
+            ))
         );
         // Oversized duration dangles (handles exhausted).
         let big = place_transition(&clips, &cross_at(120_000, 500_000));
         assert_eq!(big.kind, TransitionPlacementKind::Dangling);
         assert_eq!(big.window, None);
         // Gap dangles.
-        let gapped = [lane_clip("a", "main", 0, 10_000), lane_clip("b", "main", 20_000, 10_000)];
-        assert_eq!(place_transition(&gapped, &cross_at(10_000, 4_000)).kind, TransitionPlacementKind::Dangling);
+        let gapped = [
+            lane_clip("a", "main", 0, 10_000),
+            lane_clip("b", "main", 20_000, 10_000),
+        ];
+        assert_eq!(
+            place_transition(&gapped, &cross_at(10_000, 4_000)).kind,
+            TransitionPlacementKind::Dangling
+        );
     }
 
     #[test]
     fn edge_fades_use_single_sided_windows() {
         let clips = [lane_clip("only", "main", 10_000, 50_000)];
-        let fade_in = ClipTransition { kind: TransitionType::Fade, ..cross_at(10_000, 10_000) };
-        assert_eq!(place_transition(&clips, &fade_in).kind, TransitionPlacementKind::FadeIn);
+        let fade_in = ClipTransition {
+            kind: TransitionType::Fade,
+            ..cross_at(10_000, 10_000)
+        };
+        assert_eq!(
+            place_transition(&clips, &fade_in).kind,
+            TransitionPlacementKind::FadeIn
+        );
         assert_eq!(
             place_transition(&clips, &fade_in).window,
             Some((MediaTime::from_ticks(10_000), MediaTime::from_ticks(20_000)))
         );
         // Non-fade single edges dangle.
-        let wipe = ClipTransition { kind: TransitionType::Wipe, ..cross_at(10_000, 10_000) };
-        assert_eq!(place_transition(&clips, &wipe).kind, TransitionPlacementKind::Dangling);
+        let wipe = ClipTransition {
+            kind: TransitionType::Wipe,
+            ..cross_at(10_000, 10_000)
+        };
+        assert_eq!(
+            place_transition(&clips, &wipe).kind,
+            TransitionPlacementKind::Dangling
+        );
     }
 
     #[test]
@@ -512,7 +642,10 @@ mod tests {
             id: "main".to_string(),
             kind: crate::project::TrackKind::Main,
             name: "Main".to_string(),
-            clips: vec![lane_clip("a", "main", 0, 120_000), lane_clip("b", "main", 120_000, 120_000)],
+            clips: vec![
+                lane_clip("a", "main", 0, 120_000),
+                lane_clip("b", "main", 120_000, 120_000),
+            ],
             muted: false,
             locked: false,
             visible: true,

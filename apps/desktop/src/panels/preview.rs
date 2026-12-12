@@ -27,6 +27,22 @@ impl Preview {
     }
 }
 
+/// Parse a style color (`#RRGGBB`) into a GPUI rgb value. Styles are
+/// validated at edit time, so the fallback only guards hand-edited files.
+fn parse_hex_rgb(color: &str) -> u32 {
+    u32::from_str_radix(color.trim().trim_start_matches('#'), 16).unwrap_or(0xFFFFFF)
+}
+
+fn font_weight_for(weight: u16) -> gpui::FontWeight {
+    if weight >= 700 {
+        gpui::FontWeight::BOLD
+    } else if weight >= 500 {
+        gpui::FontWeight::MEDIUM
+    } else {
+        gpui::FontWeight::NORMAL
+    }
+}
+
 fn status_badge(status: LayerStatus) -> Badge {
     match status {
         LayerStatus::Ready => Badge::new("ready"),
@@ -44,6 +60,41 @@ impl Render for Preview {
         let duration = state.duration_ticks().max(1);
         let progress = (frame.at_ticks as f64 / duration as f64).clamp(0.0, 1.0);
         let playing = state.playing;
+        // Text overlays paint over the monitor at their styled canvas
+        // position (export renders the same style via drawtext). The
+        // anchor shift is estimated from font size + copy length because
+        // GPUI has no %-translate; left-anchored styles (lower thirds)
+        // land exactly, centered ones approximately.
+        let mut text_overlays: Vec<gpui::AnyElement> = Vec::new();
+        let monitor_scale = 260.0 / state.project.height.max(1) as f32;
+        for text in &frame.texts {
+            let style = &text.style;
+            let font_px = (style.font_size_px * monitor_scale).clamp(9.0, 64.0);
+            let anchor = style
+                .anchor
+                .clone()
+                .unwrap_or(vicut_core::TextPosition { x: 0.5, y: 0.5 });
+            let est_w = (font_px * 0.62) * style.text.chars().count().max(1) as f32;
+            let mut element = div()
+                .absolute()
+                .left(relative(style.position.x.clamp(0.0, 1.0)))
+                .top(relative(style.position.y.clamp(0.0, 1.0)))
+                .ml(px(-est_w * anchor.x))
+                .mt(px(-font_px * 1.2 * anchor.y))
+                .text_size(px(font_px))
+                .font_weight(font_weight_for(style.font_weight))
+                .text_color(gpui::rgb(parse_hex_rgb(&style.color)))
+                .opacity(text.opacity.clamp(0.0, 1.0));
+            if let Some(background) = &style.background {
+                let pad = background.padding_px.unwrap_or(10.0) * monitor_scale;
+                element = element
+                    .bg(gpui::rgba((parse_hex_rgb(&background.color) << 8) | 0xBF))
+                    .p(px(pad.clamp(2.0, 24.0)))
+                    .rounded(px(4.0));
+            }
+            element = element.child(style.text.clone());
+            text_overlays.push(element.into_any_element());
+        }
         let editor = self.editor.clone();
         if state.preview_decode_key().is_some() {
             let decode_editor = editor.clone();
@@ -274,6 +325,7 @@ impl Render for Preview {
                         .muted()
                         .into_any_element(),
                     })
+                    .children(text_overlays)
                     .child(
                         div()
                             .absolute()

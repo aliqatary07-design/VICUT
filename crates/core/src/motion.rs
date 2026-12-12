@@ -61,7 +61,12 @@ pub enum Easing {
     EaseOutCubic,
     EaseInOutCubic,
     Smooth,
-    Bezier { x1: f32, y1: f32, x2: f32, y2: f32 },
+    Bezier {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,7 +99,8 @@ pub fn cubic_bezier_easing(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
         3.0 * (1.0 - s) * (1.0 - s) * s * y1 + 3.0 * (1.0 - s) * s * s * y2 + s * s * s
     }
     fn sample_dx(s: f32, x1: f32, x2: f32) -> f32 {
-        3.0 * (1.0 - s) * (1.0 - s) * x1 + 6.0 * (1.0 - s) * s * (x2 - x1)
+        3.0 * (1.0 - s) * (1.0 - s) * x1
+            + 6.0 * (1.0 - s) * s * (x2 - x1)
             + 3.0 * s * s * (1.0 - x2)
     }
     let mut s = x;
@@ -390,7 +396,11 @@ pub fn source_offset_for(
     rel: i64,
 ) -> f32 {
     match time_map {
-        Some(tm) if tm.freeze => tm.freeze_offset.map(|t| t.as_ticks() as f32).unwrap_or(0.0).max(0.0),
+        Some(tm) if tm.freeze => tm
+            .freeze_offset
+            .map(|t| t.as_ticks() as f32)
+            .unwrap_or(0.0)
+            .max(0.0),
         Some(tm) if !tm.remap_keys.is_empty() => {
             evaluate_remap(duration, &tm.remap_keys, rel).max(-1_000_000_000.0)
         }
@@ -399,9 +409,7 @@ pub fn source_offset_for(
                 - integrate_speed(base_speed, duration, &tm.speed_keys, 0, rel)
         }
         Some(tm) => integrate_speed(base_speed, duration, &tm.speed_keys, 0, rel),
-        None => {
-            (rel.clamp(0, duration.as_ticks().max(0)) as f64 * base_speed as f64) as f32
-        }
+        None => (rel.clamp(0, duration.as_ticks().max(0)) as f64 * base_speed as f64) as f32,
     }
 }
 
@@ -439,18 +447,40 @@ mod tests {
         // CSS ease (0.25, 0.1, 0.25, 1.0) at 0.5 ≈ 0.802.
         let eased = apply_easing(
             0.5,
-            Easing::Bezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+            Easing::Bezier {
+                x1: 0.25,
+                y1: 0.1,
+                x2: 0.25,
+                y2: 1.0,
+            },
         );
         assert!((eased - 0.802).abs() < 0.005, "bezier(0.5) = {eased}");
         // Identity handles are linear.
-        let linear = apply_easing(0.37, Easing::Bezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 });
+        let linear = apply_easing(
+            0.37,
+            Easing::Bezier {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            },
+        );
         assert!((linear - 0.37).abs() < 1e-4);
     }
 
     #[test]
     fn static_base_resolves_without_keys() {
-        let base = ClipTransform { x: Some(10.0), rotation: Some(45.0), ..Default::default() };
-        let m = resolve_motion(MediaTime::from_ticks(0), &[], &base, MediaTime::from_ticks(500));
+        let base = ClipTransform {
+            x: Some(10.0),
+            rotation: Some(45.0),
+            ..Default::default()
+        };
+        let m = resolve_motion(
+            MediaTime::from_ticks(0),
+            &[],
+            &base,
+            MediaTime::from_ticks(500),
+        );
         assert_eq!(m.x, 10.0);
         assert_eq!(m.rotation, 45.0);
         assert_eq!(m.opacity, 1.0);
@@ -459,7 +489,10 @@ mod tests {
 
     #[test]
     fn keys_override_static_base() {
-        let base = ClipTransform { x: Some(10.0), ..Default::default() };
+        let base = ClipTransform {
+            x: Some(10.0),
+            ..Default::default()
+        };
         let keys = [Keyframe {
             id: "k".to_string(),
             prop: AnimProp::X,
@@ -467,7 +500,12 @@ mod tests {
             value: 99.0,
             easing: Easing::Linear,
         }];
-        let m = resolve_motion(MediaTime::from_ticks(100), &keys, &base, MediaTime::from_ticks(100));
+        let m = resolve_motion(
+            MediaTime::from_ticks(100),
+            &keys,
+            &base,
+            MediaTime::from_ticks(100),
+        );
         assert_eq!(m.x, 99.0);
     }
 
@@ -475,14 +513,26 @@ mod tests {
     fn speed_ramps_integrate_exactly() {
         let dur = MediaTime::from_ticks(1000);
         let keys = vec![
-            SpeedKey { id: "a".to_string(), time: MediaTime::from_ticks(0), speed: 1.0 },
-            SpeedKey { id: "b".to_string(), time: MediaTime::from_ticks(1000), speed: 3.0 },
+            SpeedKey {
+                id: "a".to_string(),
+                time: MediaTime::from_ticks(0),
+                speed: 1.0,
+            },
+            SpeedKey {
+                id: "b".to_string(),
+                time: MediaTime::from_ticks(1000),
+                speed: 3.0,
+            },
         ];
         // Trapezoid: (1+3)/2 * 1000 = 2000.
         assert!((integrate_speed(1.0, dur, &keys, 0, 1000) - 2000.0).abs() < 1e-3);
         assert!((evaluate_speed(1.0, dur, &keys, 500) - 2.0).abs() < 1e-6);
         // Reverse mirrors the integral.
-        let tm = ClipTimeMap { reverse: true, speed_keys: keys, ..Default::default() };
+        let tm = ClipTimeMap {
+            reverse: true,
+            speed_keys: keys,
+            ..Default::default()
+        };
         assert!((source_offset_for(1.0, dur, Some(&tm), 0) - 2000.0).abs() < 1e-3);
         assert!((source_offset_for(1.0, dur, Some(&tm), 1000)).abs() < 1e-3);
     }
@@ -499,8 +549,16 @@ mod tests {
         assert_eq!(source_offset_for(1.0, dur, Some(&tm), 777), 42.0);
         let tm2 = ClipTimeMap {
             remap_keys: vec![
-                RemapKey { id: "a".to_string(), time: MediaTime::from_ticks(0), source: MediaTime::from_ticks(100) },
-                RemapKey { id: "b".to_string(), time: MediaTime::from_ticks(1000), source: MediaTime::from_ticks(100) },
+                RemapKey {
+                    id: "a".to_string(),
+                    time: MediaTime::from_ticks(0),
+                    source: MediaTime::from_ticks(100),
+                },
+                RemapKey {
+                    id: "b".to_string(),
+                    time: MediaTime::from_ticks(1000),
+                    source: MediaTime::from_ticks(100),
+                },
             ],
             ..Default::default()
         };

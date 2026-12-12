@@ -48,6 +48,26 @@ pub struct PreviewLayer {
     pub opacity: f32,
     /// Source-media timestamp for this frame, in ticks.
     pub source_ticks: i64,
+    /// Fractional source window `[x, y, w, h]` the painter may reveal
+    /// (wipe transitions); `None` paints the whole frame.
+    pub reveal: Option<[f32; 4]>,
+    /// Canvas-fraction translate applied before painting (slide
+    /// transitions); `[0, 0]` is unshifted.
+    pub offset: [f32; 2],
+    /// Clip color grade (Exposure/Brightness/Contrast/Saturation/
+    /// Temperature effects folded into one value).
+    pub grade: vicut_core::ColorGrade,
+}
+
+/// One active text clip at the playhead. Text paints as a native GPUI
+/// overlay in the monitor (crisp fonts); export renders the same style
+/// through FFmpeg `drawtext`, so both share this one source of truth.
+#[derive(Clone, Debug)]
+pub struct PreviewText {
+    pub clip_id: String,
+    pub style: vicut_core::TextStyle,
+    /// Evaluated motion opacity × fade envelope at the playhead.
+    pub opacity: f32,
 }
 
 /// One composed preview frame: layers plus live captions.
@@ -56,10 +76,14 @@ pub struct PreviewFrame {
     pub at_ticks: i64,
     pub timecode: String,
     pub layers: Vec<PreviewLayer>,
+    /// Active text clips (painted over the monitor, never decoded).
+    pub texts: Vec<PreviewText>,
     pub captions: Vec<String>,
-    /// Adjustment grades covering the playhead (count only; the pixel
-    /// pipeline applies them later).
+    /// Adjustment grades covering the playhead (count; `grade` is the
+    /// folded value the pixel pipeline applies after compositing).
     pub grade_count: usize,
+    /// Folded adjustment grade (identity when no adjustment covers).
+    pub grade: vicut_core::ColorGrade,
     /// Clip asset ids with no session asset (relink hint for the UI).
     pub missing_assets: Vec<String>,
 }
@@ -103,6 +127,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
     }
 
     let mut layers = Vec::new();
+    let mut texts: Vec<PreviewText> = Vec::new();
     let mut missing_assets = Vec::new();
 
     for (track, clip) in active_clips(project, at) {
@@ -111,6 +136,17 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         }
         // Adjustment layers grade; they are not picture.
         if clip.adjustment.is_some() {
+            continue;
+        }
+        // Text clips paint as monitor overlays (and as drawtext in
+        // export); they never decode media.
+        if let Some(style) = &clip.text {
+            let motion = resolve_motion(clip.start, &clip.keyframes, &clip.transform, at);
+            texts.push(PreviewText {
+                clip_id: clip.id.clone(),
+                style: style.clone(),
+                opacity: (motion.opacity * fade_factor(clip, at)).clamp(0.0, 1.0),
+            });
             continue;
         }
         let order = order_of.get(&track.id).copied().unwrap_or(usize::MAX);
@@ -134,6 +170,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                     expanded.source_in.as_ticks()
                         + ((at.as_ticks() - abs_start) as f64 * expanded.speed as f64).round()
                             as i64,
+                    vicut_core::ColorGrade::default(),
                     assets,
                     &mut missing_assets,
                 ));
@@ -182,9 +219,100 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
             asset_id.as_deref(),
             opacity,
             source_ticks,
+            vicut_core::ColorGrade::from_effects(&clip.effects),
             assets,
             &mut missing_assets,
         ));
+    }
+
+    // Transition mixing: scale opacity and set wipe/slide geometry on both
+    // neighbours. The centered window straddles the cut, so one side often
+    // sits outside its clip range — synthesize that layer from the
+    // neighbour's media at the extrapolated source time (the same handles
+    // export extends segments into). Zoom/Blur have no geometry in the
+    // media compositor and ride the crossfade opacity only.
+    for track in all_tracks(project)
+        .iter()
+        .filter(|t| t.kind != TrackKind::Audio && !t.muted && t.visible)
+    {
+        let Some(resolved) = vicut_core::resolve_transition_at(track, &project.transitions, at)
+        else {
+            continue;
+        };
+        let progress = resolved.progress;
+        let direction = vicut_core::transition_direction_of(&resolved.transition);
+        let order = order_of.get(&track.id).copied().unwrap_or(usize::MAX);
+        for (neighbour, role) in [
+            (resolved.left.clone(), vicut_core::TransitionRole::Outgoing),
+            (resolved.right.clone(), vicut_core::TransitionRole::Incoming),
+        ] {
+            let Some(clip) = neighbour else {
+                continue;
+            };
+            let mix = vicut_core::transition_opacity(
+                resolved.transition.kind,
+                progress,
+                role,
+                resolved.kind,
+            );
+            let mut apply_geometry = |layer: &mut PreviewLayer| {
+                if resolved.kind == vicut_core::TransitionPlacementKind::Cross {
+                    match resolved.transition.kind {
+                        vicut_core::TransitionType::Wipe
+                            if role == vicut_core::TransitionRole::Incoming =>
+                        {
+                            layer.reveal =
+                                Some(vicut_core::transition_wipe_rect(progress, direction));
+                        }
+                        vicut_core::TransitionType::Slide => {
+                            layer.offset =
+                                vicut_core::transition_slide_offset(progress, direction, role);
+                        }
+                        _ => {}
+                    }
+                }
+            };
+            if let Some(layer) = layers.iter_mut().find(|layer| layer.clip_id == clip.id) {
+                layer.opacity *= mix;
+                apply_geometry(layer);
+                continue;
+            }
+            if resolved.kind != vicut_core::TransitionPlacementKind::Cross {
+                continue;
+            }
+            // Pre/post-roll half of the window: synthesize the layer.
+            let (asset_id, source_ticks) = if let Some(multicam) = &clip.multicam {
+                match vicut_core::resolve_multicam_source(multicam) {
+                    Some(angle) => (
+                        angle.asset_id.clone(),
+                        angle.source_in.as_ticks()
+                            + ((at.as_ticks() - clip.start.as_ticks()) as f64 * clip.speed as f64)
+                                .round() as i64,
+                    ),
+                    None => (None, clip.source_in.as_ticks()),
+                }
+            } else {
+                (
+                    clip.asset_id.clone(),
+                    clip.source_in.as_ticks()
+                        + ((at.as_ticks() - clip.start.as_ticks()) as f64 * clip.speed as f64)
+                            .round() as i64,
+                )
+            };
+            let mut layer = layer_for(
+                &clip.id,
+                &clip.name,
+                order,
+                asset_id.as_deref(),
+                mix,
+                source_ticks,
+                vicut_core::ColorGrade::from_effects(&clip.effects),
+                assets,
+                &mut missing_assets,
+            );
+            apply_geometry(&mut layer);
+            layers.push(layer);
+        }
     }
 
     layers.sort_by(|a, b| {
@@ -198,8 +326,13 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         .map(|c: &&CaptionCue| c.text.clone())
         .collect();
 
-    // Grades covering the playhead (video lanes only, visible + unmuted).
-    let grade_count = all_tracks(project)
+    // Grades covering the playhead (video lanes only, visible + unmuted):
+    // counted, and folded field-wise (later adjustments override only the
+    // fields they actually set, so one adjustment clip's identity fields
+    // never erase another's grade).
+    let mut grade_count = 0;
+    let mut grade = vicut_core::ColorGrade::default();
+    for adjustment_clip in all_tracks(project)
         .iter()
         .filter(|t| t.kind != TrackKind::Audio && !t.muted && t.visible)
         .flat_map(|t| t.clips.iter())
@@ -208,7 +341,30 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 && at.as_ticks() >= c.start.as_ticks()
                 && at.as_ticks() < c.end().as_ticks()
         })
-        .count();
+    {
+        grade_count += 1;
+        let Some(adjustment) = &adjustment_clip.adjustment else {
+            continue;
+        };
+        let folded = vicut_core::ColorGrade::from_effects(
+            &vicut_core::adjustment_effective_effects(adjustment),
+        );
+        if folded.exposure != 0.0 {
+            grade.exposure = folded.exposure;
+        }
+        if folded.brightness != 1.0 {
+            grade.brightness = folded.brightness;
+        }
+        if folded.contrast != 1.0 {
+            grade.contrast = folded.contrast;
+        }
+        if folded.saturation != 1.0 {
+            grade.saturation = folded.saturation;
+        }
+        if folded.temperature != 0.0 {
+            grade.temperature = folded.temperature;
+        }
+    }
 
     missing_assets.sort();
     missing_assets.dedup();
@@ -217,8 +373,10 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         at_ticks: at.as_ticks(),
         timecode: project.fps.timecode(at),
         layers,
+        texts,
         captions,
         grade_count,
+        grade,
         missing_assets,
     }
 }
@@ -231,6 +389,7 @@ fn layer_for(
     asset_id: Option<&str>,
     opacity: f32,
     source_ticks: i64,
+    grade: vicut_core::ColorGrade,
     assets: &[DesktopAsset],
     missing_assets: &mut Vec<String>,
 ) -> PreviewLayer {
@@ -267,6 +426,9 @@ fn layer_for(
         path,
         opacity,
         source_ticks,
+        reveal: None,
+        offset: [0.0, 0.0],
+        grade,
     }
 }
 
@@ -382,6 +544,96 @@ mod tests {
         // 3/4 through the fade-out: remaining 15_000 of 60_000 => 0.25 gain.
         let frame = compose_preview(&project, &assets, MediaTime::from_ticks(105_000));
         assert!((frame.layers[0].opacity - 0.25).abs() < f32::EPSILON);
+    }
+
+    fn session_asset() -> Vec<DesktopAsset> {
+        vec![DesktopAsset {
+            id: "asset_1".to_string(),
+            name: "a.mp4".to_string(),
+            kind: crate::media::MediaKind::Video,
+            mime_type: "video/mp4".to_string(),
+            size_bytes: 10,
+            path: std::path::PathBuf::from("a.mp4"),
+            duration_ticks: 0,
+            width: None,
+            height: None,
+            fps_num: None,
+            fps_den: None,
+            has_video: false,
+            has_audio: false,
+            thumbnail: None,
+            waveform: None,
+            missing: false,
+        }]
+    }
+
+    fn two_clip_project(kind: vicut_core::TransitionType) -> Project {
+        let mut project =
+            Project::new("p", "Trans", 320, 240, FrameRate::fps30(), "main").expect("project");
+        let mut a = leaf_clip("a", "main", 0, 60_000);
+        a.asset_id = Some("asset_1".to_string());
+        let mut b = leaf_clip("b", "main", 60_000, 60_000);
+        b.asset_id = Some("asset_1".to_string());
+        project.tracks.main.add_clip(a).expect("clip a");
+        project.tracks.main.add_clip(b).expect("clip b");
+        project.transitions.push(vicut_core::ClipTransition {
+            id: "t1".to_string(),
+            track_id: "main".to_string(),
+            at: MediaTime::from_ticks(60_000),
+            duration: MediaTime::from_ticks(12_000),
+            kind,
+            direction: Some(vicut_core::TransitionDirection::Left),
+        });
+        project
+    }
+
+    #[test]
+    fn text_clips_become_texts_not_layers() {
+        let mut project = demo_project();
+        let mut title = leaf_clip("title", "main", 0, 120_000);
+        title.text = Some(vicut_core::lower_third_preset("Hello VICUT"));
+        project.tracks.main.clips.push(title);
+        let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(10_000));
+        assert_eq!(frame.layers.len(), 1, "only the media clip is a layer");
+        assert_eq!(frame.texts.len(), 1);
+        assert_eq!(frame.texts[0].style.text, "Hello VICUT");
+        assert!((frame.texts[0].opacity - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn dissolve_mixes_both_neighbours_at_window_midpoint() {
+        let project = two_clip_project(vicut_core::TransitionType::CrossDissolve);
+        // Window is [54_000, 66_000): at the cut, progress is exactly 0.5
+        // and clip a must be synthesized from its post-roll handle.
+        let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(60_000));
+        assert_eq!(frame.layers.len(), 2);
+        for layer in &frame.layers {
+            assert!(
+                (layer.opacity - 0.5).abs() < 1e-4,
+                "clip {} opacity {} should be ~0.5",
+                layer.clip_id,
+                layer.opacity
+            );
+        }
+    }
+
+    #[test]
+    fn wipe_reveals_the_incoming_clip_only() {
+        let project = two_clip_project(vicut_core::TransitionType::Wipe);
+        let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(60_000));
+        let incoming = frame
+            .layers
+            .iter()
+            .find(|l| l.clip_id == "b")
+            .expect("incoming");
+        assert_eq!(incoming.reveal, Some([0.0, 0.0, 0.5, 1.0]));
+        assert!((incoming.opacity - 1.0).abs() < f32::EPSILON);
+        let outgoing = frame
+            .layers
+            .iter()
+            .find(|l| l.clip_id == "a")
+            .expect("outgoing");
+        assert_eq!(outgoing.reveal, None);
     }
 
     #[test]
