@@ -277,15 +277,22 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
 pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Vec<DesktopAsset>) {
     // Resolve binaries once (Settings > Engine override honored) instead
     // of re-discovering per asset/stage.
-    let ffmpeg_path = editor.read_with(cx, |state, _cx| state.settings.ffmpeg_path.clone());
-    let override_path = if ffmpeg_path.trim().is_empty() {
-        None
-    } else {
-        Some(std::path::PathBuf::from(&ffmpeg_path))
-    };
+    // `read_with` on an `AsyncApp` returns `Result<R, anyhow::Error>`; a
+    // failure here means the editor entity is gone, so surface it through
+    // the same bins error the per-asset statuses already report.
     let bins: Result<vicut_media::MediaBinaries, String> =
-        vicut_media::MediaBinaries::discover_with_override(override_path.as_deref())
-            .map_err(|error| error.to_string());
+        match editor.read_with(cx, |state, _cx| state.settings.ffmpeg_path.clone()) {
+            Ok(ffmpeg_path) => {
+                let override_path = if ffmpeg_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(&ffmpeg_path))
+                };
+                vicut_media::MediaBinaries::discover_with_override(override_path.as_deref())
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => Err(format!("editor state unavailable: {error}")),
+        };
     cx.spawn(async move |cx| {
         for asset in assets {
             let is_image = matches!(asset.kind, MediaKind::Image);
