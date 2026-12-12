@@ -6,6 +6,11 @@ members = [
   'crates/media',
   'crates/cli',
   'crates/plugin',
+  'crates/engine-api',
+  'crates/gpu',
+  'crates/audio',
+  'crates/text',
+  'crates/export',
 ]
 
 [workspace.package]

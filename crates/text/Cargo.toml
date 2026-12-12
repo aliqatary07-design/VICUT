@@ -1,0 +1,13 @@
+[package]
+name = "vicut-text"
+description = "VICUT text engine crate (V2). Phase 0 ships Arabic/RTL direction detection over vicut-core text styles; full shaping/rasterization lands in Phase 5."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_text"
+path = "src/lib.rs"
+
+[dependencies]
+vicut-core = { path = "../core" }

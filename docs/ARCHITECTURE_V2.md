@@ -1,0 +1,238 @@
+# VICUT — Architecture V2 (10-Agent Swarm Blueprint)
+
+Status: **Phase 0 implemented** (see §7 for verification metrics).
+Supersedes the crate-topology portions of `PLAN.md` Milestones 7+; the
+product rules in `AGENTS.md` remain binding and win on any conflict.
+
+## 1. Mission and non-negotiables
+
+Transform VICUT from the working GPUI/ffmpeg-pipe prototype (Milestones
+1–6, shipped) into a self-contained native NLE:
+
+1. **Zero external binaries in the primary engine.** No per-frame
+   `ffmpeg.exe` subprocesses for playback, scrubbing, audio, or export.
+   Windows-first native decode/encode (Media Foundation + D3D11VA),
+   pure-Rust demux/audio (`symphonia`), GPU compositing (`wgpu`/WGSL),
+   real-time audio (`cpal`). An ffmpeg fallback may survive only as an
+   isolated bridge for exotic codecs the OS cannot decode — never as the
+   primary path, and it must be named as such in the UI.
+2. **MENA-first.** Pixel-identical Arabic RTL text in preview *and*
+   export (shaping, not just direction), bilingual LTR/RTL UI, opt-in
+   on-device Arabic+English captions.
+3. **Zero-defect discipline.** Every commit compiles with
+   `RUSTFLAGS="-D warnings"`, zero `#[allow(dead_code)]`, zero
+   placeholder/stub UI, zero silent failures, zero blocking work in
+   `render()` or in an audio callback. Settings-first: every cap, path,
+   resolution and backend choice is an `AppSettings` field with a UI
+   control (AGENTS.md rule 1).
+
+## 2. The 10-agent org (ownership boundaries)
+
+No agent approves its own code. Every change passes the 5-stage loop in
+§5: Spec (A01) → Parallel implementation (A02–A08) → Adversarial review
+(A09 + consuming peer) → Test/benchmark gate (A10) → Commit + green CI
+(A01). Independent crates are worked in parallel; shared contracts are
+locked by A01 *before* implementation starts.
+
+| ID | Codename | Owns | Phase 0 deliverable |
+|---|---|---|---|
+| A01 | ARCHITECT | Workspace topology, `crates/engine-api` contracts, this document, phase gates | This blueprint; locked Phase 0 contracts |
+| A02 | MEDIA-ENGINE | `crates/media` (MF/`symphonia` decode, seek index, proxies) | — (Phase 1) |
+| A03 | GPU-RENDER | `crates/gpu` (`wgpu`/WGSL, scopes) | CPU **reference compositor** behind the `Compositor` trait — the golden model Phase 2 must pixel-match |
+| A04 | AUDIO-DSP | `crates/audio` (`cpal`, mixer, master clock) | `MasterClock` (sample-count authority) + click-free `linear_gain` |
+| A05 | CORE-NLE | `crates/core` (timeline model, undo, keyframes) | Unchanged; its `MediaTime`/`BlendMode`/`TextStyle` are the shared vocabulary |
+| A06 | EXPORT-IO | `crates/export` (native HW encode, queue, interchange) | `ExportJob` guarded state machine + progress/revision contract |
+| A07 | ARABIC-AI | `crates/text`, `crates/ai` (shaping, captions) | RTL/LTR `direction_of` first-strong contract over core styles |
+| A08 | UI-UX | `apps/desktop` (GPUI) | Unchanged in Phase 0 (no consumer wiring yet — see §6) |
+| A09 | REVIEWER | Adversarial audit gate for every diff | Phase 0 audit (§7) |
+| A10 | QA-PERF | Tests, parity/drift/perf gates, CI | Phase 0 verification run (§7) |
+
+## 3. Crate topology (target, with Phase 0 state)
+
+```
+apps/desktop            GPUI app (single EditorState entity)      [existing]
+crates/
+  core        vicut-core        timeline model, ticks, validation  [existing, unchanged]
+  media       vicut-media       decode/probe/composite/export      [existing; native impl = Phase 1]
+  cli         vicut-cli         headless validate/inspect/export   [existing]
+  plugin      vicut-plugin      plugin sandbox                     [existing, out of V2 critical path]
+  engine-api  vicut-engine-api  LOCKED CONTRACTS (below)            [Phase 0: new]
+  gpu         vicut-gpu         wgpu compositor + scopes           [Phase 0: reference impl]
+  audio       vicut-audio       cpal master-clock mixer + DSP      [Phase 0: clock + gain ramp]
+  text        vicut-text        Arabic shaping + caption render    [Phase 0: direction contract]
+  export      vicut-export      MF HW encode + queue + interchange [Phase 0: job state machine]
+```
+
+Notes:
+
+- `crates/media-intelligence` is an orphan crate (its own `[workspace]`
+  table excludes it from the workspace). It is **not** part of V2
+  topology and is left untouched by Phase 0; A01 will schedule its
+  adoption or removal explicitly — silently absorbing it into the
+  workspace would break the zero-warning gate.
+- New crates have **zero new external dependencies** in Phase 0 (only
+  `vicut-core` / `vicut-engine-api` path deps). `wgpu`, `windows`,
+  `cpal`, `symphonia`, `ringbuf` are added in the phase that first
+  implements against them, with signatures verified against the pinned
+  crate source / Context7 at that time — never guessed.
+- Dependency direction is one-way: `engine-api → core`;
+  `gpu/audio → engine-api + core`; `export → engine-api`; `text → core`
+  (the unused `vicut-core` dependency was removed from `vicut-export`);
+  `desktop/cli → media, engine-api, gpu, audio, text, export`.
+  `core` never depends on an engine crate; nothing depends on GPUI
+  outside `apps/desktop`.
+
+## 4. Locked Phase 0 contracts (`crates/engine-api`)
+
+Only surface with a first implementation or a test-proven consumer is
+declared (AGENTS.md: no speculative dead code). Deferred traits are
+listed in §6 with their landing phase.
+
+| Contract | Definition | First implementation / consumer |
+|---|---|---|
+| `CanvasSize::new/validate/pixel_count/byte_len` | checked, overflow-safe canvas math | `VideoFrame::new`, `vicut-gpu`, `vicut-export` |
+| `VideoFrame` | BGRA bytes, length == `w*h*4` enforced | `vicut-gpu` reference compositor; test-stub decoders (no production `VideoDecoder` impl until Phase 1) |
+| `AudioBuffer` | interleaved finite `f32`, whole frames; rounded-to-nearest `duration()`/`end()` in ticks (never summed into a position — see invariants below) | `AudioDecoder` impls; `vicut-audio` clock agreement test |
+| `Revision(u64)` | monotonic job generation token (stale results discarded) | `ExportJob` (bumps once per transition/progress change) |
+| `CompositeLayer` | frame + core `BlendMode` + validated opacity | `vicut-gpu` |
+| `EngineError` / `EngineResult` | typed boundary errors, always user-surfaceable | `engine-api`, `gpu`, `audio`, `export` (`text` depends on `core` only in Phase 0) |
+| `trait VideoDecoder` | `decode_at(MediaTime)`, `duration()` | test stub now; `vicut-media` MF impl Phase 1 |
+| `trait AudioDecoder` | `decode_range(start, duration)` | test stub now; `vicut-media`/`symphonia` Phase 1 |
+| `trait Compositor` | `composite(&[CompositeLayer], CanvasSize, MediaTime)` | `ReferenceCompositor` (Phase 0) → wgpu (Phase 2), same signature |
+
+Invariants: ticks are `vicut_core::MediaTime` (120_000/sec) everywhere —
+float seconds never cross the engine boundary; frames are BGRA
+(AGENTS.md rule 5); errors are typed, never `.ok()`-swallowed. Struct
+fields are public following `vicut-core` style, so invariants are
+enforced at construction (`new`) and engine consumers revalidate before
+indexing (the gpu compositor does) — a hand-built struct literal bypasses
+construction checks by design; `pixel_count()`/`byte_len()` are pure
+arithmetic and do not self-enforce, but checked construction (`new`/
+`validate`, incl. the `MAX_CANVAS_PIXELS` 67_108_864 px ceiling) bounds
+every allocation in in-repo consumers, which revalidate before use.
+Audio positions derive from absolute sample indices (`MasterClock`);
+per-block tick durations round to the nearest tick and must never be
+summed into a position.
+
+## 5. Collaboration protocol (every milestone)
+
+1. **Spec (A01):** exact trait signatures + acceptance criteria published
+   before code; work partitioned by crate for parallel agents.
+2. **Implement (A02–A08):** inside owned crates only, against locked
+   contracts. No `todo!()`, no stubs presented as features, no
+   `#[allow(dead_code)]`.
+3. **Review (A09 + consuming peer):** grep-verified checklist — no dead
+   symbols, exact dependency signatures verified in source, bounded
+   memory via `AppSettings`, no UI/audio-thread blocking, settings-first.
+4. **Verify (A10):** `cargo fmt --check` over the gated package list
+   (see `.github/workflows/build-desktop.yml`; `vicut-plugin` excluded
+   until its format debt is scheduled),
+   `RUSTFLAGS="-D warnings" cargo test` over core/media/cli plus the
+   five V2 crates (the desktop crate's `#[cfg(test)]` code is not
+   compiled by this gate — accepted gap, §8; only its release build is
+   CI-checked; `vicut-plugin`
+   excluded — it was never in the gate, pulls `windows-sys` needing
+   `dlltool.exe` on GNU toolchains, and joins when next touched),
+   plus phase-specific parity/perf gates
+   (GPU-vs-reference pixel tests, A/V drift < 8 ms, composite < 4 ms).
+5. **Ship (A01):** atomic `type(scope): summary` commits; **green
+   `windows-latest` CI required before the next phase starts.** On CI
+   failure the owning agent + A09 fix the root cause *and sweep the whole
+   touched crate for the same error class* before re-pushing (rustc
+   aborts early; first errors are never the only ones).
+
+## 6. Migration path off ffmpeg pipes (phased, gate-kept)
+
+The current engine (`crates/media`: child-process ffmpeg/ffprobe,
+pipe decode, filter-graph export) stays the shipping fallback until each
+replacement passes its parity gate. Cutover is per-capability, never
+big-bang:
+
+| Phase | Replaces | With | Exit gate (abridged) |
+|---|---|---|---|
+| 0 | — | Contracts + reference/test primitives (§3–4); CI fmt + workspace tests | Zero warnings; all prior tests green |
+| 1 | Pipe decode/playback + rodio-class audio | MF `IMFSourceReader`+D3D11VA decode (frame-accurate CFR/VFR seek table), `symphonia` audio, `cpal` thread, `MasterClock` authority, smart proxies; shadow-compare MF vs ffmpeg probe results, surface mismatches | 1080p/4K locked 30/60 fps, A/V drift < 8 ms, 0 MB binaries on playback path |
+| 2 | CPU pixel pass + ffmpeg preview filters | `wgpu` compositor behind `Compositor`: transforms, grading, .cube LUT, transitions, masks, chroma, scopes | Headless golden tests pixel-match `ReferenceCompositor`; < 4 ms/frame for 3×1080p layers |
+| 3 | Prototype GPUI panels | Direct-manipulation UI: real text/scrub inputs, canvas gizmos, snapping timeline, keyframe lane, `Ctrl+K`, RTL/LTR UI | Full project edit (import→cut→grade→export) with mouse+keyboard only |
+| 4 | Chunked PCM mixer | Mixer panel, fades/crossfades, EQ/comp/gate/ducking, LUFS targets | Zero clicks; LUFS within ±0.5 in automated tests |
+| 5 | drawtext export text | Shaping text engine into `vicut-gpu` (identical preview/export), caption track, opt-in local Whisper-class captions | Arabic+harakat golden pixel test; SRT/ASS round-trip |
+| 6 | ffmpeg filter-graph export | `crates/export`: GPU frames → MF `IMFSinkWriter` HW encode (NVENC/QSV/AMF, honest encoder reporting), batch queue, EDL/FCPXML/OTIO | Headless export matches preview frame-for-frame, faster than realtime, 0 external binaries; then remove ffmpeg bundling from CI |
+| 7 | — | Media bins/relink, `.vicutpack`, diagnostics HUD, soak gate, installer/portable release | 10-min soak: no leaks/crashes, < 8 ms drift, deterministic save/reload/export |
+
+Deferred contracts (declared only with their first implementation, per
+§4): `HardwareEncoder` (Phase 6, with the MF sink writer), `TextRenderer`
+(Phase 5, with the shaping rasterizer), `crates/ai` (Phase 5). The
+desktop app consumes the new crates starting Phase 1 (`MasterClock` +
+decoder swap); Phase 0 intentionally wires nothing into GPUI so the
+shipping Milestone 6 app is untouched.
+
+## 7. Phase 0 verification (A09 audit + A10 gate)
+
+Recorded at commit time; reproduced by the commands in §5 step 4 plus
+`git diff` audit. Baseline before Phase 0: 141 tests green
+(71 core + 54 media + 16 cli). Phase 0 adds:
+
+- `vicut-engine-api`: 6 tests (canvas overflow + pixel ceiling, frame
+  length, audio duration math incl. round-to-nearest, revision, opacity,
+  trait stubs)
+- `vicut-gpu`: 9 tests (transparent matte, opaque, half-opacity blend,
+  multiply/screen formulas, zero-opacity no-op, separable modes over
+  transparent and semi-transparent destinations, oversized-canvas
+  rejection, size-mismatch error)
+- `vicut-audio`: 5 tests (clock derivation, zero-rate rejection,
+  buffer/clock tick agreement, gain ramp incl. non-finite fail-safety,
+  round-to-nearest ticks + saturating advance)
+- `vicut-text`: 5 tests (Arabic RTL, neutral/LTR defaults, digit/mark-led
+  text is not RTL, first-strong mixed text, core-style direction/validity)
+- `vicut-export`: 6 tests (happy path, invalid transitions, monotonic
+  progress bounds + revision discipline, actionable failure reason,
+  construction validation, zero-frame job)
+
+Total after Phase 0: **172 tests green** (141 baseline + 31 new),
+`RUSTFLAGS="-D warnings"`, exit 0, reproduced locally.
+
+A09 findings fixed during Phase 0 (examples of the sweep rule):
+`ExportJob::complete()` originally snapped progress before validating
+state, so a rejected transition still mutated the job — fixed and
+covered by the invalid-transition test. The unused `vicut-core`
+dependency in `crates/export` was removed rather than kept "for later".
+A09 round 1 (FAIL → fixed): CSS separable-blend formula corrected for
+transparent destinations in `vicut-gpu`; `MAX_CANVAS_PIXELS` ceiling +
+`try_reserve_exact` bound compositor allocations; tick conversion rounds
+to nearest with the absolute-sample-index rule documented; `direction_of`
+counts only letters as RTL-strong (digits, every Mn mark in the
+Arabic/Hebrew blocks, and tatweel skipped — A09 rounds 2–3 completed
+the mark enumeration after U+0653/U+05C1/U+FB1E/U+0897 counterexamples;
+the enumeration is pinned to the toolchain's Unicode version and must
+be re-verified when rustc's Unicode data advances);
+dead pub getters (`VideoFrame::canvas`, `MasterClock::sample_rate`,
+`ExportJob` id/canvas/total getters, `gpu::composite_layers`,
+`Revision::get`) deleted; export progress made monotonic and
+`ExportJob::fail` requires an actionable reason; CI gained a
+`pull_request` trigger and `--locked` test/build steps.
+A09 also found pre-existing format debt: `crates/plugin` has 103
+rustfmt diffs while every other workspace crate (including the desktop
+app) is clean. Reformatting it would bury Phase 0 under ~900 lines of
+unrelated churn, so the CI format gate covers all packages except
+`vicut-plugin` until that crate is next touched (documented in the
+workflow), and it likewise stays out of the test gate (see §5 step 4)
+until it is touched and MSVC-verified.
+
+## 8. Risks and open A01 decisions
+
+- **MF/D3D11VA specifics** (seek accuracy on VFR, HEVC/AV1 HW decode
+  availability, encoder fallback honesty) are Phase 1 verification
+  items; the `VideoDecoder` trait is the seam that keeps a failure here
+  from spreading.
+- **wgpu surface sharing with GPUI 0.2.2** may force an interim
+  readback texture path in Phase 2; the `Compositor` trait absorbs
+  either choice without touching callers.
+- **`crates/media-intelligence` adoption** and the `whisper` model
+  packaging (size, licensing) are explicit future A01 decisions, not
+  Phase 1 blockers.
+- **Accepted CI gaps (A09 round 1, recorded honestly):** the desktop
+  crate's `#[cfg(test)]` code is not compiled by any CI step (only its
+  release build is), so test-code rot there is invisible until scheduled;
+  `vicut-media` integration tests skip gracefully when ffmpeg is absent
+  and the CI Test step does not yet hard-require ffmpeg (the Bundle step
+  asserts its presence). Both are Phase 1 gate items, not silent holes.

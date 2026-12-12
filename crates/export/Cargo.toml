@@ -1,0 +1,13 @@
+[package]
+name = "vicut-export"
+description = "VICUT export crate (V2). Phase 0 ships the export-job state machine and progress contract; the native Media Foundation encoder pipeline lands in Phase 6."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_export"
+path = "src/lib.rs"
+
+[dependencies]
+vicut-engine-api = { path = "../engine-api" }

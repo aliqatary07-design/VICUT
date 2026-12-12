@@ -6575,6 +6575,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vicut-audio"
+version = "0.1.0"
+dependencies = [
+ "vicut-core",
+ "vicut-engine-api",
+]
+
+[[package]]
 name = "vicut-cli"
 version = "0.1.0"
 dependencies = [
@@ -6605,6 +6613,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "vicut-engine-api"
+version = "0.1.0"
+dependencies = [
+ "vicut-core",
+]
+
+[[package]]
+name = "vicut-export"
+version = "0.1.0"
+dependencies = [
+ "vicut-engine-api",
+]
+
+[[package]]
+name = "vicut-gpu"
+version = "0.1.0"
+dependencies = [
+ "vicut-core",
+ "vicut-engine-api",
+]
+
+[[package]]
 name = "vicut-media"
 version = "0.1.0"
 dependencies = [
@@ -6628,6 +6658,13 @@ dependencies = [
  "uuid",
  "vicut-core",
  "walkdir",
+]
+
+[[package]]
+name = "vicut-text"
+version = "0.1.0"
+dependencies = [
+ "vicut-core",
 ]
 
 [[package]]

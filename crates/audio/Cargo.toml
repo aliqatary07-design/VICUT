@@ -1,0 +1,14 @@
+[package]
+name = "vicut-audio"
+description = "VICUT real-time audio engine crate (V2). Phase 0 ships the sample-accurate Master Clock and click-free gain ramp primitives; the cpal output thread and DSP graph land in Phase 1/4."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_audio"
+path = "src/lib.rs"
+
+[dependencies]
+vicut-core = { path = "../core" }
+vicut-engine-api = { path = "../engine-api" }

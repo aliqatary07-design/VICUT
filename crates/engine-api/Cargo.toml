@@ -1,0 +1,13 @@
+[package]
+name = "vicut-engine-api"
+description = "VICUT V2 engine contracts: frames, audio buffers, canvas, revision tokens and decoder/compositor traits shared by media, gpu, audio, text and export crates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vicut_engine_api"
+path = "src/lib.rs"
+
+[dependencies]
+vicut-core = { path = "../core" }
