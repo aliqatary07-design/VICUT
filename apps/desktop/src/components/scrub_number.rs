@@ -47,8 +47,7 @@ pub(crate) fn scrub_number(
         )
         .on_mouse_down(
             MouseButton::Right,
-            move |event: &MouseDownEvent, _window, cx| {
-                let _ = event;
+            move |_event: &MouseDownEvent, _window, cx| {
                 let target = reset_target.clone();
                 reset_editor.update(cx, |e, cx| {
                     e.scrub_reset_default(&target);

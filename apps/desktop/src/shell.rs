@@ -277,11 +277,10 @@ impl Render for Shell {
                 up_editor.update(cx, |e, cx| e.drag_mouse_up(cx));
             });
             let click_editor = self.editor.clone();
-            window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _window, cx| {
+            window.on_mouse_event(move |_event: &gpui::MouseDownEvent, phase, _window, cx| {
                 if phase == gpui::DispatchPhase::Capture
                     && click_editor.read(cx).context_menu.is_some()
                 {
-                    let _ = event;
                     click_editor.update(cx, |e, cx| {
                         e.context_menu = None;
                         cx.notify();
@@ -667,6 +666,12 @@ impl Render for Shell {
         let close_editor = self.editor.clone();
         let cancel_editor = self.editor.clone();
 
+        let renaming_project = editor.text_input_focused
+            && matches!(
+                editor.text_target(),
+                crate::editor::TextSubmitTarget::ProjectName
+            );
+
         div()
             .flex()
             .flex_col()
@@ -700,12 +705,22 @@ impl Render for Shell {
                                 });
                             })
                             .child(
-                                Label::new(format!(
-                                    "{}{}",
-                                    editor.project.name,
-                                    if editor.dirty { " ●" } else { "" }
-                                ))
-                                .muted(),
+                                div()
+                                    .when(renaming_project, |this| {
+                                        this.child(
+                                            div().w(px(220.0)).child(editor.project_name_input()),
+                                        )
+                                    })
+                                    .when(!renaming_project, |this| {
+                                        this.child(
+                                            Label::new(format!(
+                                                "{}{}",
+                                                editor.project.name,
+                                                if editor.dirty { " ●" } else { "" }
+                                            ))
+                                            .muted(),
+                                        )
+                                    }),
                             )
                     })
                     .child(div().flex_1())

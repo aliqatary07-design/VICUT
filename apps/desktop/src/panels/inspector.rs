@@ -311,6 +311,21 @@ impl Render for Inspector {
             let clip_id = sel.clip_id.clone();
             let playhead = state.timeline.playhead_ticks;
 
+            if matches!(
+                state.text_target(),
+                crate::editor::TextSubmitTarget::Scrub(_)
+            ) && state.text_input_focused
+            {
+                clip_controls = clip_controls.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new("Value").muted())
+                        .child(div().w(px(140.0)).child(state.scrub_input())),
+                );
+            }
             clip_controls = clip_controls.child(Label::new("Clip").muted()).child(
                 div()
                     .flex()
@@ -1017,6 +1032,21 @@ impl Render for Inspector {
                                 // Keyframe lane (Phase 3): diamond toggle at
                                 // the playhead per property; chips cycle the
                                 // easing (Linear..Bezier) or delete (×).
+                                if matches!(
+                                    state.text_target(),
+                                    crate::editor::TextSubmitTarget::Scrub(_)
+                                ) && state.text_input_focused
+                                {
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(Label::new("Value").muted())
+                                            .child(div().w(px(140.0)).child(state.scrub_input())),
+                                    );
+                                }
                                 rows = rows.child(Label::new("Keyframes").muted());
                                 {
                                     let rel = (state.timeline.playhead_ticks - sel.start)

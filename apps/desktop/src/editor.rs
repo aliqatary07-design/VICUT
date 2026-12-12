@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{AsyncApp, Context, Focusable, RenderImage, WeakEntity};
+use gpui::{AppContext, AsyncApp, Context, Focusable, RenderImage, WeakEntity};
 use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
 use vicut_media::{
@@ -1275,6 +1275,18 @@ impl EditorState {
         self.palette_input.read(cx).content_str().to_string()
     }
 
+    pub fn project_name_input(&self) -> gpui::Entity<TextInput> {
+        self.project_name_input.clone()
+    }
+
+    pub fn scrub_input(&self) -> gpui::Entity<TextInput> {
+        self.scrub_input.clone()
+    }
+
+    pub fn text_target(&self) -> &TextSubmitTarget {
+        &self.text_target
+    }
+
     pub fn marker_label_input(&self) -> gpui::Entity<TextInput> {
         self.marker_label_input.clone()
     }
@@ -1508,6 +1520,7 @@ impl EditorState {
         match drag {
             ActiveDrag::Scrub {
                 target,
+                start_x: _,
                 start_value,
             } => {
                 let now = self.scrub_value(&target).unwrap_or(start_value);
@@ -1862,8 +1875,8 @@ impl EditorState {
         let track_id = match &target {
             ScrubTarget::Transform { track, .. }
             | ScrubTarget::Grade { track, .. }
-            | ScrubTarget::Volume { track }
-            | ScrubTarget::Speed { track }
+            | ScrubTarget::Volume { track, .. }
+            | ScrubTarget::Speed { track, .. }
             | ScrubTarget::TransitionDuration { track, .. } => track.as_str(),
         };
         if let Some(track) = self.project.tracks.find_track(track_id)
