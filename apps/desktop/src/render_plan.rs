@@ -370,6 +370,7 @@ pub fn build_export_spec(
     project: &Project,
     assets: &[crate::media::DesktopAsset],
     font_file: &std::path::Path,
+    preset: vicut_media::ExportPreset,
     output_path: std::path::PathBuf,
 ) -> Result<vicut_media::ExportSpec, String> {
     let total_duration_ticks = crate::timeline_state::project_duration_ticks(project);
@@ -623,13 +624,15 @@ pub fn build_export_spec(
     Ok(vicut_media::ExportSpec {
         total_duration_ticks,
         background_hex,
-        settings: vicut_media::ExportSettings {
+        // The preset overrides canvas/codec on a copy — the project
+        // itself is never mutated by an export choice.
+        settings: preset.apply(vicut_media::ExportSettings {
             width: project.width,
             height: project.height,
             fps_num: project.fps.numerator,
             fps_den: project.fps.denominator.max(1),
             ..vicut_media::ExportSettings::default()
-        },
+        }),
         video_segments,
         audio_segments,
         text_overlays,
@@ -1000,6 +1003,7 @@ mod tests {
             &project,
             &[],
             std::path::Path::new(""),
+            vicut_media::ExportPreset::MatchProject,
             std::path::PathBuf::from("out.mp4"),
         )
         .expect_err("missing asset must fail the adapter");
@@ -1027,12 +1031,25 @@ mod tests {
             &project,
             &assets,
             std::path::Path::new(""),
+            vicut_media::ExportPreset::MatchProject,
             std::path::PathBuf::from("out.mp4"),
         )
         .expect("resolved assets build a spec");
         assert_eq!(spec.total_duration_ticks, 120_000);
         assert_eq!(spec.settings.width, 1920);
         assert_eq!(spec.settings.height, 1080);
+        // A destination preset overrides the settings copy only — the
+        // project canvas is never mutated by an export choice.
+        let reels = build_export_spec(
+            &project,
+            &assets,
+            std::path::Path::new(""),
+            vicut_media::ExportPreset::Reels916,
+            std::path::PathBuf::from("out.mp4"),
+        )
+        .expect("reels preset builds a spec");
+        assert_eq!((reels.settings.width, reels.settings.height), (1080, 1920));
+        assert_eq!((project.width, project.height), (1920, 1080));
         assert_eq!(spec.video_segments.len(), 2);
         assert_eq!(spec.video_segments[0].timeline_start_ticks, 0);
         // The centered 0.1s dissolve at the 60k cut rides on both
@@ -1084,6 +1101,7 @@ mod tests {
             &project,
             &assets,
             std::path::Path::new(""),
+            vicut_media::ExportPreset::MatchProject,
             std::path::PathBuf::from("out.mp4"),
         )
         .expect_err("text clips without a font must fail");
@@ -1097,6 +1115,7 @@ mod tests {
             &project,
             &assets,
             &font,
+            vicut_media::ExportPreset::MatchProject,
             std::path::PathBuf::from("out.mp4"),
         )
         .expect("text clip with a font builds a spec");

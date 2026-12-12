@@ -529,17 +529,35 @@ pub fn ensure_mp4_extension(path: PathBuf) -> PathBuf {
     }
 }
 
-/// MP4 export flow: ask where to write, then hand off to
-/// [`EditorState::start_mp4_export`] which encodes on a background thread.
-pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
+/// Open the Export modal, seeding the output path from Settings'
+/// default export directory (or the project file's folder) + project
+/// name when no path was chosen yet this session.
+pub fn open_export_modal(editor: Entity<EditorState>, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        if editor.export_output_path.is_none() {
+            editor.export_output_path = Some(editor.default_export_output_path());
+        }
+        editor.show_settings = false;
+        editor.show_export_modal = true;
+        cx.notify();
+    });
+}
+
+/// "Change Path…" from the Export modal: native save picker; the choice
+/// lands back in the modal (which stays open).
+pub fn pick_export_path(editor: Entity<EditorState>, cx: &mut App) {
     let (suggested, dir) = {
         let state = editor.read(cx);
-        let dir = if state.settings.default_export_dir.trim().is_empty() {
-            default_dir(state.file_path.as_deref())
-        } else {
-            PathBuf::from(&state.settings.default_export_dir)
-        };
-        (suggested_export_name(&state.project.name, "mp4"), dir)
+        let current = state.default_export_output_path();
+        let dir = current
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| default_dir(state.file_path.as_deref()));
+        let name = current
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| suggested_export_name(&state.project.name, "mp4"));
+        (name, dir)
     };
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     cx.spawn(async move |cx| {
@@ -549,14 +567,81 @@ pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
         let path = ensure_mp4_extension(path);
         editor
             .update(cx, |editor, cx| {
-                if let Err(message) = editor.start_mp4_export(&path, cx) {
-                    editor.status = message;
+                editor.export_output_path = Some(path);
+                cx.notify();
+            })
+            .ok();
+    })
+    .detach();
+}
+
+/// Open the system file manager with `path` selected, off the UI thread.
+/// Failures surface in the editor status line (never silently ignored).
+pub fn open_output_folder(editor: Entity<EditorState>, path: PathBuf, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let outcome = cx
+            .background_executor()
+            .spawn(async move { reveal_in_file_manager(&path) })
+            .await;
+        editor
+            .update(cx, |editor, cx| {
+                if let Err(message) = outcome {
+                    editor.status = format!("Couldn't open output folder: {message}");
                 }
                 cx.notify();
             })
             .ok();
     })
     .detach();
+}
+
+/// Reveal `path` in the OS file manager (Explorer `/select` on Windows,
+/// Finder `-R` on macOS, `xdg-open` of the parent elsewhere).
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!(
+            "{} does not exist (the export may have been moved or deleted)",
+            path.display()
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer exits 1 even on success, so spawn-and-forget: only a
+        // genuine spawn failure (no explorer on PATH) is an error.
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("could not launch Explorer: {err}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .status()
+            .map_err(|err| format!("could not launch Finder: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("Finder exited with {status}"))
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        let status = std::process::Command::new("xdg-open")
+            .arg(dir)
+            .status()
+            .map_err(|err| format!("could not launch xdg-open: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("xdg-open exited with {status}"))
+        }
+    }
 }
 
 #[cfg(test)]

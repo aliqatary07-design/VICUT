@@ -43,9 +43,9 @@ pub use decode::{
 };
 pub use error::MediaError;
 pub use export::{
-    ExportAudioSegment, ExportProgress, ExportSettings, ExportSpec, ExportTextOverlay,
-    ExportTransition, ExportVideoSegment, TransitionDirection, TransitionKind, build_export_args,
-    default_font_path, run_export,
+    ExportAudioSegment, ExportPreset, ExportProgress, ExportSettings, ExportSpec,
+    ExportTextOverlay, ExportTransition, ExportVideoSegment, TransitionDirection, TransitionKind,
+    build_export_args, default_font_path, run_export,
 };
 pub use grade::{ColorGrade, apply_color_grade};
 pub use probe::{MediaInfo, probe_media};

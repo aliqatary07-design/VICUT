@@ -62,6 +62,94 @@ impl Default for ExportSettings {
     }
 }
 
+/// One-click export destination presets offered by the Export modal.
+/// A preset only overrides [`ExportSettings`] fields (dimensions, CRF,
+/// encoder preset, fixed frame rate where the destination demands one);
+/// it never mutates the timeline project. `MatchProject` keeps the
+/// project's own canvas and frame rate untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExportPreset {
+    /// YouTube landscape: 1920×1080 at the project frame rate, H.264
+    /// high quality (CRF 18), AAC 192k.
+    YouTube1080p,
+    /// Reels/TikTok/Shorts: 1080×1920 at the project frame rate, H.264,
+    /// AAC 192k.
+    Reels916,
+    /// Fast sharing: 1280×720 at a fixed 30 fps, H.264 CRF 28 on the
+    /// `veryfast` encoder preset, AAC 192k.
+    Lightweight720p,
+    /// The project's own resolution and frame rate, default encoding.
+    #[default]
+    MatchProject,
+}
+
+impl ExportPreset {
+    /// All presets in modal display order.
+    #[must_use]
+    pub fn all() -> [Self; 4] {
+        [
+            ExportPreset::YouTube1080p,
+            ExportPreset::Reels916,
+            ExportPreset::Lightweight720p,
+            ExportPreset::MatchProject,
+        ]
+    }
+
+    /// Human label for the preset card.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            ExportPreset::YouTube1080p => "YouTube 1080p",
+            ExportPreset::Reels916 => "Reels / TikTok 9:16",
+            ExportPreset::Lightweight720p => "Lightweight 720p",
+            ExportPreset::MatchProject => "Match Project",
+        }
+    }
+
+    /// Output dimensions for a project canvas (MatchProject passes the
+    /// project size through; every preset size is even for yuv420p).
+    #[must_use]
+    pub const fn dimensions(self, project_width: u32, project_height: u32) -> (u32, u32) {
+        match self {
+            ExportPreset::YouTube1080p => (1920, 1080),
+            ExportPreset::Reels916 => (1080, 1920),
+            ExportPreset::Lightweight720p => (1280, 720),
+            ExportPreset::MatchProject => (project_width, project_height),
+        }
+    }
+
+    /// Apply this preset to base settings (built from the project),
+    /// returning the effective settings. Frame rate stays the project's
+    /// except for Lightweight720p, which pins 30/1 fps. Audio is always
+    /// AAC 192k.
+    #[must_use]
+    pub fn apply(self, mut settings: ExportSettings) -> ExportSettings {
+        let (width, height) = self.dimensions(settings.width, settings.height);
+        settings.width = width;
+        settings.height = height;
+        settings.audio_codec = "aac".to_string();
+        settings.audio_bitrate_kbps = 192;
+        match self {
+            ExportPreset::YouTube1080p => {
+                settings.crf = 18;
+                settings.preset = "medium".to_string();
+            }
+            ExportPreset::Reels916 => {
+                settings.crf = 20;
+                settings.preset = "medium".to_string();
+            }
+            ExportPreset::Lightweight720p => {
+                settings.fps_num = 30;
+                settings.fps_den = 1;
+                settings.crf = 28;
+                settings.preset = "veryfast".to_string();
+            }
+            ExportPreset::MatchProject => {}
+        }
+        settings
+    }
+}
+
 /// One video layer instance on the export canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportVideoSegment {
@@ -1407,6 +1495,54 @@ mod tests {
             duration_ticks: sec(1),
         });
         seg
+    }
+
+    #[test]
+    fn export_presets_resolve_dimensions_crf_and_fps() {
+        let base = ExportSettings {
+            width: 640,
+            height: 360,
+            fps_num: 24,
+            fps_den: 1,
+            ..ExportSettings::default()
+        };
+
+        let youtube = ExportPreset::YouTube1080p.apply(base.clone());
+        assert_eq!((youtube.width, youtube.height), (1920, 1080));
+        assert_eq!(
+            (youtube.fps_num, youtube.fps_den),
+            (24, 1),
+            "project fps kept"
+        );
+        assert_eq!(youtube.crf, 18);
+        assert_eq!(youtube.video_codec, "libx264");
+        assert_eq!(youtube.audio_codec, "aac");
+        assert_eq!(youtube.audio_bitrate_kbps, 192);
+
+        let reels = ExportPreset::Reels916.apply(base.clone());
+        assert_eq!((reels.width, reels.height), (1080, 1920));
+        assert_eq!((reels.fps_num, reels.fps_den), (24, 1));
+        assert_eq!(reels.crf, 20);
+
+        let light = ExportPreset::Lightweight720p.apply(base.clone());
+        assert_eq!((light.width, light.height), (1280, 720));
+        assert_eq!(
+            (light.fps_num, light.fps_den),
+            (30, 1),
+            "lightweight pins 30fps"
+        );
+        assert_eq!(light.crf, 28);
+        assert_eq!(light.preset, "veryfast");
+
+        let matched = ExportPreset::MatchProject.apply(base.clone());
+        assert_eq!(matched, base, "match-project leaves settings untouched");
+
+        for preset in ExportPreset::all() {
+            let (w, h) = preset.dimensions(640, 360);
+            assert_eq!((w % 2, h % 2), (0, 0), "{preset:?} dims must be even");
+            assert!(!preset.label().is_empty());
+        }
+        assert_eq!(ExportPreset::default(), ExportPreset::MatchProject);
     }
 
     #[test]

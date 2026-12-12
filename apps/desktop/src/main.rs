@@ -39,11 +39,16 @@ fn with_editor(cx: &mut App, mut f: impl FnMut(&mut EditorState)) {
     });
 }
 
-/// Editing/transport shortcuts stand down while the Settings modal owns
-/// the window (native menus still dispatch, matching the web palette rule).
+/// Editing/transport shortcuts stand down while a modal (Settings or
+/// Export) owns the window (native menus still dispatch, matching the
+/// web palette rule).
 fn with_editor_enabled(cx: &mut App, f: impl FnMut(&mut EditorState)) {
     let editor = cx.global::<ActiveEditor>().0.clone();
-    if editor.read(cx).show_settings {
+    let modal_open = {
+        let state = editor.read(cx);
+        state.show_settings || state.show_export_modal
+    };
+    if modal_open {
         return;
     }
     with_editor(cx, f);
@@ -256,7 +261,7 @@ fn register_action_handlers(cx: &mut App) {
     });
     cx.on_action::<ExportMp4>(|_, cx| {
         let editor = cx.global::<ActiveEditor>().0.clone();
-        dialogs::export_mp4_dialog(editor, cx);
+        dialogs::open_export_modal(editor, cx);
     });
     cx.on_action::<CancelExport>(|_, cx| with_editor_enabled(cx, |e| e.cancel_export()));
     cx.on_action::<PlayPause>(|_, cx| with_editor_enabled(cx, |e| e.toggle_play()));

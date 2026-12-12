@@ -9,7 +9,7 @@
 //! Preview, right tabs in Inspector, bottom Timeline), status bar, and
 //! the Settings modal overlay.
 
-use gpui::{Entity, Subscription, Window, div, prelude::*, px};
+use gpui::{Entity, Subscription, Window, div, prelude::*, px, relative};
 
 use crate::components::{Button, ButtonSize, ButtonVariant, Label};
 use crate::dialogs;
@@ -432,7 +432,7 @@ impl Render for Shell {
                         Button::new("shell-export", "Export…")
                             .size(ButtonSize::XSmall)
                             .on_click(move |_, _, cx| {
-                                dialogs::export_mp4_dialog(export_editor.clone(), cx);
+                                dialogs::open_export_modal(export_editor.clone(), cx);
                             }),
                     ),
             )
@@ -589,6 +589,293 @@ impl Render for Shell {
                                     ),
                                 )
                                 .child(settings_body),
+                        ),
+                )
+            })
+            .when(editor.show_export_modal, |this| {
+                let header_close_editor = self.editor.clone();
+                let done_close_editor = self.editor.clone();
+                let failed_close_editor = self.editor.clone();
+                let idle_close_editor = self.editor.clone();
+                let cancel_run_editor = self.editor.clone();
+                let change_path_editor = self.editor.clone();
+                let start_editor = self.editor.clone();
+                let open_folder_editor = self.editor.clone();
+                let exporting = editor.export_state.is_some();
+                let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
+                let base_settings = vicut_media::ExportSettings {
+                    width: editor.project.width,
+                    height: editor.project.height,
+                    fps_num: editor.project.fps.numerator,
+                    fps_den: editor.project.fps.denominator.max(1),
+                    ..vicut_media::ExportSettings::default()
+                };
+                let effective = editor.export_preset.apply(base_settings);
+                let body = if exporting {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(Label::new(format!("Exporting… {pct:.0}%")))
+                        .child(
+                            div()
+                                .flex_none()
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(colors.muted)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(colors.primary)
+                                        .w(relative((pct / 100.0) as f32)),
+                                ),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "to {}",
+                                editor.default_export_output_path().display()
+                            ))
+                            .muted(),
+                        )
+                        .child(
+                            div().flex().flex_none().items_center().gap_1().child(
+                                Button::new("export-cancel-run", "Cancel Export")
+                                    .size(ButtonSize::Small)
+                                    .variant(ButtonVariant::Destructive)
+                                    .on_click(move |_, _, cx| {
+                                        cancel_run_editor.update(cx, |e, cx| {
+                                            e.cancel_export();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    match &editor.export_outcome {
+                        Some(Ok(path)) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(Label::new("Export complete."))
+                            .child(Label::new(path.display().to_string()).muted())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("export-open-folder", "Open Output Folder")
+                                            .size(ButtonSize::Small)
+                                            .on_click({
+                                                let path = path.clone();
+                                                move |_, _, cx| {
+                                                    dialogs::open_output_folder(
+                                                        open_folder_editor.clone(),
+                                                        path.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("export-done-close", "Close")
+                                            .size(ButtonSize::Small)
+                                            .variant(ButtonVariant::Ghost)
+                                            .on_click(move |_, _, cx| {
+                                                done_close_editor.update(cx, |e, cx| {
+                                                    e.show_export_modal = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .into_any_element(),
+                        Some(Err(message)) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_color(colors.destructive).child(
+                                if message == "cancelled" {
+                                    "Export cancelled.".to_string()
+                                } else {
+                                    format!("Export failed: {message}")
+                                },
+                            ))
+                            .child(
+                                div().flex().flex_none().items_center().gap_1().child(
+                                    Button::new("export-failed-close", "Close")
+                                        .size(ButtonSize::Small)
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_click(move |_, _, cx| {
+                                            failed_close_editor.update(cx, |e, cx| {
+                                                e.show_export_modal = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                            .into_any_element(),
+                        None => div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(
+                                        vicut_media::ExportPreset::all()
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(index, preset)| {
+                                                let preset_editor = self.editor.clone();
+                                                let active = editor.export_preset == preset;
+                                                Button::new(
+                                                    ("export-preset", index),
+                                                    preset.label(),
+                                                )
+                                                .size(ButtonSize::Small)
+                                                .variant(if active {
+                                                    ButtonVariant::Default
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    preset_editor.update(cx, |e, cx| {
+                                                        e.export_preset = preset;
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .into_any_element()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "{}×{} · {}/{} fps · {} · AAC {}k · CRF {}",
+                                    effective.width,
+                                    effective.height,
+                                    effective.fps_num,
+                                    effective.fps_den,
+                                    effective.video_codec,
+                                    effective.audio_bitrate_kbps,
+                                    effective.crf
+                                ))
+                                .muted(),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Label::new(
+                                            editor
+                                                .default_export_output_path()
+                                                .display()
+                                                .to_string(),
+                                        )
+                                        .muted(),
+                                    )
+                                    .child(
+                                        Button::new("export-change-path", "Change Path…")
+                                            .size(ButtonSize::Small)
+                                            .variant(ButtonVariant::Secondary)
+                                            .on_click(move |_, _, cx| {
+                                                dialogs::pick_export_path(
+                                                    change_path_editor.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("export-start", "Start Export")
+                                            .size(ButtonSize::Small)
+                                            .on_click(move |_, _, cx| {
+                                                start_editor.update(cx, |e, cx| {
+                                                    let path = e.default_export_output_path();
+                                                    if let Err(message) =
+                                                        e.start_mp4_export(&path, cx)
+                                                    {
+                                                        e.status = message;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("export-close", "Cancel")
+                                            .size(ButtonSize::Small)
+                                            .variant(ButtonVariant::Ghost)
+                                            .on_click(move |_, _, cx| {
+                                                idle_close_editor.update(cx, |e, cx| {
+                                                    e.show_export_modal = false;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .into_any_element(),
+                    }
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(dim)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .w(px(520.0))
+                                .p_4()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.card)
+                                .text_color(colors.card_foreground)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Label::new("Export MP4"))
+                                        .child(div().flex_1())
+                                        .child(
+                                            Button::new("export-modal-close", "✕")
+                                                .size(ButtonSize::XSmall)
+                                                .variant(ButtonVariant::Ghost)
+                                                .on_click(move |_, _, cx| {
+                                                    header_close_editor.update(cx, |e, cx| {
+                                                        e.show_export_modal = false;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(body),
                         ),
                 )
             })

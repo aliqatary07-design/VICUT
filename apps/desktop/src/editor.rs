@@ -144,6 +144,18 @@ pub struct EditorState {
     preview_source: Option<Arc<Mutex<FfmpegFrameSource>>>,
     preview_cache: Arc<Mutex<FrameCache>>,
     pub export_state: Option<ExportState>,
+    /// Whether the Export modal overlay is visible.
+    pub show_export_modal: bool,
+    /// Preset selected in the Export modal (settings override only; the
+    /// project canvas/fps are never mutated by an export choice).
+    pub export_preset: vicut_media::ExportPreset,
+    /// Output path chosen in the Export modal (seeded from Settings'
+    /// default export dir + project name when the modal opens).
+    pub export_output_path: Option<PathBuf>,
+    /// Outcome of the last finished export: `Ok(path)` on success,
+    /// `Err(message)` on failure/cancel. Drives the modal's completion
+    /// banner with its Open Output Folder action.
+    pub export_outcome: Option<Result<PathBuf, String>>,
     /// Live audio output (rodio/cpal); a graceful no-op with no device.
     pub audio_engine: DesktopAudioEngine,
     /// Decoded-PCM memo shared with background mix tasks.
@@ -368,6 +380,10 @@ impl EditorState {
             preview_source: None,
             preview_cache: Arc::new(Mutex::new(FrameCache::new(32))),
             export_state: None,
+            show_export_modal: false,
+            export_preset: vicut_media::ExportPreset::MatchProject,
+            export_output_path: None,
+            export_outcome: None,
             audio_engine: DesktopAudioEngine::new(),
             audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
             audio_gen: 0,
@@ -2996,11 +3012,13 @@ impl EditorState {
                 "MP4 export already in progress — cancel it before starting another.".to_string(),
             );
         }
+        self.export_outcome = None;
         let font_file = self.resolved_text_font();
         let spec = crate::render_plan::build_export_spec(
             &self.project,
             &self.assets,
             &font_file,
+            self.export_preset,
             output.to_path_buf(),
         )?;
         let bins = self.media_binaries()?;
@@ -3069,6 +3087,11 @@ impl EditorState {
                         if let Some(handle) = editor.export_state.take() {
                             let outcome =
                                 handle.result.lock().ok().and_then(|mut slot| slot.take());
+                            editor.export_outcome = Some(match &outcome {
+                                Some(Ok(())) => Ok(handle.output_path.clone()),
+                                Some(Err(message)) => Err(message.clone()),
+                                None => Err("unknown error".to_string()),
+                            });
                             editor.status = match outcome {
                                 Some(Ok(())) => {
                                     format!("Exported MP4 to {}.", handle.output_path.display())
@@ -3105,6 +3128,24 @@ impl EditorState {
                 0.0
             }
         })
+    }
+
+    /// Output path the Export modal shows/uses: the chosen path when set,
+    /// otherwise Settings' default export dir (or the project file's
+    /// folder) + `<project name>.mp4`.
+    pub fn default_export_output_path(&self) -> PathBuf {
+        if let Some(path) = &self.export_output_path {
+            return path.clone();
+        }
+        let dir = if self.settings.default_export_dir.trim().is_empty() {
+            crate::dialogs::default_dir(self.file_path.as_deref())
+        } else {
+            PathBuf::from(&self.settings.default_export_dir)
+        };
+        dir.join(crate::dialogs::suggested_export_name(
+            &self.project.name,
+            "mp4",
+        ))
     }
 
     pub fn cancel_export(&mut self) {

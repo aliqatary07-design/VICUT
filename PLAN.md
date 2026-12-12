@@ -79,13 +79,24 @@ pass; 4–6 are the remaining path to v1.0.
       (Inspector → Project one-click canvas switch + Settings default
       resolution incl. 1080×1080; preview framing and export follow)
 
-## Milestone 6 — Export Engine & Release Packaging ⏳
+## Milestone 6 — Export Engine & Release Packaging ✅ (v1.0)
 
-- [ ] Export modal presets: YouTube 1080p, Reels/TikTok 9:16, Lightweight 720p
+- [x] Export modal presets: YouTube 1080p, Reels/TikTok 9:16, Lightweight 720p
+      (+ Match Project; Indigo & Ice-White modal with path preview,
+      "Change Path…", effective-spec readout, Start Export/Cancel;
+      presets override a settings copy in `vicut-media`, never the project)
 - [x] Real export progress (header %) + Cancel Export (kills ffmpeg)
-- [ ] "Open output folder" affordance
-- [ ] Windows icon/metadata for `vicut-desktop.exe`
-- [ ] Portable single-zip + installer release workflow on tags
+- [x] "Open output folder" affordance (modal completion banner + header
+      status; Explorer `/select` on Windows, Finder/xdg-open fallbacks,
+      off the UI thread, failures surfaced in the status line)
+- [x] Windows icon/metadata for `vicut-desktop.exe` (multi-size
+      `apps/desktop/assets/vicut.ico` embedded via `build.rs` +
+      `winresource`, Windows-target-gated; ProductName/FileDescription/
+      FileVersion set)
+- [x] Tag-triggered release packaging (`.github/workflows/release.yml` on
+      `v*` tags: tests with `-D warnings`, release build, slim + portable
+      zips with bundled FFmpeg, SHA256SUMS, automatic GitHub Release;
+      no installer this round)
 
 ## Milestone 7+ — Real Editing Suite (خطة بناء محرر مونتاج قوي)
 

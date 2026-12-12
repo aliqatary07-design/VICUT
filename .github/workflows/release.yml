@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Test
+        run: cargo test -p vicut-core -p vicut-media -p vicut-cli
+
+      - name: Build release
+        run: cargo build --release -p vicut-desktop
+
+      - name: Bundle FFmpeg next to the executable
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile "$env:RUNNER_TEMP\ffmpeg.zip"
+          Expand-Archive -Force "$env:RUNNER_TEMP\ffmpeg.zip" "$env:RUNNER_TEMP\ffmpeg"
+          $ff = (Get-ChildItem -Recurse -Filter ffmpeg.exe "$env:RUNNER_TEMP\ffmpeg" | Select-Object -First 1).FullName
+          if (-not $ff) { throw 'ffmpeg.exe not found in downloaded build' }
+          Copy-Item $ff target/release/ffmpeg.exe
+          & target/release/ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Package versioned zips + SHA256 checksums
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "$env:RUNNER_TEMP\pkg"
+          $slimDir = Join-Path $stage "slim"
+          $portableDir = Join-Path $stage "portable"
+          New-Item -ItemType Directory -Force $slimDir, $portableDir | Out-Null
+
+          $readme = @"
+          VICUT $tag — Windows x64
+          =========================
+
+          VICUT is a native Rust video editor (no Electron/WebView).
+
+          SLIM package: vicut-desktop.exe only. FFmpeg is auto-discovered
+          beside the exe, via VICUT_FFMPEG, tools/ffmpeg/, or PATH — or
+          download it inside the app (Settings > Engine).
+
+          PORTABLE package: vicut-desktop.exe + ffmpeg.exe. Unzip anywhere
+          and run vicut-desktop.exe; no installation required.
+
+          Settings and projects are stored per-user; nothing is written
+          next to the executable.
+          "@
+          Set-Content -Path (Join-Path $slimDir "README.txt") -Value $readme -Encoding utf8
+          Set-Content -Path (Join-Path $portableDir "README.txt") -Value $readme -Encoding utf8
+
+          Copy-Item target/release/vicut-desktop.exe $slimDir/vicut-desktop.exe
+          Copy-Item target/release/vicut-desktop.exe $portableDir/vicut-desktop.exe
+          Copy-Item target/release/ffmpeg.exe $portableDir/ffmpeg.exe
+
+          $slimZip = "VICUT-$tag-windows-x64-slim.zip"
+          $portableZip = "VICUT-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path "$slimDir\*" -DestinationPath $slimZip
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip
+
+          $lines = @($slimZip, $portableZip) | ForEach-Object {
+            $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower()
+            "$hash  $_"
+          }
+          Set-Content -Path SHA256SUMS.txt -Value $lines -Encoding utf8
+          Get-Content SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: VICUT ${{ github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            VICUT-${{ github.ref_name }}-windows-x64-slim.zip
+            VICUT-${{ github.ref_name }}-windows-x64-portable.zip
+            SHA256SUMS.txt
