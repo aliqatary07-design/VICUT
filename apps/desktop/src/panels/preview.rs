@@ -172,6 +172,30 @@ impl Render for Preview {
                                 });
                             })
                     })
+                    .child({
+                        let editor = editor.clone();
+                        let looping = state.loop_playback;
+                        Button::new(
+                            "preview-loop",
+                            if looping { "Loop: On" } else { "Loop: Off" },
+                        )
+                        .size(ButtonSize::Small)
+                        .variant(if looping {
+                            crate::components::ButtonVariant::Default
+                        } else {
+                            crate::components::ButtonVariant::Secondary
+                        })
+                        .on_click(move |_, _, cx| {
+                            editor.update(cx, |editor, cx| {
+                                editor.loop_playback = !editor.loop_playback;
+                                editor.status = format!(
+                                    "Loop playback {}.",
+                                    if editor.loop_playback { "on" } else { "off" }
+                                );
+                                cx.notify();
+                            });
+                        })
+                    })
                     .child(transport("preview-stop", "■", EditorState::stop))
                     .child(transport("preview-fwd", "+1f", |ed| ed.step_frames(1)))
                     .child(transport("preview-end", "▶|", EditorState::seek_to_end)),
@@ -200,7 +224,7 @@ impl Render for Preview {
                     .mt_2()
                     .border_1()
                     .border_color(colors.border)
-                    .bg(gpui::rgb(0x000000))
+                    .bg(colors.muted)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -211,19 +235,24 @@ impl Render for Preview {
                             .w_full()
                             .h_full()
                             .into_any_element(),
-                        None => Label::new(
-                            if state.preview_decode_pending
+                        None => Label::new(match &state.preview_error {
+                            Some((err_tick, err_rev, message))
+                                if *err_tick == state.timeline.playhead_ticks
+                                    && *err_rev == state.rev =>
+                            {
+                                format!("Preview decode failed: {message}")
+                            }
+                            _ if state.preview_decode_pending
                                 || frame
                                     .layers
                                     .iter()
-                                    .any(|layer| layer.status == LayerStatus::Ready)
+                                    .any(|layer| layer.status == LayerStatus::Ready) =>
                             {
                                 "Decoding preview frame…".to_string()
-                            } else {
-                                "No decoded frame at the playhead — place media, then press Play."
-                                    .to_string()
-                            },
-                        )
+                            }
+                            _ => "No decoded frame at the playhead — place media, then press Play."
+                                .to_string(),
+                        })
                         .muted()
                         .into_any_element(),
                     })
@@ -241,7 +270,7 @@ impl Render for Preview {
                             .text_sm()
                             .text_color(colors.muted_foreground)
                             .child(format!(
-                                "{}x{} · {} layer(s) · {}",
+                                "{}x{} · {} layer(s) · {} · {}",
                                 if state.preview_canvas_size.0 == 0 {
                                     state.project.width
                                 } else {
@@ -258,6 +287,7 @@ impl Render for Preview {
                                     .filter(|layer| layer.status == LayerStatus::Ready)
                                     .count(),
                                 frame.timecode,
+                                state.settings.preview_resolution,
                             )),
                     ),
             )

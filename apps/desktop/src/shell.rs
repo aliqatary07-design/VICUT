@@ -1,10 +1,16 @@
-//! App shell: owns the editor entity, hosts panels, and runs the transport
-//! ticker. Panels observe the editor and re-render on change; actions
-//! (menus/buttons/keys) update the same entity, so every surface edits one
-//! shared document.
+//! App shell: owns the editor entity and hosts the panels. Panels observe
+//! the editor and re-render on change; actions (menus/buttons/keys) update
+//! the same entity, so every surface edits one shared document.
+//!
+//! Layout (Milestone 2 — Indigo & Ice-White): 44px top header (brand,
+//! project + dirty dot, undo/redo, FFmpeg status pill, Settings, Export
+//! CTA), 4-zone body (left tabs in Browser, center Preview, right tabs in
+//! Inspector, bottom Timeline), status bar, and the Settings modal overlay.
 
-use gpui::{Entity, Subscription, Window, div, prelude::*};
+use gpui::{Entity, Subscription, Window, div, prelude::*, px};
 
+use crate::components::{Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Label};
+use crate::dialogs;
 use crate::editor::EditorState;
 use crate::panels::{Browser, Inspector, Preview, TimelinePanel};
 use crate::theme::ActiveTheme;
@@ -41,18 +47,322 @@ impl Shell {
     }
 }
 
+fn cycle_string(current: &str, options: &[&str]) -> String {
+    let idx = options.iter().position(|o| *o == current).unwrap_or(0);
+    options[(idx + 1) % options.len()].to_string()
+}
+
+fn cycle_u32(current: u32, options: &[u32]) -> u32 {
+    let idx = options.iter().position(|o| *o == current).unwrap_or(0);
+    options[(idx + 1) % options.len()]
+}
+
+/// One Settings row: label + current value + a "Change" button that steps
+/// the value and applies immediately (persist + theme + cache rebuilds).
+fn step_row(
+    label: &'static str,
+    value: String,
+    button_id: (&'static str, usize),
+    editor: Entity<EditorState>,
+    apply: impl Fn(&mut EditorState) + 'static,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .w(px(170.0))
+                .child(Label::new(label).muted()),
+        )
+        .child(Label::new(value))
+        .child(
+            Button::new(button_id, "Change")
+                .size(ButtonSize::XSmall)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |editor, cx| {
+                        apply(editor);
+                        editor.apply_settings(cx);
+                        cx.notify();
+                    });
+                }),
+        )
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
         let editor = self.editor.read(_cx);
         let status = editor.status_line();
+        let settings = &editor.settings;
+        let mut dim = colors.muted_foreground;
+        dim.a = 0.45;
+
+        // --- Settings modal body (per tab) ---
+        let mut settings_body = div().flex().flex_col().gap_2();
+        match editor.settings_tab {
+            0 => {
+                settings_body = settings_body
+                    .child(step_row(
+                        "Default FPS",
+                        format!("{} fps", settings.default_fps),
+                        ("settings-step", 0),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.default_fps =
+                                cycle_u32(e.settings.default_fps, &[24, 30, 60]);
+                        },
+                    ))
+                    .child(step_row(
+                        "Default resolution",
+                        settings.default_resolution.clone(),
+                        ("settings-step", 1),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(
+                                &e.settings.default_resolution,
+                                &["1080p", "720p", "1080x1920"],
+                            );
+                            e.settings.default_resolution = next;
+                        },
+                    ))
+                    .child(step_row(
+                        "Autosave interval",
+                        if settings.autosave_interval_secs == 0 {
+                            "Off".to_string()
+                        } else {
+                            format!("{}s", settings.autosave_interval_secs)
+                        },
+                        ("settings-step", 2),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.autosave_interval_secs =
+                                cycle_u32(e.settings.autosave_interval_secs, &[0, 60, 300]);
+                        },
+                    ))
+                    .child(step_row(
+                        "Snap to edits/edges",
+                        if settings.snap_default {
+                            "On".to_string()
+                        } else {
+                            "Off".to_string()
+                        },
+                        ("settings-step", 3),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.snap_default = !e.settings.snap_default;
+                        },
+                    ));
+            }
+            1 => {
+                settings_body = settings_body
+                    .child(step_row(
+                        "Preview resolution",
+                        settings.preview_resolution.clone(),
+                        ("settings-step", 4),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(
+                                &e.settings.preview_resolution,
+                                &["360p", "480p", "720p", "Full"],
+                            );
+                            e.settings.preview_resolution = next;
+                        },
+                    ))
+                    .child(step_row(
+                        "Media cache",
+                        format!("{} MB", settings.cache_mb),
+                        ("settings-step", 5),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.cache_mb = cycle_u32(e.settings.cache_mb, &[128, 256, 512]);
+                        },
+                    ))
+                    .child(step_row(
+                        "Hardware acceleration",
+                        settings.hw_accel.clone(),
+                        ("settings-step", 6),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(&e.settings.hw_accel, &["auto", "off"]);
+                            e.settings.hw_accel = next;
+                        },
+                    ));
+            }
+            2 => {
+                let test_editor = self.editor.clone();
+                let clear_editor = self.editor.clone();
+                settings_body = settings_body
+                    .child(Label::new(editor.ffmpeg_status.clone()).muted())
+                    .child(
+                        Label::new(format!(
+                            "FFmpeg override: {}",
+                            if settings.ffmpeg_path.trim().is_empty() {
+                                "(auto-detect)".to_string()
+                            } else {
+                                settings.ffmpeg_path.clone()
+                            }
+                        ))
+                        .muted(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("settings-ffmpeg-test", "Test FFmpeg")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Secondary)
+                                    .on_click(move |_, _, cx| {
+                                        test_editor.update(cx, |e, cx| {
+                                            e.check_ffmpeg(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("settings-ffmpeg-clear", "Clear override")
+                                    .size(ButtonSize::XSmall)
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_click(move |_, _, cx| {
+                                        clear_editor.update(cx, |e, cx| {
+                                            e.settings.ffmpeg_path.clear();
+                                            e.apply_settings(cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Label::new(
+                            "Place ffmpeg.exe beside VICUT.exe, set VICUT_FFMPEG, or use tools/ffmpeg/ in dev.",
+                        )
+                        .muted(),
+                    );
+            }
+            _ => {
+                settings_body = settings_body
+                    .child(step_row(
+                        "Theme",
+                        settings.theme.clone(),
+                        ("settings-step", 7),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(
+                                &e.settings.theme,
+                                &["indigo-dark", "ice-light", "auto"],
+                            );
+                            e.settings.theme = next;
+                        },
+                    ))
+                    .child(step_row(
+                        "UI scale",
+                        format!("{:.2}×", settings.ui_scale),
+                        ("settings-step", 8),
+                        self.editor.clone(),
+                        |e| {
+                            let cur = (e.settings.ui_scale * 100.0).round() as i32;
+                            e.settings.ui_scale = match cur {
+                                100 => 1.25,
+                                125 => 1.5,
+                                _ => 1.0,
+                            };
+                        },
+                    ));
+            }
+        }
+
+        let undo_editor = self.editor.clone();
+        let redo_editor = self.editor.clone();
+        let settings_editor = self.editor.clone();
+        let export_editor = self.editor.clone();
+        let close_editor = self.editor.clone();
+        let ffmpeg_text = if editor.ffmpeg_status.is_empty() {
+            "FFmpeg: checking…".to_string()
+        } else {
+            editor.ffmpeg_status.clone()
+        };
+        let ffmpeg_badge = if ffmpeg_text.contains("not found") {
+            Badge::new(ffmpeg_text).variant(BadgeVariant::Destructive)
+        } else {
+            Badge::new(ffmpeg_text).variant(BadgeVariant::Secondary)
+        };
 
         div()
             .flex()
             .flex_col()
             .size_full()
+            .relative()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(44.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .bg(colors.card)
+                    .child(Label::new("VICUT"))
+                    .child(
+                        Label::new(format!(
+                            "{}{}",
+                            editor.project.name,
+                            if editor.dirty { " ●" } else { "" }
+                        ))
+                        .muted(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("shell-undo", "Undo")
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(move |_, _, cx| {
+                                undo_editor.update(cx, |e, cx| {
+                                    e.undo();
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("shell-redo", "Redo")
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(move |_, _, cx| {
+                                redo_editor.update(cx, |e, cx| {
+                                    e.redo();
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(ffmpeg_badge)
+                    .child(
+                        Button::new("shell-settings", "Settings")
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(move |_, _, cx| {
+                                settings_editor.update(cx, |e, cx| {
+                                    e.show_settings = !e.show_settings;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("shell-export", "Export…")
+                            .size(ButtonSize::XSmall)
+                            .on_click(move |_, _, cx| {
+                                dialogs::export_mp4_dialog(export_editor.clone(), cx);
+                            }),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -76,5 +386,78 @@ impl Render for Shell {
                     .text_xs()
                     .child(status),
             )
+            .when(editor.show_settings, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(dim)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .w(px(560.0))
+                                .p_4()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.card)
+                                .text_color(colors.card_foreground)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Label::new("Settings"))
+                                        .child(div().flex_1())
+                                        .child(
+                                            Button::new("settings-close", "✕")
+                                                .size(ButtonSize::XSmall)
+                                                .variant(ButtonVariant::Ghost)
+                                                .on_click(move |_, _, cx| {
+                                                    close_editor.update(cx, |e, cx| {
+                                                        e.show_settings = false;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div().flex().flex_none().items_center().gap_1().children(
+                                        ["General", "Performance", "Engine", "Appearance"]
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(tab, label)| {
+                                                let tab_editor = self.editor.clone();
+                                                let active = editor.settings_tab == tab;
+                                                Button::new(("settings-tab", tab), label)
+                                                    .size(ButtonSize::XSmall)
+                                                    .variant(if active {
+                                                        ButtonVariant::Default
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        tab_editor.update(cx, |e, cx| {
+                                                            e.settings_tab = tab;
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .into_any_element()
+                                            }),
+                                    ),
+                                )
+                                .child(settings_body),
+                        ),
+                )
+            })
     }
 }

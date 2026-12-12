@@ -13,6 +13,7 @@ mod panels;
 mod preview_model;
 mod project_file;
 mod render_plan;
+mod settings;
 mod shell;
 mod theme;
 mod timeline_state;
@@ -181,6 +182,7 @@ fn main() {
         // `advance`, and exit the loop if the editor entity is dropped.
         cx.spawn(async move |cx| {
             let mut last = std::time::Instant::now();
+            let _ = editor.update(cx, |e, cx| e.check_ffmpeg(cx));
             loop {
                 gpui::Timer::after(std::time::Duration::from_millis(33)).await;
                 let now = std::time::Instant::now();
@@ -188,8 +190,10 @@ fn main() {
                 last = now;
                 let dt_ticks = (elapsed.as_secs_f64() * 120_000.0).round() as i64;
                 let updated = editor.update(cx, |editor, cx| {
+                    editor.maybe_autosave();
                     if editor.playing {
                         editor.advance(dt_ticks);
+                        editor.after_playhead_move(cx);
                         editor.request_preview_decode(cx);
                         cx.notify();
                     }

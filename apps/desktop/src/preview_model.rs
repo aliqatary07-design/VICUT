@@ -247,19 +247,28 @@ fn layer_for(
     assets: &[DesktopAsset],
     missing_assets: &mut Vec<String>,
 ) -> PreviewLayer {
-    let (status, path) = match asset_id {
-        None => (LayerStatus::Unattached, None),
+    let (status, path, source_ticks) = match asset_id {
+        None => (LayerStatus::Unattached, None, source_ticks),
         Some(id) => match asset_by_id(assets, id) {
             // A persisted asset whose file is gone reports Missing (the
             // Browser panel offers relink); export refuses it loudly.
             Some(asset) if asset.missing => {
                 missing_assets.push(id.to_string());
-                (LayerStatus::Missing, None)
+                (LayerStatus::Missing, None, source_ticks)
             }
-            Some(asset) => (LayerStatus::Ready, Some(asset.path.clone())),
+            Some(asset) => {
+                // Clamp past-EOF seeks into range: ffmpeg -ss past the end
+                // fails the decode, which would blank the monitor.
+                let clamped = if asset.duration_ticks > 0 {
+                    source_ticks.clamp(0, asset.duration_ticks - 1)
+                } else {
+                    source_ticks
+                };
+                (LayerStatus::Ready, Some(asset.path.clone()), clamped)
+            }
             None => {
                 missing_assets.push(id.to_string());
-                (LayerStatus::Missing, None)
+                (LayerStatus::Missing, None, source_ticks)
             }
         },
     };

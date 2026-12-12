@@ -275,6 +275,18 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
 /// silent (the fallback badge surfaces them); probe failures report on
 /// the status line.
 pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Vec<DesktopAsset>) {
+    // Resolve binaries once (Settings > Engine override honored) instead
+    // of re-discovering per asset/stage.
+    let bins: Result<vicut_media::MediaBinaries, String> = {
+        let state = editor.read(cx);
+        let override_path = if state.settings.ffmpeg_path.trim().is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(&state.settings.ffmpeg_path))
+        };
+        vicut_media::MediaBinaries::discover_with_override(override_path.as_deref())
+            .map_err(|error| error.to_string())
+    };
     cx.spawn(async move |cx| {
         for asset in assets {
             let is_image = matches!(asset.kind, MediaKind::Image);
@@ -285,13 +297,12 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
             let mut probed: Option<vicut_media::MediaInfo> = None;
             if !is_image {
                 let probe_path = path.clone();
+                let probe_bins = bins.clone();
                 let probe = cx.background_executor().spawn(async move {
-                    vicut_media::MediaBinaries::discover()
-                        .map_err(|error| error.to_string())
-                        .and_then(|bins| {
-                            vicut_media::probe_media(&bins, &probe_path)
-                                .map_err(|error| error.to_string())
-                        })
+                    probe_bins.and_then(|bins| {
+                        vicut_media::probe_media(&bins, &probe_path)
+                            .map_err(|error| error.to_string())
+                    })
                 });
                 match probe.await {
                     Ok(info) => {
@@ -313,7 +324,7 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                         editor
                             .update(cx, |editor, cx| {
                                 editor.status = format!(
-                                    "Imported {name} (probe failed: {message}; using 5s placeholder)."
+                                    "Imported {name} (probe failed: {message}; using 5s placeholder — set an FFmpeg path in Settings > Engine, then re-place the clip)."
                                 );
                                 cx.notify();
                             })
@@ -329,9 +340,9 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
             if want_thumbnail {
                 let thumb_path = path.clone();
                 let tick = probed.as_ref().map_or(0, |info| (info.duration_ticks / 4).max(0));
+                let thumb_bins = bins.clone();
                 let thumbnail = cx.background_executor().spawn(async move {
-                    let bins = vicut_media::MediaBinaries::discover()
-                        .map_err(|error| error.to_string())?;
+                    let bins = thumb_bins?;
                     let mut source = vicut_media::FfmpegFrameSource::new(bins);
                     vicut_media::FrameSource::frame_at(
                         &mut source,
@@ -359,9 +370,9 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                     probed
                         .as_ref()
                         .and_then(|info| (info.duration_ticks > 0).then_some(info.duration_ticks));
+                let wave_bins = bins.clone();
                 let waveform = cx.background_executor().spawn(async move {
-                    let bins = vicut_media::MediaBinaries::discover()
-                        .map_err(|error| error.to_string())?;
+                    let bins = wave_bins?;
                     vicut_media::waveform_peaks(
                         &bins,
                         &wave_path,

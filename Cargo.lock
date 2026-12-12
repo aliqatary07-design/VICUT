@@ -6597,6 +6597,7 @@ dependencies = [
  "gpui",
  "image",
  "rodio",
+ "serde",
  "serde_json",
  "vicut-core",
  "vicut-media",

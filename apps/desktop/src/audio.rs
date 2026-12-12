@@ -57,23 +57,27 @@ impl DesktopAudioEngine {
     }
 
     /// Replace any current playback with `samples` (interleaved, `channels`
-    /// wide, at `sample_rate` Hz). No-op when unavailable or when given
-    /// empty/zero-configuration samples (rodio would panic on those).
-    pub fn play_samples(&mut self, samples: Vec<f32>, sample_rate: u32, channels: u16) {
+    /// wide, at `sample_rate` Hz). Returns `true` only when the samples
+    /// were actually queued; `false` when unavailable or given
+    /// empty/zero-configuration samples (rodio would panic on those), so
+    /// callers can surface the failure instead of staying silent.
+    pub fn play_samples(&mut self, samples: Vec<f32>, sample_rate: u32, channels: u16) -> bool {
         if samples.is_empty() || sample_rate == 0 || channels == 0 {
-            return;
+            return false;
         }
         let Some(handle) = self.handle.clone() else {
-            return;
+            return false;
         };
         self.stop();
         match Sink::try_new(&handle) {
             Ok(sink) => {
                 sink.append(SamplesBuffer::<f32>::new(channels, sample_rate, samples));
                 self.sink = Some(sink);
+                true
             }
             Err(err) => {
                 eprintln!("vicut-desktop: audio sink unavailable ({err}); playback skipped");
+                false
             }
         }
     }

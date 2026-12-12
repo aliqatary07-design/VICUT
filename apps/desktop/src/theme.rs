@@ -46,93 +46,131 @@ pub struct Theme {
 static LIGHT_THEME: OnceLock<Theme> = OnceLock::new();
 static DARK_THEME: OnceLock<Theme> = OnceLock::new();
 
+/// User-selected theme mode (Settings → Appearance). Defaults to
+/// `IndigoDark` per the design system; `Auto` follows the OS appearance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    Auto,
+    #[default]
+    IndigoDark,
+    IceLight,
+}
+
+static THEME_MODE: OnceLock<std::sync::Mutex<ThemeMode>> = OnceLock::new();
+
+pub fn theme_mode() -> ThemeMode {
+    *THEME_MODE
+        .get_or_init(|| std::sync::Mutex::new(ThemeMode::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub fn set_theme_mode(mode: ThemeMode) {
+    *THEME_MODE
+        .get_or_init(|| std::sync::Mutex::new(ThemeMode::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+}
+
+fn hex(code: u32) -> Hsla {
+    Hsla::from(gpui::rgb(code))
+}
+
 impl Theme {
     pub fn for_appearance(appearance: WindowAppearance) -> &'static Self {
-        match appearance {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => {
-                LIGHT_THEME.get_or_init(Self::light)
-            }
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => {
-                DARK_THEME.get_or_init(Self::dark)
-            }
+        match theme_mode() {
+            ThemeMode::IndigoDark => DARK_THEME.get_or_init(Self::dark),
+            ThemeMode::IceLight => LIGHT_THEME.get_or_init(Self::light),
+            ThemeMode::Auto => match appearance {
+                WindowAppearance::Light | WindowAppearance::VibrantLight => {
+                    LIGHT_THEME.get_or_init(Self::light)
+                }
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => {
+                    DARK_THEME.get_or_init(Self::dark)
+                }
+            },
         }
     }
 
     fn light() -> Self {
+        // Ice White Light: bright ice surfaces, indigo accent, slate text.
         Self {
             colors: SemanticColors {
-                background: oklch(1.0, 0.0, 0.0),
-                foreground: oklch(0.145, 0.0, 0.0),
-                card: oklch(1.0, 0.0, 0.0),
-                card_foreground: oklch(0.145, 0.0, 0.0),
-                popover: oklch(1.0, 0.0, 0.0),
-                popover_foreground: oklch(0.145, 0.0, 0.0),
-                primary: oklch(0.205, 0.0, 0.0),
-                primary_foreground: oklch(0.985, 0.0, 0.0),
-                secondary: oklch(0.97, 0.0, 0.0),
-                secondary_foreground: oklch(0.205, 0.0, 0.0),
-                muted: oklch(0.97, 0.0, 0.0),
-                muted_foreground: oklch(0.556, 0.0, 0.0),
-                accent: oklch(0.97, 0.0, 0.0),
-                accent_foreground: oklch(0.205, 0.0, 0.0),
-                destructive: oklch(0.577, 0.245, 27.325),
-                border: oklch(0.922, 0.0, 0.0),
-                input: oklch(0.922, 0.0, 0.0),
-                ring: oklch(0.708, 0.0, 0.0),
-                chart_1: oklch(0.87, 0.0, 0.0),
-                chart_2: oklch(0.556, 0.0, 0.0),
-                chart_3: oklch(0.439, 0.0, 0.0),
-                chart_4: oklch(0.371, 0.0, 0.0),
-                chart_5: oklch(0.269, 0.0, 0.0),
-                sidebar: oklch(0.985, 0.0, 0.0),
-                sidebar_foreground: oklch(0.145, 0.0, 0.0),
-                sidebar_primary: oklch(0.205, 0.0, 0.0),
-                sidebar_primary_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_accent: oklch(0.97, 0.0, 0.0),
-                sidebar_accent_foreground: oklch(0.205, 0.0, 0.0),
-                sidebar_border: oklch(0.922, 0.0, 0.0),
-                sidebar_ring: oklch(0.708, 0.0, 0.0),
+                background: hex(0xEEF2F9),
+                foreground: hex(0x111827),
+                card: hex(0xFFFFFF),
+                card_foreground: hex(0x111827),
+                popover: hex(0xFFFFFF),
+                popover_foreground: hex(0x111827),
+                primary: hex(0x4F46E5),
+                primary_foreground: hex(0xFFFFFF),
+                secondary: hex(0xE2E8F5),
+                secondary_foreground: hex(0x111827),
+                muted: hex(0xF8FAFC),
+                muted_foreground: hex(0x64748B),
+                accent: hex(0xEEF2FF),
+                accent_foreground: hex(0x111827),
+                destructive: hex(0xE11D48),
+                border: hex(0xD8E0F0),
+                input: hex(0xD8E0F0),
+                ring: hex(0x4F46E5),
+                chart_1: hex(0x6366F1),
+                chart_2: hex(0x10B981),
+                chart_3: hex(0xF59E0B),
+                chart_4: hex(0x06B6D4),
+                chart_5: hex(0x22C55E),
+                sidebar: hex(0xF8FAFC),
+                sidebar_foreground: hex(0x111827),
+                sidebar_primary: hex(0x4F46E5),
+                sidebar_primary_foreground: hex(0xFFFFFF),
+                sidebar_accent: hex(0xEEF2FF),
+                sidebar_accent_foreground: hex(0x111827),
+                sidebar_border: hex(0xD8E0F0),
+                sidebar_ring: hex(0x4F46E5),
             },
-            radius: rems(0.625),
+            radius: rems(0.5),
         }
     }
 
     fn dark() -> Self {
+        // Indigo Studio Dark (default): deep indigo-tinted slate surfaces —
+        // never dead black — ice-white text, indigo accent.
         Self {
             colors: SemanticColors {
-                background: oklch(0.145, 0.0, 0.0),
-                foreground: oklch(0.985, 0.0, 0.0),
-                card: oklch(0.205, 0.0, 0.0),
-                card_foreground: oklch(0.985, 0.0, 0.0),
-                popover: oklch(0.205, 0.0, 0.0),
-                popover_foreground: oklch(0.985, 0.0, 0.0),
-                primary: oklch(0.922, 0.0, 0.0),
-                primary_foreground: oklch(0.205, 0.0, 0.0),
-                secondary: oklch(0.269, 0.0, 0.0),
-                secondary_foreground: oklch(0.985, 0.0, 0.0),
-                muted: oklch(0.269, 0.0, 0.0),
-                muted_foreground: oklch(0.708, 0.0, 0.0),
-                accent: oklch(0.269, 0.0, 0.0),
-                accent_foreground: oklch(0.985, 0.0, 0.0),
-                destructive: oklch(0.704, 0.191, 22.216),
-                border: oklch_with_alpha(1.0, 0.0, 0.0, 0.1),
-                input: oklch_with_alpha(1.0, 0.0, 0.0, 0.15),
-                ring: oklch(0.556, 0.0, 0.0),
-                chart_1: oklch(0.87, 0.0, 0.0),
-                chart_2: oklch(0.556, 0.0, 0.0),
-                chart_3: oklch(0.439, 0.0, 0.0),
-                chart_4: oklch(0.371, 0.0, 0.0),
-                chart_5: oklch(0.269, 0.0, 0.0),
-                sidebar: oklch(0.205, 0.0, 0.0),
-                sidebar_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_primary: oklch(0.488, 0.243, 264.376),
-                sidebar_primary_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_accent: oklch(0.269, 0.0, 0.0),
-                sidebar_accent_foreground: oklch(0.985, 0.0, 0.0),
-                sidebar_border: oklch_with_alpha(1.0, 0.0, 0.0, 0.1),
-                sidebar_ring: oklch(0.556, 0.0, 0.0),
+                background: hex(0x0D101B),
+                foreground: hex(0xF4F7FB),
+                card: hex(0x1A2035),
+                card_foreground: hex(0xF4F7FB),
+                popover: hex(0x1A2035),
+                popover_foreground: hex(0xF4F7FB),
+                primary: hex(0x4F46E5),
+                primary_foreground: hex(0xFFFFFF),
+                secondary: hex(0x1E2540),
+                secondary_foreground: hex(0xF4F7FB),
+                muted: hex(0x131726),
+                muted_foreground: hex(0x8E9BBF),
+                accent: hex(0x1A2035),
+                accent_foreground: hex(0xF4F7FB),
+                destructive: hex(0xF43F5E),
+                border: hex(0x262F4D),
+                input: hex(0x262F4D),
+                ring: hex(0x4F46E5),
+                chart_1: hex(0x6366F1),
+                chart_2: hex(0x10B981),
+                chart_3: hex(0xF59E0B),
+                chart_4: hex(0x06B6D4),
+                chart_5: hex(0x22C55E),
+                sidebar: hex(0x131726),
+                sidebar_foreground: hex(0xF4F7FB),
+                sidebar_primary: hex(0x4F46E5),
+                sidebar_primary_foreground: hex(0xFFFFFF),
+                sidebar_accent: hex(0x1A2035),
+                sidebar_accent_foreground: hex(0xF4F7FB),
+                sidebar_border: hex(0x262F4D),
+                sidebar_ring: hex(0x4F46E5),
             },
-            radius: rems(0.625),
+            radius: rems(0.5),
         }
     }
 }
@@ -205,13 +243,26 @@ mod tests {
     }
 
     #[test]
-    fn keeps_translucent_tokens_translucent() {
-        assert_eq!(Theme::dark().colors.border.a, 0.1);
-        assert_eq!(Theme::dark().colors.input.a, 0.15);
+    fn dark_theme_uses_indigo_studio_palette() {
+        let dark = Theme::dark();
+        assert_eq!(dark.colors.background, hex(0x0D101B));
+        assert_eq!(dark.colors.border, hex(0x262F4D));
+        assert_eq!(dark.colors.primary, hex(0x4F46E5));
+        assert_ne!(dark.colors.background, oklch(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn light_theme_uses_ice_white_palette() {
+        let light = Theme::light();
+        assert_eq!(light.colors.background, hex(0xEEF2F9));
+        assert_eq!(light.colors.card, hex(0xFFFFFF));
+        assert_eq!(light.colors.border, hex(0xD8E0F0));
     }
 
     #[test]
     fn selects_theme_for_system_appearance() {
+        // The mode override defaults to IndigoDark; Auto follows the OS.
+        set_theme_mode(ThemeMode::Auto);
         let light = Theme::for_appearance(WindowAppearance::Light);
         let dark = Theme::for_appearance(WindowAppearance::Dark);
 

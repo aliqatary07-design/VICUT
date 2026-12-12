@@ -561,17 +561,21 @@ pub fn run_export(
     argv.push(OsString::from("-y"));
     argv.extend(built.into_iter().map(OsString::from));
 
-    let mut child = Command::new(&bins.ffmpeg)
-        .args(&argv)
+    let mut cmd = Command::new(&bins.ffmpeg);
+    cmd.args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| MediaError::Spawn {
-            tool: "ffmpeg",
-            path: bins.ffmpeg.clone(),
-            source: e,
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| MediaError::Spawn {
+        tool: "ffmpeg",
+        path: bins.ffmpeg.clone(),
+        source: e,
+    })?;
 
     let abort = |child: &mut std::process::Child| {
         let _ = child.kill();

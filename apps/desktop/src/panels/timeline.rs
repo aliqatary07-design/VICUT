@@ -176,18 +176,23 @@ impl TimelinePanel {
     }
 }
 
-fn clip_color(id: &str) -> gpui::Hsla {
-    // Hsla.h is normalized 0.0..1.0 in GPUI — hashing into degrees and
-    // forgetting the division collapsed every clip to the same hue.
-    let h = (id.bytes().fold(0u32, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u32::from(b))
-    }) % 360) as f32
-        / 360.0;
-    gpui::Hsla {
-        h,
-        s: 0.45,
-        l: 0.35,
-        a: 1.0,
+/// Semantic clip colors (Indigo & Ice-White tokens): video indigo,
+/// overlays/effects cyan, audio emerald, text amber.
+fn clip_color(
+    colors: &crate::theme::SemanticColors,
+    clip: &vicut_core::Clip,
+    kind: &vicut_core::TrackKind,
+) -> gpui::Hsla {
+    if clip.text.is_some() {
+        return colors.chart_3;
+    }
+    if clip.adjustment.is_some() {
+        return colors.chart_4;
+    }
+    match kind {
+        vicut_core::TrackKind::Audio => colors.chart_2,
+        vicut_core::TrackKind::Overlay => colors.chart_4,
+        vicut_core::TrackKind::Main => colors.primary,
     }
 }
 
@@ -224,7 +229,22 @@ impl Render for TimelinePanel {
             .into_iter()
             .chain(state.project.tracks.overlay.iter())
             .chain(state.project.tracks.audio.iter());
+        let mut overlay_number = 2usize;
+        let mut audio_number = 1usize;
         for (track_index, track) in tracks.enumerate() {
+            let track_tag = match track.kind {
+                vicut_core::TrackKind::Main => "V1".to_string(),
+                vicut_core::TrackKind::Overlay => {
+                    let tag = format!("V{overlay_number}");
+                    overlay_number += 1;
+                    tag
+                }
+                vicut_core::TrackKind::Audio => {
+                    let tag = format!("A{audio_number}");
+                    audio_number += 1;
+                    tag
+                }
+            };
             let muted_style = if track.muted { 0.5 } else { 1.0 };
             let mut header = div()
                 .flex_none()
@@ -243,7 +263,7 @@ impl Render for TimelinePanel {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .child(track.name.clone()),
+                        .child(format!("{track_tag} · {}", track.name)),
                 );
             if track.id != main_id {
                 let remove_editor = self.editor.clone();
@@ -369,7 +389,7 @@ impl Render for TimelinePanel {
                         .h(px(LANE_H - 8.0))
                         .w(px(width))
                         .rounded(window.theme().radius)
-                        .bg(clip_color(&clip_id))
+                        .bg(clip_color(&colors, clip, &track.kind))
                         .border_1()
                         .border_color(if is_selected {
                             colors.ring

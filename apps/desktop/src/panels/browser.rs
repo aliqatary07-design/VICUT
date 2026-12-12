@@ -73,7 +73,17 @@ impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
         let state = self.editor.read(cx);
-        let assets = state.assets.clone();
+        let left_tab = state.left_tab;
+        let assets = match left_tab {
+            1 | 2 | 3 => Vec::new(),
+            4 => state
+                .assets
+                .iter()
+                .filter(|a| a.kind == MediaKind::Audio)
+                .cloned()
+                .collect(),
+            _ => state.assets.clone(),
+        };
 
         let mut list = div()
             .flex()
@@ -84,12 +94,22 @@ impl Render for Browser {
             .id("browser-scroll")
             .overflow_y_scroll();
         if assets.is_empty() {
+            let empty_text = match left_tab {
+                1 => {
+                    "Text overlays arrive in Milestone 5 — captions already render in the preview."
+                }
+                2 => "The transitions editor arrives in Milestone 5.",
+                3 => "The effects editor arrives in Milestone 5.",
+                _ => {
+                    "No media yet — Import files to begin. Clips placed from the bin appear on the timeline."
+                }
+            };
             list = list.child(
                 div()
                     .p_3()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child("No media yet — Import files to begin. Clips placed from the bin appear on the timeline."),
+                    .child(empty_text),
             );
         }
         for (index, asset) in assets.iter().enumerate() {
@@ -155,10 +175,19 @@ impl Render for Browser {
                             }),
                     );
             }
+            // A/V assets whose probe has not landed yet (duration 0, not
+            // missing): placing now would bake the 5s placeholder into
+            // the clip. Gate Place until the real duration arrives.
+            let probing =
+                asset.kind != MediaKind::Image && asset.duration_ticks == 0 && !asset.missing;
+            if probing {
+                row = row.child(Badge::new("Probing…").variant(BadgeVariant::Secondary));
+            }
             row = row
                 .child(
                     Button::new(("browser-place", index), "Place")
                         .size(ButtonSize::Small)
+                        .disabled(probing)
                         .on_click(move |_, _, cx| {
                             let id = place_id.clone();
                             editor.update(cx, |editor, cx| {
@@ -209,6 +238,41 @@ impl Render for Browser {
                             .size(ButtonSize::Small)
                             .on_click(move |_, _, cx| {
                                 dialogs::import_media_dialog(import_editor.clone(), cx);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(colors.sidebar_border)
+                    .children(
+                        ["Media", "Text", "Transitions", "Effects", "Audio"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(tab, label)| {
+                                let editor = self.editor.clone();
+                                let active = state.left_tab == tab;
+                                Button::new(("browser-tab", tab), label)
+                                    .size(ButtonSize::XSmall)
+                                    .variant(if active {
+                                        ButtonVariant::Default
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.left_tab = tab;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .into_any_element()
                             }),
                     ),
             )

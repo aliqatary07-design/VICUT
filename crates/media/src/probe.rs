@@ -164,6 +164,9 @@ pub(crate) fn parse_ffprobe_output(text: &str) -> Result<MediaInfo, String> {
     if info.duration_ticks == 0 && max_stream_duration > 0.0 {
         info.duration_ticks = seconds_to_ticks(max_stream_duration);
     }
+    if info.duration_ticks == 0 {
+        return Err("ffprobe found streams but no duration".to_string());
+    }
     if !info.has_video && !info.has_audio {
         return Err("ffprobe found neither a video nor an audio stream".to_string());
     }
@@ -264,6 +267,9 @@ pub fn parse_ffmpeg_stderr(text: &str) -> Result<MediaInfo, String> {
 
     if info.duration_ticks == 0 && !info.has_video && !info.has_audio {
         return Err("no Duration line or media streams found in ffmpeg output".to_string());
+    }
+    if info.duration_ticks == 0 {
+        return Err("ffmpeg output has streams but no Duration line".to_string());
     }
     Ok(info)
 }

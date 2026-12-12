@@ -23,8 +23,20 @@ jobs:
       - name: Build release
         run: cargo build --release -p vicut-desktop
 
+      - name: Bundle FFmpeg next to the executable
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' -OutFile "$env:RUNNER_TEMP\ffmpeg.zip"
+          Expand-Archive -Force "$env:RUNNER_TEMP\ffmpeg.zip" "$env:RUNNER_TEMP\ffmpeg"
+          $ff = (Get-ChildItem -Recurse -Filter ffmpeg.exe "$env:RUNNER_TEMP\ffmpeg" | Select-Object -First 1).FullName
+          if (-not $ff) { throw 'ffmpeg.exe not found in downloaded build' }
+          Copy-Item $ff target/release/ffmpeg.exe
+          & target/release/ffmpeg.exe -version | Select-Object -First 1
+
       - name: Upload desktop executable
         uses: actions/upload-artifact@v4
         with:
           name: vicut-desktop-windows
-          path: target/release/vicut-desktop.exe
+          path: |
+            target/release/vicut-desktop.exe
+            target/release/ffmpeg.exe

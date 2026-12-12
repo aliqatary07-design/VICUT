@@ -40,7 +40,7 @@ pub use export::{
     build_export_args, run_export,
 };
 pub use probe::{MediaInfo, probe_media};
-pub use process::MediaBinaries;
+pub use process::{MediaBinaries, ffmpeg_version};
 pub use thumbnail::thumbnail_png;
 pub use waveform::waveform_peaks;
 

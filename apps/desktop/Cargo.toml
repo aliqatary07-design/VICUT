@@ -14,6 +14,7 @@ gpui = { workspace = true }
 vicut-core = { path = "../../crates/core" }
 vicut-media = { path = "../../crates/media" }
 image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Playback only: vicut-media decodes via ffmpeg, so rodio needs no symphonia
 # mp3/vorbis/flac decoders. In rodio 0.20 the cpal backend is unconditional

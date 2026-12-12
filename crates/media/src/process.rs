@@ -39,6 +39,22 @@ impl MediaBinaries {
         Ok(MediaBinaries { ffmpeg, ffprobe })
     }
 
+    /// Like [`Self::discover`], but honours a user-configured FFmpeg path
+    /// (Settings → Engine) when it points at an existing file. A stale
+    /// override is ignored rather than trusted.
+    pub fn discover_with_override(override_path: Option<&Path>) -> Result<Self, MediaError> {
+        if let Some(path) = override_path {
+            if path.is_file() {
+                let ffprobe = resolve_tool("ffprobe", "VICUT_FFPROBE");
+                return Ok(MediaBinaries {
+                    ffmpeg: path.to_path_buf(),
+                    ffprobe,
+                });
+            }
+        }
+        Self::discover()
+    }
+
     /// Run ffmpeg and return its stdout on success; on non-zero exit the
     /// (bounded) stderr becomes a typed [`MediaError::CommandFailed`].
     pub fn ffmpeg_stdout(&self, args: &[OsString]) -> Result<Vec<u8>, MediaError> {
@@ -51,6 +67,25 @@ impl MediaBinaries {
     pub fn ffmpeg_stderr(&self, args: &[OsString]) -> Result<String, MediaError> {
         run_capture_stderr(&self.ffmpeg, "ffmpeg", args)
     }
+}
+
+/// Return the first line of `ffmpeg -version` (e.g. `"ffmpeg version
+/// 6.1.1-essentials_build-www.gyan.dev"`), for diagnostics/UI display.
+pub fn ffmpeg_version(bins: &MediaBinaries) -> Result<String, MediaError> {
+    let out = bins.ffmpeg_stdout(&os_args(&["-version"]))?;
+    let text = String::from_utf8_lossy(&out);
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.is_empty() {
+        return Err(MediaError::invalid_media(
+            &bins.ffmpeg,
+            "ffmpeg -version produced no output",
+        ));
+    }
+    Ok(first.to_string())
 }
 
 /// Candidate file names for a tool on this platform.
@@ -134,14 +169,28 @@ pub(crate) fn push_path(args: &mut Vec<OsString>, path: &Path) {
 }
 
 fn spawn_output(bin: &Path, tool: &'static str, args: &[OsString]) -> Result<Output, MediaError> {
-    Command::new(bin)
-        .args(args)
-        .output()
-        .map_err(|source| MediaError::Spawn {
-            tool,
-            path: bin.to_path_buf(),
-            source,
-        })
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    no_window(&mut cmd);
+    cmd.output().map_err(|source| MediaError::Spawn {
+        tool,
+        path: bin.to_path_buf(),
+        source,
+    })
+}
+
+/// Suppress the console window for child processes on Windows
+/// (`CREATE_NO_WINDOW`, so FFmpeg never flashes a console).
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
 }
 
 /// Run a binary, returning stdout bytes; non-zero exit → `CommandFailed`.

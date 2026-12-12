@@ -177,7 +177,7 @@ impl RenderOnce for Button {
                 this.px(px(self.size.horizontal_padding()))
             })
             .when(self.full_width, |this| this.w_full())
-            .rounded(theme.radius)
+            .rounded(px(6.0))
             .border_1()
             .border_color(border)
             .bg(background)

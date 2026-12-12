@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{AsyncApp, Context, RenderImage, WeakEntity};
 use image::{Frame as ImageFrame, ImageBuffer};
@@ -30,14 +30,14 @@ use crate::media::{self, DesktopAsset, ImportFailure, MediaKind};
 use crate::preview_model::{LayerStatus, PreviewFrame, compose_preview};
 use crate::project_file::{self, DocExtras, LoadedProject, ProjectFileError};
 use crate::render_plan::{RenderPlan, build_render_plan, render_plan_to_edl, render_plan_to_json};
+use crate::settings::AppSettings;
 use crate::timeline_state::{TimelineState, project_duration_ticks};
 
 /// Undo depth (matches the web history cap policy of "plenty, not infinite").
 const HISTORY_CAP: usize = 100;
 
-/// Preview decode width cap (960px keeps scrubbing snappy; the monitor
-/// letterboxes via `ObjectFit::Contain`).
-const PREVIEW_MAX_WIDTH: u32 = 960;
+/// Preview decode width comes from Settings > Performance
+/// (`preview_resolution`); the monitor letterboxes via `ObjectFit::Contain`.
 
 /// Live playback mix rate (matches the MP4 export default sample rate).
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -96,6 +96,26 @@ pub struct EditorState {
     pub audio_gen: u64,
     /// Playhead tick the current/last mix was rendered from.
     last_audio_tick: i64,
+    /// Persisted application settings (`settings.json`).
+    pub settings: AppSettings,
+    /// Whether the Settings modal overlay is visible.
+    pub show_settings: bool,
+    /// Active Settings modal tab (0 General, 1 Performance, 2 Engine, 3 Appearance).
+    pub settings_tab: usize,
+    /// FFmpeg discovery/version status for the header pill + Engine tab.
+    pub ffmpeg_status: String,
+    /// Browser panel tab (0 Media, 1 Text, 2 Transitions, 3 Effects, 4 Audio).
+    pub left_tab: usize,
+    /// Inspector tab (0 Video, 1 Audio, 2 Effects, 3 Project).
+    pub inspector_tab: usize,
+    /// Loop playback at the timeline end instead of stopping.
+    pub loop_playback: bool,
+    /// Last autosave instant (the UI ticker drives `maybe_autosave`).
+    last_autosave: Instant,
+    /// Latched preview-decode failure keyed by (playhead tick, rev): stops
+    /// the render loop from re-spawning FFmpeg every frame for a frame that
+    /// cannot decode, and drives the monitor's error text.
+    pub preview_error: Option<(i64, u64, String)>,
     /// Document snapshot at the last save/open. `dirty` is recomputed
     /// against it on undo/redo, so returning to the saved state clears the
     /// unsaved dot instead of leaving it stuck on.
@@ -140,6 +160,15 @@ impl EditorState {
             audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
             audio_gen: 0,
             last_audio_tick: i64::MIN,
+            settings: AppSettings::load(),
+            show_settings: false,
+            settings_tab: 0,
+            ffmpeg_status: "checking…".to_string(),
+            left_tab: 0,
+            inspector_tab: 0,
+            loop_playback: false,
+            last_autosave: Instant::now(),
+            preview_error: None,
             saved_snapshot,
             past: Vec::new(),
             future: Vec::new(),
@@ -257,6 +286,7 @@ impl EditorState {
         self.timeline.clear_selection();
         self.refresh_dirty();
         self.bump_rev();
+        self.stop_audio_playback();
         self.status = "Undone.".to_string();
         true
     }
@@ -272,6 +302,7 @@ impl EditorState {
         self.timeline.clear_selection();
         self.refresh_dirty();
         self.bump_rev();
+        self.stop_audio_playback();
         self.status = "Redone.".to_string();
         true
     }
@@ -521,8 +552,118 @@ impl EditorState {
             return false;
         };
         asset.apply_probe(info);
+        // Clips placed before the probe landed used the 5s placeholder
+        // duration (the duration_ticks == 0 sentinel); stretch them to the
+        // probed length so long videos are never silently truncated.
+        if info.duration_ticks > 0 {
+            let track_ids: Vec<String> = std::iter::once(self.project.tracks.main.id.clone())
+                .chain(self.project.tracks.overlay.iter().map(|t| t.id.clone()))
+                .chain(self.project.tracks.audio.iter().map(|t| t.id.clone()))
+                .collect();
+            for track_id in track_ids {
+                let Some(track) = self.project.tracks.find_track_mut(&track_id) else {
+                    continue;
+                };
+                let clones: Vec<vicut_core::Clip> = track
+                    .clips
+                    .iter()
+                    .filter(|clip| {
+                        clip.asset_id.as_deref() == Some(asset_id)
+                            && clip.duration.as_ticks() == crate::media::STILL_HOLD_TICKS
+                    })
+                    .map(|clip| {
+                        let mut next = clip.clone();
+                        next.duration = MediaTime::from_ticks(
+                            (info.duration_ticks as f64 / f64::from(clip.speed.max(0.05))).round()
+                                as i64,
+                        );
+                        next
+                    })
+                    .collect();
+                for next in clones {
+                    let _ = track.update_clip(next);
+                }
+            }
+            self.refresh_dirty();
+        }
         self.bump_rev();
         true
+    }
+
+    /// Resolve FFmpeg binaries honoring the Settings > Engine override
+    /// (empty = auto-detect: env → exe sibling → tools/ffmpeg → PATH).
+    pub fn media_binaries(&self) -> Result<MediaBinaries, String> {
+        let override_path = if self.settings.ffmpeg_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&self.settings.ffmpeg_path))
+        };
+        MediaBinaries::discover_with_override(override_path.as_deref()).map_err(|e| e.to_string())
+    }
+
+    /// Probe `ffmpeg -version` in the background and publish the result to
+    /// `ffmpeg_status` (header pill + Engine tab). Never blocks the UI.
+    pub fn check_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        let override_path = if self.settings.ffmpeg_path.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&self.settings.ffmpeg_path))
+        };
+        let bg = cx.background_executor().spawn(async move {
+            MediaBinaries::discover_with_override(override_path.as_deref())
+                .and_then(|bins| vicut_media::ffmpeg_version(&bins))
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = bg.await;
+            weak.update(cx, |e, _cx| {
+                e.ffmpeg_status = match result {
+                    Ok(version) => format!("FFmpeg {version}"),
+                    Err(message) => {
+                        format!("FFmpeg not found: {message} — see Settings > Engine")
+                    }
+                };
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Persist settings, apply the theme, rebuild caches to the new caps,
+    /// and re-check FFmpeg. Called by every Settings modal control.
+    pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.save() {
+            self.status = "Settings could not be saved to disk.".to_string();
+        }
+        self.settings.apply_theme();
+        self.preview_cache = Arc::new(Mutex::new(FrameCache::new(
+            self.settings.frame_cache_entries(),
+        )));
+        self.audio_cache = Arc::new(Mutex::new(AudioCache::new(
+            self.settings.audio_cache_bytes(),
+        )));
+        // The decode source may hold a stale binary path after an override
+        // change; recreate it lazily on the next preview request.
+        self.preview_source = None;
+        self.bump_rev();
+        self.check_ffmpeg(cx);
+    }
+
+    /// Autosave when an interval is configured, the document is dirty, and
+    /// a file path exists. Failures surface on the status line.
+    pub fn maybe_autosave(&mut self) {
+        let secs = self.settings.autosave_interval_secs;
+        if secs == 0 || self.last_autosave.elapsed().as_secs() < u64::from(secs) {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if self.dirty
+            && let Some(path) = self.file_path.clone()
+        {
+            if let Err(message) = self.save_file(&path) {
+                self.status = format!("Autosave failed: {message}");
+            }
+        }
     }
 
     /// Convert one decoded BGRA frame into a GPUI `RenderImage`. GPUI stores
@@ -1073,9 +1214,14 @@ impl EditorState {
         let duration = self.duration_ticks();
         let next = self.timeline.playhead_ticks + delta_ticks;
         if next >= duration {
-            self.timeline.seek(duration, duration);
-            self.playing = false;
-            self.stop_audio_playback();
+            if self.loop_playback {
+                self.timeline.seek(0, duration);
+                self.stop_audio_playback();
+            } else {
+                self.timeline.seek(duration, duration);
+                self.playing = false;
+                self.stop_audio_playback();
+            }
         } else {
             self.timeline.seek(next, duration);
         }
@@ -1132,7 +1278,9 @@ impl EditorState {
         let asset_path = |asset_id: &str| -> Option<PathBuf> {
             self.assets
                 .iter()
-                .find(|a| a.id == asset_id && !a.missing)
+                .find(|a| {
+                    a.id == asset_id && !a.missing && a.has_audio && a.kind != MediaKind::Image
+                })
                 .map(|a| a.path.clone())
         };
         if let Some(compound) = &clip.compound {
@@ -1203,13 +1351,21 @@ impl EditorState {
         }
         let segments = self.collect_audio_segments();
         if segments.is_empty() {
+            self.status = "No audible audio at the playhead.".to_string();
             return;
         }
         let cache = self.audio_cache.clone();
+        let bins = match self.media_binaries() {
+            Ok(bins) => bins,
+            Err(message) => {
+                self.status = format!("Audio unavailable: {message}");
+                return;
+            }
+        };
         let bg = cx.background_executor().spawn(async move {
-            let bins = MediaBinaries::discover().map_err(|e| e.to_string())?;
             let mut decoded: std::collections::HashMap<PathBuf, DecodedAudio> =
                 std::collections::HashMap::new();
+            let mut errors: Vec<String> = Vec::new();
             for seg in &segments {
                 if decoded.contains_key(&seg.path) {
                     continue;
@@ -1220,21 +1376,35 @@ impl EditorState {
                     .and_then(|mut c| c.get(&seg.path, AUDIO_SAMPLE_RATE).cloned());
                 let audio = match cached {
                     Some(audio) => audio,
-                    None => {
-                        let audio = decode_audio_pcm(&bins, &seg.path, AUDIO_SAMPLE_RATE)
-                            .map_err(|e| e.to_string())?;
-                        if let Ok(mut c) = cache.lock() {
-                            c.put(&seg.path, AUDIO_SAMPLE_RATE, audio.clone());
+                    None => match decode_audio_pcm(&bins, &seg.path, AUDIO_SAMPLE_RATE) {
+                        Ok(audio) => {
+                            if let Ok(mut c) = cache.lock() {
+                                c.put(&seg.path, AUDIO_SAMPLE_RATE, audio.clone());
+                            }
+                            audio
                         }
-                        audio
-                    }
+                        Err(err) => {
+                            // Skip the failed segment and mix what decodes;
+                            // one silent/corrupt file must not mute playback.
+                            errors.push(format!("{}: {err}", seg.path.display()));
+                            continue;
+                        }
+                    },
                 };
                 decoded.insert(seg.path.clone(), audio);
             }
             let pairs: Vec<(&AudioMixSegment, &DecodedAudio)> = segments
                 .iter()
-                .map(|s| (s, decoded.get(&s.path).expect("decoded above")))
+                .filter_map(|s| decoded.get(&s.path).map(|a| (s, a)))
                 .collect();
+            if pairs.is_empty() {
+                let reason = if errors.is_empty() {
+                    "no audio could be decoded".to_string()
+                } else {
+                    errors.join("; ")
+                };
+                return Err(reason);
+            }
             Ok::<Vec<f32>, String>(mix_audio_window(
                 &pairs,
                 window_start,
@@ -1250,11 +1420,17 @@ impl EditorState {
                 }
                 match result {
                     Ok(samples) if !samples.is_empty() => {
-                        editor
+                        if !editor
                             .audio_engine
-                            .play_samples(samples, AUDIO_SAMPLE_RATE, 2);
+                            .play_samples(samples, AUDIO_SAMPLE_RATE, 2)
+                        {
+                            editor.status =
+                                "Audio playback failed to start (no output device).".to_string();
+                        }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        editor.status = "No audible audio at the playhead.".to_string();
+                    }
                     Err(message) => {
                         editor.status = format!("Audio unavailable: {message}");
                     }
@@ -1300,8 +1476,22 @@ impl EditorState {
             return None;
         }
         let key = (self.timeline.playhead_ticks, self.rev);
-        if matches!(self.preview_image, Some((tick, rev, _)) if tick == key.0 && rev == key.1) {
+        if let Some((err_tick, err_rev, _)) = &self.preview_error
+            && *err_tick == key.0
+            && *err_rev == key.1
+        {
             return None;
+        }
+        if let Some((tick, rev, _)) = &self.preview_image {
+            if *tick == key.0 && *rev == key.1 {
+                return None;
+            }
+            // While playing, a frame decoded moments ago stays acceptable
+            // within a small window; demanding the exact tick every 33ms
+            // would discard nearly every decode before it could land.
+            if self.playing && *rev == key.1 && (key.0 - *tick).abs() <= 36_000 {
+                return None;
+            }
         }
         self.preview_frame()
             .layers
@@ -1310,15 +1500,18 @@ impl EditorState {
             .then_some(key)
     }
 
-    /// Preview canvas: project aspect, longest edge capped at
-    /// [`PREVIEW_MAX_WIDTH`], even dimensions (never upscale).
-    fn preview_canvas_size(project: &Project) -> (u32, u32) {
+    /// Preview canvas: project aspect, longest edge capped by the
+    /// Settings > Performance preview resolution, even dimensions
+    /// (never upscale).
+    fn preview_canvas_size(&self) -> (u32, u32) {
+        let project = &self.project;
         let (w, h) = if project.width == 0 || project.height == 0 {
             (1920, 1080)
         } else {
             (project.width, project.height)
         };
-        let scale = (PREVIEW_MAX_WIDTH as f64 / w.max(h) as f64).min(1.0);
+        let cap = self.settings.preview_max_width(w.max(h)) as f64;
+        let scale = (cap / w.max(h) as f64).min(1.0);
         let even = |v: u32| ((v / 2) * 2).max(2);
         (
             even((w as f64 * scale).round() as u32),
@@ -1350,14 +1543,14 @@ impl EditorState {
         if layers.is_empty() {
             return;
         }
-        let (canvas_w, canvas_h) = Self::preview_canvas_size(&self.project);
+        let (canvas_w, canvas_h) = self.preview_canvas_size();
         let background_hex = match &self.project.background {
             Some(vicut_core::Background::Color(hex)) => hex.clone(),
             Some(vicut_core::Background::Gradient { from, .. }) => from.clone(),
             None => "000000".to_string(),
         };
         if self.preview_source.is_none() {
-            match MediaBinaries::discover() {
+            match self.media_binaries() {
                 Ok(bins) => {
                     self.preview_source = Some(Arc::new(Mutex::new(FfmpegFrameSource::new(bins))));
                 }
@@ -1372,13 +1565,15 @@ impl EditorState {
         };
         let cache = Arc::clone(&self.preview_cache);
         self.preview_decode_pending = true;
-        let bg: gpui::Task<Result<vicut_media::DecodedFrame, String>> =
+        let max_w = self.settings.preview_max_width(self.project.width);
+        let bg: gpui::Task<Result<(vicut_media::DecodedFrame, Option<String>), String>> =
             cx.background_executor().spawn(async move {
                 let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
                     Vec::with_capacity(layers.len());
                 let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
+                let mut errors: Vec<String> = Vec::new();
                 for (path, source_tick, opacity, z_index) in &layers {
-                    let key = FrameKey::new(path.as_path(), *source_tick, PREVIEW_MAX_WIDTH);
+                    let key = FrameKey::new(path.as_path(), *source_tick, max_w);
                     let cached = cache
                         .lock()
                         .ok()
@@ -1388,13 +1583,16 @@ impl EditorState {
                         None => {
                             let mut decoder = match source.lock() {
                                 Ok(guard) => guard,
-                                Err(_) => continue,
+                                Err(_) => {
+                                    errors.push(format!("{}: decoder unavailable", path.display()));
+                                    continue;
+                                }
                             };
                             match FrameSource::frame_at(
                                 &mut *decoder,
                                 path,
                                 *source_tick,
-                                Some(PREVIEW_MAX_WIDTH),
+                                Some(max_w),
                             ) {
                                 Ok(frame) => {
                                     if let Ok(mut guard) = cache.lock() {
@@ -1402,7 +1600,10 @@ impl EditorState {
                                     }
                                     Some(frame)
                                 }
-                                Err(_) => None,
+                                Err(err) => {
+                                    errors.push(format!("{}: {err}", path.display()));
+                                    None
+                                }
                             }
                         }
                     };
@@ -1412,7 +1613,12 @@ impl EditorState {
                     }
                 }
                 if decoded_frames.is_empty() {
-                    return Err("no preview layer could be decoded".to_string());
+                    let reason = if errors.is_empty() {
+                        "no preview layer could be decoded".to_string()
+                    } else {
+                        errors.join("; ")
+                    };
+                    return Err(reason);
                 }
                 let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
                     .iter()
@@ -1423,20 +1629,52 @@ impl EditorState {
                         z_index,
                     })
                     .collect();
-                vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
-                    .map_err(|err| err.to_string())
+                let frame =
+                    vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
+                        .map_err(|err| err.to_string())?;
+                let warning = if errors.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "{} layer(s) failed to decode: {}",
+                        errors.len(),
+                        errors.join("; ")
+                    ))
+                };
+                Ok((frame, warning))
             });
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |editor, cx| {
                 editor.preview_decode_pending = false;
-                if editor.timeline.playhead_ticks == tick && editor.rev == rev {
-                    if let Ok(decoded) = result {
-                        editor.preview_canvas_size = (decoded.width, decoded.height);
-                        if let Some(image) = Self::decoded_to_image(decoded) {
-                            if let Some(old) = editor.preview_image.replace((tick, rev, image)) {
-                                editor.prev_frame_to_drop = Some(old.2);
+                if editor.rev == rev {
+                    match result {
+                        Ok((decoded, warning)) => {
+                            if editor.timeline.playhead_ticks == tick || editor.playing {
+                                editor.preview_canvas_size = (decoded.width, decoded.height);
+                                match Self::decoded_to_image(decoded) {
+                                    Some(image) => {
+                                        if let Some(old) =
+                                            editor.preview_image.replace((tick, rev, image))
+                                        {
+                                            editor.prev_frame_to_drop = Some(old.2);
+                                        }
+                                        if let Some(warning) = warning {
+                                            editor.status = warning;
+                                        }
+                                    }
+                                    None => {
+                                        let message =
+                                            "decoded frame had unexpected dimensions".to_string();
+                                        editor.preview_error = Some((tick, rev, message.clone()));
+                                        editor.status = format!("Preview decode failed: {message}");
+                                    }
+                                }
                             }
+                        }
+                        Err(message) => {
+                            editor.preview_error = Some((tick, rev, message.clone()));
+                            editor.status = format!("Preview decode failed: {message}");
                         }
                     }
                 }
@@ -1464,7 +1702,7 @@ impl EditorState {
             &self.assets,
             output.to_path_buf(),
         )?;
-        let bins = MediaBinaries::discover().map_err(|err| err.to_string())?;
+        let bins = self.media_binaries()?;
         let cancel = Arc::new(AtomicBool::new(false));
         let processed = Arc::new(AtomicI64::new(0));
         let done = Arc::new(AtomicBool::new(false));
