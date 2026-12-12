@@ -1,4 +1,7 @@
-use std::{f32::consts::PI, sync::OnceLock};
+use std::sync::OnceLock;
+
+#[cfg(test)]
+use std::f32::consts::PI;
 
 use gpui::{Hsla, Rems, Rgba, Window, WindowAppearance, rems};
 
@@ -184,10 +187,12 @@ impl ActiveTheme for Window {
     }
 }
 
+#[cfg(test)]
 fn oklch(lightness: f32, chroma: f32, hue_degrees: f32) -> Hsla {
     oklch_with_alpha(lightness, chroma, hue_degrees, 1.0)
 }
 
+#[cfg(test)]
 fn oklch_with_alpha(lightness: f32, chroma: f32, hue_degrees: f32, alpha: f32) -> Hsla {
     let hue_radians = hue_degrees * PI / 180.0;
     let a = chroma * hue_radians.cos();
@@ -209,6 +214,7 @@ fn oklch_with_alpha(lightness: f32, chroma: f32, hue_degrees: f32, alpha: f32) -
     })
 }
 
+#[cfg(test)]
 fn linear_srgb_to_srgb(channel: f32) -> f32 {
     if channel >= 0.003_130_8 {
         1.055 * channel.powf(1.0 / 2.4) - 0.055

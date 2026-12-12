@@ -67,11 +67,6 @@ impl Default for TimelineState {
 }
 
 impl TimelineState {
-    #[must_use]
-    pub fn playhead(&self) -> MediaTime {
-        MediaTime::from_ticks(self.playhead_ticks.max(0))
-    }
-
     /// Seek, clamped to `[0, duration]`.
     pub fn seek(&mut self, ticks: i64, duration_ticks: i64) {
         self.playhead_ticks = ticks.clamp(0, duration_ticks.max(0));
@@ -90,14 +85,6 @@ impl TimelineState {
     pub fn select(&mut self, clip_id: &str) {
         self.selection.clear();
         self.selection.push(clip_id.to_string());
-    }
-
-    pub fn toggle_select(&mut self, clip_id: &str) {
-        if let Some(index) = self.selection.iter().position(|id| id == clip_id) {
-            self.selection.remove(index);
-        } else {
-            self.selection.push(clip_id.to_string());
-        }
     }
 
     pub fn clear_selection(&mut self) {

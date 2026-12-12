@@ -60,7 +60,7 @@ const AUDIO_PREFETCH_TICKS: i64 = 2 * 120_000;
 /// Live MP4 export handle: cancellation flag, progress atomics, and the
 /// finished result, shared between the export thread, the UI poller, and
 /// the cancel action.
-struct ExportState {
+pub(crate) struct ExportState {
     cancel: Arc<AtomicBool>,
     processed_ticks: Arc<AtomicI64>,
     done: Arc<AtomicBool>,
@@ -264,12 +264,15 @@ impl EditorState {
     /// Fresh demo document (same shape as the old shell stub, now editable).
     #[must_use]
     pub fn with_demo() -> Self {
+        let settings = AppSettings::load();
+        let (width, height) = settings.default_dimensions();
+        let (fps_num, fps_den) = settings.default_frame_rate();
         let project = Project::new(
             "demo-project",
             "Untitled project",
-            1920,
-            1080,
-            FrameRate::fps30(),
+            width,
+            height,
+            FrameRate::new(fps_num, fps_den),
             "main-track",
         )
         .expect("demo project constants are valid");
@@ -300,7 +303,7 @@ impl EditorState {
             audio_prefetch_pending: false,
             engine_download_pending: false,
             ffmpeg_banner_dismissed: false,
-            settings: AppSettings::load(),
+            settings,
             show_settings: false,
             settings_tab: 0,
             ffmpeg_status: "checking…".to_string(),

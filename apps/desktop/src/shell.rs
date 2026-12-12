@@ -17,9 +17,6 @@ use crate::editor::EditorState;
 use crate::panels::{Browser, Inspector, Preview, TimelinePanel};
 use crate::theme::ActiveTheme;
 
-/// Ticks advanced per 30fps transport pulse (120_000 / 30 = 4000).
-const TRANSPORT_PULSE_TICKS: i64 = 4_000;
-
 pub(crate) struct Shell {
     browser: Entity<Browser>,
     preview: Entity<Preview>,

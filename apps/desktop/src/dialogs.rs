@@ -455,14 +455,18 @@ pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &m
 /// Export flow (`kind`: `"edl"` or `"plan"`): snapshot the artifacts first
 /// (pure), then ask where to write them.
 pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
-    let state = editor.read(cx);
-    let text = match kind {
-        "edl" => state.export_edl(),
-        _ => state.export_plan_json(),
+    let (text, suggested, dir) = {
+        let state = editor.read(cx);
+        let text = match kind {
+            "edl" => state.export_edl(),
+            _ => state.export_plan_json(),
+        };
+        (
+            text,
+            suggested_export_name(&state.project.name, kind),
+            default_dir(state.file_path.as_deref()),
+        )
     };
-    let suggested = suggested_export_name(&state.project.name, kind);
-    let dir = default_dir(state.file_path.as_deref());
-    drop(state);
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     let kind_label = if kind == "edl" { "EDL" } else { "render plan" }.to_string();
     cx.spawn(async move |cx| {
@@ -498,10 +502,13 @@ pub fn ensure_mp4_extension(path: PathBuf) -> PathBuf {
 /// MP4 export flow: ask where to write, then hand off to
 /// [`EditorState::start_mp4_export`] which encodes on a background thread.
 pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
-    let state = editor.read(cx);
-    let suggested = suggested_export_name(&state.project.name, "mp4");
-    let dir = default_dir(state.file_path.as_deref());
-    drop(state);
+    let (suggested, dir) = {
+        let state = editor.read(cx);
+        (
+            suggested_export_name(&state.project.name, "mp4"),
+            default_dir(state.file_path.as_deref()),
+        )
+    };
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(path))) = receiver.await else {

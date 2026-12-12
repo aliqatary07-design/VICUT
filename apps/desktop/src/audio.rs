@@ -52,10 +52,6 @@ impl DesktopAudioEngine {
         }
     }
 
-    pub fn is_available(&self) -> bool {
-        self.handle.is_some()
-    }
-
     /// Replace any current playback with `samples` (interleaved, `channels`
     /// wide, at `sample_rate` Hz). Returns `true` only when the samples
     /// were actually queued; `false` when unavailable or given
@@ -97,11 +93,6 @@ impl DesktopAudioEngine {
             }
             None => false,
         }
-    }
-
-    /// Whether a sink exists (playing or paused).
-    pub fn has_sink(&self) -> bool {
-        self.sink.is_some()
     }
 
     /// Pause the current sink in place (chunk position preserved for an
