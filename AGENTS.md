@@ -60,6 +60,34 @@ the hard way — violations cost a CI round-trip each:
 - Check unfamiliar GPUI APIs in the cached registry source
   (`~/.cargo/registry/src/*/gpui-0.2.2/src`) before using them.
 
+## Pre-Push Desktop Audit (Zero-Warning Gate) — MANDATORY
+
+Because the desktop crate only compiles in CI (`-D warnings`), every push
+touching `apps/desktop` MUST pass this audit first. Past failures (E0308
+tuple/array, `unused_mut` on closures, dead fields) all came from skipping
+it — never push blind one-off CI fixes again.
+
+1. **No speculative fields/helpers:** never add struct fields, methods, or
+   enum variants "for future use" or "for Debug". Every symbol in
+   `apps/desktop` needs a verified release-mode reader/caller — prove it
+   with grep (definition + at least one non-test use) before pushing. Dead
+   code is deleted, never hidden behind `#[allow(dead_code)]` or
+   `#[expect(dead_code)]`.
+2. **Audit `let mut`, closures, and `use` in the diff:** a closure that
+   mutates only its parameters (not captured state) is `Fn` — never
+   `let mut`. Walk every added `let mut`/`use` line in
+   `git diff <last-pushed> HEAD -- apps/desktop/src` and confirm each is
+   genuinely required.
+3. **Verify cross-crate signatures before writing calls:** inspect the
+   exact signature in `vicut-core`/`vicut-media`/`gpui` registry source
+   first — return types, `Result`/`Option` wrapping, tuple vs array —
+   never guess.
+4. **Never fix CI errors one-by-one:** when a CI build fails, fix the
+   reported error AND sweep the rest of the modified files for the same
+   class of errors (dead fields, unused `mut`/imports, signature
+   mismatches) before pushing again. `rustc` aborts early; the first
+   errors are never necessarily the only ones.
+
 ## Workflow
 
 - Format: `rustfmt --edition 2024` (write) then `--check` on touched files.

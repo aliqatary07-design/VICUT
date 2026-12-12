@@ -64,7 +64,6 @@ pub struct PreviewLayer {
 /// through FFmpeg `drawtext`, so both share this one source of truth.
 #[derive(Clone, Debug)]
 pub struct PreviewText {
-    pub clip_id: String,
     pub style: vicut_core::TextStyle,
     /// Evaluated motion opacity × fade envelope at the playhead.
     pub opacity: f32,
@@ -143,7 +142,6 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         if let Some(style) = &clip.text {
             let motion = resolve_motion(clip.start, &clip.keyframes, &clip.transform, at);
             texts.push(PreviewText {
-                clip_id: clip.id.clone(),
                 style: style.clone(),
                 opacity: (motion.opacity * fade_factor(clip, at)).clamp(0.0, 1.0),
             });
@@ -255,7 +253,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 role,
                 resolved.kind,
             );
-            let mut apply_geometry = |layer: &mut PreviewLayer| {
+            let apply_geometry = |layer: &mut PreviewLayer| {
                 if resolved.kind == vicut_core::TransitionPlacementKind::Cross {
                     match resolved.transition.kind {
                         vicut_core::TransitionType::Wipe
