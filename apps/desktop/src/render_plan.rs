@@ -652,6 +652,12 @@ fn media_grade(grade: &vicut_core::ColorGrade) -> Option<vicut_media::ColorGrade
             contrast: grade.contrast,
             saturation: grade.saturation,
             temperature: grade.temperature,
+            highlights: grade.highlights,
+            shadows: grade.shadows,
+            whites: grade.whites,
+            blacks: grade.blacks,
+            vibrance: grade.vibrance,
+            tint: grade.tint,
         })
     }
 }

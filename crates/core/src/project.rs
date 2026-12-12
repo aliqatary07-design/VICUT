@@ -528,6 +528,16 @@ fn validate_clip_transform(clip: &Clip) -> Result<(), ValidationError> {
     check(&t.crop_top, 0.0, 1.0)?;
     check(&t.crop_right, 0.0, 1.0)?;
     check(&t.crop_bottom, 0.0, 1.0)?;
+    check(&t.corner_radius_px, 0.0, 2048.0)?;
+    check(&t.shadow_dx, -4096.0, 4096.0)?;
+    check(&t.shadow_dy, -4096.0, 4096.0)?;
+    check(&t.shadow_blur, 0.0, 256.0)?;
+    check(&t.shadow_opacity, 0.0, 1.0)?;
+    if let Some(color) = &t.shadow_color {
+        if !is_hex_color(color) {
+            return Err(ValidationError::InvalidTransform);
+        }
+    }
     Ok(())
 }
 

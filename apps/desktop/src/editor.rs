@@ -152,6 +152,19 @@ pub struct EditorState {
     /// video import when FFmpeg is available). Proxies are offline
     /// accelerators only — never on the playback path.
     proxy_manager: Option<Arc<vicut_media::ProxyManager>>,
+    /// Lazily initialized GPU compositor cell (initialized on the first
+    /// background preview composite; `None` inside = init failed and the
+    /// CPU reference compositor serves, labelled in Settings).
+    gpu_compositor: Arc<std::sync::OnceLock<Result<Arc<vicut_gpu::WgpuCompositor>, String>>>,
+    /// Compositor that served the latest preview frame ("wgpu (...)" or
+    /// "Reference (CPU)"); shown in Settings > Media.
+    pub gpu_engine_active: String,
+    /// Latest video scopes from the compositor (only populated while
+    /// `settings.scopes_enabled`); rendered by the preview scopes panel.
+    pub scopes: Option<Arc<vicut_engine_api::Scopes>>,
+    /// Cached scopes-panel image + the scopes Arc it was drawn from
+    /// (regenerated only when the Arc changes, never per render()).
+    scopes_image_cache: Option<(usize, gpui::RenderImage)>,
     pub export_state: Option<ExportState>,
     /// Whether the Export modal overlay is visible.
     pub show_export_modal: bool,
@@ -299,6 +312,12 @@ fn media_grade(grade: &vicut_core::ColorGrade) -> vicut_media::ColorGrade {
         contrast: grade.contrast,
         saturation: grade.saturation,
         temperature: grade.temperature,
+        highlights: grade.highlights,
+        shadows: grade.shadows,
+        whites: grade.whites,
+        blacks: grade.blacks,
+        vibrance: grade.vibrance,
+        tint: grade.tint,
     }
 }
 
@@ -393,6 +412,10 @@ impl EditorState {
             ))),
             decode_engine_active: "—".to_string(),
             proxy_manager: None,
+            gpu_compositor: Arc::new(std::sync::OnceLock::new()),
+            gpu_engine_active: "—".to_string(),
+            scopes: None,
+            scopes_image_cache: None,
             export_state: None,
             show_export_modal: false,
             export_preset: vicut_media::ExportPreset::MatchProject,
@@ -972,6 +995,13 @@ impl EditorState {
         self.decode_engine_active = "—".to_string();
     }
 
+    /// Forget the initialized GPU compositor so the next preview
+    /// re-initializes under the current Settings GPU acceleration toggle.
+    pub fn reset_gpu_engine(&mut self) {
+        self.gpu_compositor = Arc::new(std::sync::OnceLock::new());
+        self.gpu_engine_active = "—".to_string();
+    }
+
     /// Push the Settings proxy disk cap into the live proxy manager.
     pub fn set_proxy_cap_bytes(&mut self) {
         if let Some(manager) = &self.proxy_manager {
@@ -1053,6 +1083,63 @@ impl EditorState {
     /// unchanged (no channel swap).
     fn decoded_to_image(frame: vicut_media::DecodedFrame) -> Option<Arc<RenderImage>> {
         let buffer = ImageBuffer::from_raw(frame.width, frame.height, frame.bgra)?;
+        Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])))
+    }
+
+    /// Draw video scopes (RGB histogram, luma waveform, vectorscope) into
+    /// one 256x192 image for the preview scopes panel. Pure CPU drawing
+    /// from the compositor's bins; called only when the scopes Arc
+    /// changes, never per render().
+    fn scopes_to_image(scopes: &vicut_engine_api::Scopes) -> Option<Arc<RenderImage>> {
+        const W: u32 = 256;
+        const H: u32 = 192;
+        let mut buffer = ImageBuffer::from_pixel(W, H, image::Rgba([16, 18, 30, 255]));
+        let mut plot = |x: u32, y: u32, color: [u8; 3]| {
+            if x < W && y < H {
+                buffer.put_pixel(x, y, image::Rgba([color[0], color[1], color[2], 255]));
+            }
+        };
+        // RGB histogram: columns of 1 px, shared peak, baseline y=72.
+        let peak = scopes
+            .rgb_hist
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let channel_colors: [[u8; 3]; 3] = [[239, 68, 68], [34, 197, 94], [59, 130, 246]];
+        for x in 0..256u32 {
+            for (ch, color) in channel_colors.iter().enumerate() {
+                let value = scopes.rgb_hist[ch][x as usize] as f32 / peak;
+                let bar = (value * 56.0).round() as i64;
+                for dy in 0..bar {
+                    plot(x, (72 - dy) as u32, *color);
+                }
+            }
+        }
+        // Luma waveform: 64 luma columns x 64 bands, intensity by count.
+        for col in 0..64u32 {
+            for band in 0..64u32 {
+                let count = scopes.waveform[col as usize][band as usize];
+                if count == 0 {
+                    continue;
+                }
+                let shade = (220.0 * (count as f32).sqrt() / 16.0).clamp(40.0, 220.0) as u8;
+                plot(4 + col, 80 + (63 - band), [shade, shade, shade]);
+            }
+        }
+        // Vectorscope: 64x64 bins centered in the right third.
+        for u in 0..64u32 {
+            for v in 0..64u32 {
+                let count = scopes.vectorscope[u as usize][v as usize];
+                if count == 0 {
+                    continue;
+                }
+                let shade = (220.0 * (count as f32).sqrt() / 16.0).clamp(40.0, 220.0) as u8;
+                plot(164 + u, 80 + (63 - v), [shade, shade, 255]);
+            }
+        }
         Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])))
     }
 
@@ -1529,6 +1616,9 @@ impl EditorState {
             move |clip| {
                 let changed = vicut_core::ColorGrade::from_effects(&clip.effects) != grade;
                 clip.effects.retain(|effect| {
+                    // Grade effects are replaced wholesale below. A param-less
+                    // Tint is the grade tint (-1..1); a Tint carrying color
+                    // params is a wash effect and survives.
                     !matches!(
                         effect.effect_type,
                         vicut_core::EffectType::Exposure
@@ -1536,10 +1626,161 @@ impl EditorState {
                             | vicut_core::EffectType::Contrast
                             | vicut_core::EffectType::Saturate
                             | vicut_core::EffectType::Temperature
-                    )
+                            | vicut_core::EffectType::Highlights
+                            | vicut_core::EffectType::Shadows
+                            | vicut_core::EffectType::Whites
+                            | vicut_core::EffectType::Blacks
+                            | vicut_core::EffectType::Vibrance
+                    ) && !(effect.effect_type == vicut_core::EffectType::Tint
+                        && effect.params.is_none())
                 });
                 clip.effects.extend(grade.to_effects(clip_id));
                 changed
+            },
+        )
+    }
+
+    /// Set (or clear, with `None`) a clip's inline 3D LUT. Replaces any
+    /// existing Lut effect; other effects are preserved. One undo step.
+    pub fn set_clip_lut(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        lut: Option<vicut_core::LutData>,
+    ) -> Result<(), String> {
+        if let Some(data) = &lut {
+            let engine_lut = vicut_engine_api::Lut3d {
+                size: data.size,
+                data: data.table.clone(),
+            };
+            engine_lut.validate()?;
+            if data.size == 0 || data.table.len() != (data.size as usize).pow(3) * 3 {
+                return Err("LUT table length does not match its size".to_string());
+            }
+        }
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "3D LUT updated.".to_string(),
+            move |clip| {
+                let had_lut = clip
+                    .effects
+                    .iter()
+                    .any(|effect| effect.effect_type == vicut_core::EffectType::Lut);
+                clip.effects
+                    .retain(|effect| effect.effect_type != vicut_core::EffectType::Lut);
+                if let Some(data) = lut {
+                    clip.effects.push(vicut_core::Effect {
+                        effect_type: vicut_core::EffectType::Lut,
+                        amount: 1.0,
+                        opacity: None,
+                        mask: None,
+                        params: Some(vicut_core::EffectParams {
+                            lut: Some(data),
+                            ..Default::default()
+                        }),
+                    });
+                    true
+                } else {
+                    had_lut
+                }
+            },
+        )
+    }
+
+    /// Attach (or detach) a mask on the clip's effects. The GPU preview
+    /// applies the mask from the first masked effect; with no effects a
+    /// mask needs a host, so an identity Exposure carries it.
+    pub fn set_clip_mask(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        mask: Option<vicut_core::EffectMask>,
+    ) -> Result<(), String> {
+        if let Some(m) = &mask {
+            if !m.feather.is_finite()
+                || !(0.0..=1.0).contains(&m.feather)
+                || !m.rotation.is_finite()
+            {
+                return Err("mask feather must be within 0..=1 and rotation finite".to_string());
+            }
+        }
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "Mask updated.".to_string(),
+            move |clip| {
+                if let Some(mask) = mask {
+                    if clip.effects.is_empty() {
+                        clip.effects.push(vicut_core::Effect {
+                            effect_type: vicut_core::EffectType::Exposure,
+                            amount: 0.0,
+                            opacity: None,
+                            mask: Some(mask),
+                            params: None,
+                        });
+                    } else {
+                        for effect in &mut clip.effects {
+                            effect.mask = Some(mask.clone());
+                        }
+                    }
+                    true
+                } else {
+                    let had = clip.effects.iter().any(|effect| effect.mask.is_some());
+                    for effect in &mut clip.effects {
+                        effect.mask = None;
+                    }
+                    had
+                }
+            },
+        )
+    }
+
+    /// Set (or clear) the clip's chroma-key effect: similarity is the
+    /// full-transparency distance, smoothness the soft edge, and the key
+    /// color an optional `#RRGGBB` hex (green screen when unset).
+    pub fn set_clip_chroma(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        chroma: Option<(f32, f32, Option<String>)>,
+    ) -> Result<(), String> {
+        if let Some((similarity, smoothness, _)) = &chroma {
+            if !similarity.is_finite()
+                || !(0.0..=1.0).contains(similarity)
+                || !smoothness.is_finite()
+                || !(0.0..=1.0).contains(smoothness)
+            {
+                return Err("chroma similarity and smoothness must be within 0..=1".to_string());
+            }
+        }
+        self.mutate_clip(
+            track_id,
+            clip_id,
+            "Chroma key updated.".to_string(),
+            move |clip| {
+                let had = clip
+                    .effects
+                    .iter()
+                    .any(|effect| effect.effect_type == vicut_core::EffectType::Chroma);
+                clip.effects
+                    .retain(|effect| effect.effect_type != vicut_core::EffectType::Chroma);
+                if let Some((similarity, smoothness, key_hex)) = chroma {
+                    clip.effects.push(vicut_core::Effect {
+                        effect_type: vicut_core::EffectType::Chroma,
+                        amount: similarity,
+                        opacity: None,
+                        mask: None,
+                        params: Some(vicut_core::EffectParams {
+                            color: key_hex,
+                            smooth: Some(smoothness),
+                            ..Default::default()
+                        }),
+                    });
+                    true
+                } else {
+                    had
+                }
             },
         )
     }
@@ -2910,27 +3151,17 @@ impl EditorState {
         } else {
             None
         };
-        // (path, source_tick, opacity, z_index, reveal, offset, grade) per
-        // ready layer, bottom→top.
+        // Ready layers (bottom→top) cloned whole: the background pass
+        // builds engine composite layers from them (transform, grade,
+        // mask, chroma, LUT, transition all ride along).
         let layers: Vec<_> = frame
             .layers
             .iter()
             .filter(|layer| layer.status == LayerStatus::Ready)
-            .filter_map(|layer| {
-                layer.path.clone().map(|path| {
-                    (
-                        path,
-                        layer.source_ticks,
-                        layer.opacity,
-                        layer.order as i32,
-                        layer.reveal,
-                        layer.offset,
-                        layer.grade,
-                    )
-                })
-            })
+            .filter(|layer| layer.path.is_some())
+            .cloned()
             .collect();
-        let adjustment_media = media_grade(&frame.grade);
+        let adjustment = frame.grade;
         if layers.is_empty() {
             return;
         }
@@ -2965,12 +3196,17 @@ impl EditorState {
         let fps_num = self.project.fps.numerator;
         let fps_den = self.project.fps.denominator;
         let stream_hw_accel = self.settings.hw_accel != "off";
+        let gpu_enabled = self.settings.gpu_enabled();
+        let scopes_on = self.settings.scopes_enabled;
+        let gpu_cell = Arc::clone(&self.gpu_compositor);
         let bg: gpui::Task<
             Result<
                 (
                     vicut_media::DecodedFrame,
                     Option<String>,
                     Option<Arc<Mutex<StreamState>>>,
+                    String,
+                    Option<Arc<vicut_engine_api::Scopes>>,
                 ),
                 String,
             >,
@@ -2983,15 +3219,21 @@ impl EditorState {
             let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
             let mut stream_first_frame: Option<vicut_media::DecodedFrame> = None;
             if want_open_stream {
-                let (path0, source_tick0, ..) = &layers[0];
+                let Some(layer0) = layers.first() else {
+                    return Err("no preview layers".to_string());
+                };
+                let Some(path0) = &layer0.path else {
+                    return Err("preview layer has no path".to_string());
+                };
+                let source_tick0 = layer0.source_ticks;
                 // Native Media Foundation first; FFmpeg only as explicit
                 // fallback (open_playback_stream chains both reasons; a
                 // failure here still falls through to the single-frame
                 // AutoFrameSource decode below, which surfaces its error).
                 if let Ok(mut stream) = open_playback_stream(
                     stream_bins.as_ref(),
-                    path0,
-                    *source_tick0,
+                    path0.as_path(),
+                    source_tick0,
                     max_w,
                     fps_num,
                     fps_den,
@@ -3009,23 +3251,25 @@ impl EditorState {
             }
             let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
                 Vec::with_capacity(layers.len());
-            let mut metas: Vec<(f32, i32, Option<[f32; 4]>, [f32; 2])> =
-                Vec::with_capacity(layers.len());
+            // Layers that actually produced a frame, in decode order;
+            // zipped with `decoded_frames` when building engine layers.
+            let mut served: Vec<&PreviewLayer> = Vec::with_capacity(layers.len());
             let mut errors: Vec<String> = Vec::new();
-            for (path, source_tick, opacity, z_index, reveal, offset, grade) in &layers {
-                if let Some(mut frame) = stream_first_frame.take() {
+            for layer in &layers {
+                if let Some(frame) = stream_first_frame.take() {
                     // Single-layer stream case: use the stream's own
-                    // first frame (already decoded, no extra process),
-                    // graded like every other layer below.
-                    let media = media_grade(grade);
-                    if !media.is_identity() {
-                        vicut_media::apply_color_grade(&mut frame, &media);
-                    }
+                    // first frame (already decoded, no extra process).
+                    // Colour grading now happens inside the compositor
+                    // (layer.grade), never as a CPU pre-pass here.
                     decoded_frames.push(frame);
-                    metas.push((*opacity, *z_index, *reveal, *offset));
+                    served.push(layer);
                     continue;
                 }
-                let key = FrameKey::new(path.as_path(), *source_tick, max_w);
+                let Some(path) = &layer.path else {
+                    continue;
+                };
+                let source_tick = layer.source_ticks;
+                let key = FrameKey::new(path.as_path(), source_tick, max_w);
                 let cached = cache
                     .lock()
                     .ok()
@@ -3040,8 +3284,7 @@ impl EditorState {
                                 continue;
                             }
                         };
-                        match FrameSource::frame_at(&mut *decoder, path, *source_tick, Some(max_w))
-                        {
+                        match FrameSource::frame_at(&mut *decoder, path, source_tick, Some(max_w)) {
                             Ok(frame) => {
                                 if let Ok(mut guard) = cache.lock() {
                                     guard.put(key, frame.clone());
@@ -3055,13 +3298,9 @@ impl EditorState {
                         }
                     }
                 };
-                if let Some(mut frame) = decoded {
-                    let media = media_grade(grade);
-                    if !media.is_identity() {
-                        vicut_media::apply_color_grade(&mut frame, &media);
-                    }
+                if let Some(frame) = decoded {
                     decoded_frames.push(frame);
-                    metas.push((*opacity, *z_index, *reveal, *offset));
+                    served.push(layer);
                 }
             }
             if decoded_frames.is_empty() {
@@ -3072,23 +3311,138 @@ impl EditorState {
                 };
                 return Err(reason);
             }
-            let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
-                .iter()
-                .zip(&metas)
-                .map(|(frame, &(opacity, z_index, reveal, offset))| {
-                    let mut layer = vicut_media::CompositeLayer::new(frame, opacity, z_index);
-                    if let Some(rect) = reveal {
-                        layer = layer.with_reveal(rect);
+            let canvas = vicut_engine_api::CanvasSize::new(canvas_w, canvas_h)
+                .map_err(|err| err.to_string())?;
+            let (bg_r, bg_g, bg_b) = {
+                // Project matte is validated at load; malformed hex falls
+                // back to black rather than failing the frame.
+                let hex = background_hex.strip_prefix('#').unwrap_or(&background_hex);
+                let byte = |i: usize| {
+                    u8::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0)
+                };
+                if hex.len() == 6 {
+                    (byte(0), byte(2), byte(4))
+                } else {
+                    (0, 0, 0)
+                }
+            };
+            let composed: Result<
+                (
+                    vicut_engine_api::VideoFrame,
+                    String,
+                    Option<Arc<vicut_engine_api::Scopes>>,
+                ),
+                String,
+            > = (|| -> Result<_, vicut_engine_api::EngineError> {
+                let mut bg_bytes = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
+                for px in bg_bytes.chunks_exact_mut(4) {
+                    px[0] = bg_b;
+                    px[1] = bg_g;
+                    px[2] = bg_r;
+                    px[3] = 255;
+                }
+                let bg_frame = vicut_engine_api::VideoFrame::new(
+                    canvas_w,
+                    canvas_h,
+                    vicut_core::MediaTime(0),
+                    bg_bytes,
+                )?;
+                let mut engine_layers = vec![vicut_engine_api::CompositeLayer::new(
+                    bg_frame,
+                    vicut_core::BlendMode::Normal,
+                    1.0,
+                )?];
+                for (frame, layer) in decoded_frames.iter().zip(&served) {
+                    let video = vicut_engine_api::VideoFrame::new(
+                        frame.width,
+                        frame.height,
+                        vicut_core::MediaTime(layer.source_ticks),
+                        frame.bgra.clone(),
+                    )?;
+                    let mut engine_layer =
+                        vicut_engine_api::CompositeLayer::new(video, layer.blend, layer.opacity)?;
+                    engine_layer = engine_layer.with_transform(layer.transform.clone())?;
+                    engine_layer = engine_layer.with_grade(layer.grade)?;
+                    if let Some(mask) = &layer.mask {
+                        engine_layer = engine_layer.with_mask(mask.clone())?;
                     }
-                    layer.with_offset(offset[0], offset[1])
-                })
-                .collect();
-            let mut frame =
-                vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
-                    .map_err(|err| err.to_string())?;
-            if !adjustment_media.is_identity() {
-                vicut_media::apply_color_grade(&mut frame, &adjustment_media);
-            }
+                    if let Some(chroma) = &layer.chroma {
+                        engine_layer = engine_layer.with_chroma(chroma.clone())?;
+                    }
+                    if let Some(lut) = &layer.lut {
+                        engine_layer = engine_layer.with_lut(Arc::clone(lut))?;
+                    }
+                    if let Some(transition) = &layer.transition {
+                        engine_layer = engine_layer.with_transition(transition.clone())?;
+                    }
+                    engine_layers.push(engine_layer);
+                }
+                let at = vicut_core::MediaTime(0);
+                let gpu = gpu_cell.get_or_init(|| {
+                    if gpu_enabled {
+                        vicut_gpu::WgpuCompositor::new().map_err(|err| err.to_string())
+                    } else {
+                        Err("GPU acceleration is off in Settings".to_string())
+                    }
+                });
+                match gpu {
+                    Ok(wgpu) if scopes_on => {
+                        let (frame, scopes) =
+                            wgpu.composite_with_scopes(&engine_layers, canvas, at, &adjustment)?;
+                        Ok((
+                            frame,
+                            format!("wgpu ({})", wgpu.backend_label()),
+                            Some(Arc::new(scopes)),
+                        ))
+                    }
+                    Ok(wgpu) => Ok((
+                        vicut_engine_api::Compositor::composite_with_adjustment(
+                            wgpu,
+                            &engine_layers,
+                            canvas,
+                            at,
+                            &adjustment,
+                        )?,
+                        format!("wgpu ({})", wgpu.backend_label()),
+                        None,
+                    )),
+                    Err(reason) if scopes_on => {
+                        let reference = vicut_gpu::ReferenceCompositor;
+                        let (frame, scopes) = reference.composite_with_scopes(
+                            &engine_layers,
+                            canvas,
+                            at,
+                            &adjustment,
+                        )?;
+                        Ok((
+                            frame,
+                            format!("Reference (CPU) — GPU unavailable: {reason}"),
+                            Some(Arc::new(scopes)),
+                        ))
+                    }
+                    Err(reason) => {
+                        let reference = vicut_gpu::ReferenceCompositor;
+                        Ok((
+                            vicut_engine_api::Compositor::composite_with_adjustment(
+                                &reference,
+                                &engine_layers,
+                                canvas,
+                                at,
+                                &adjustment,
+                            )?,
+                            format!("Reference (CPU) — GPU unavailable: {reason}"),
+                            None,
+                        ))
+                    }
+                }
+            })()
+            .map_err(|err| err.to_string());
+            let (video, gpu_label, scopes_out) = composed?;
+            let frame = vicut_media::DecodedFrame {
+                width: video.width,
+                height: video.height,
+                bgra: video.bgra,
+            };
             let warning = if errors.is_empty() {
                 None
             } else {
@@ -3098,7 +3452,7 @@ impl EditorState {
                     errors.join("; ")
                 ))
             };
-            Ok((frame, warning, opened_stream))
+            Ok((frame, warning, opened_stream, gpu_label, scopes_out))
         });
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
@@ -3114,7 +3468,22 @@ impl EditorState {
                 }
                 if editor.rev == rev {
                     match result {
-                        Ok((decoded, warning, new_stream)) => {
+                        Ok((decoded, warning, new_stream, gpu_label, scopes_out)) => {
+                            editor.gpu_engine_active = gpu_label;
+                            if let Some(scopes) = scopes_out {
+                                let key = Arc::as_ptr(&scopes) as usize;
+                                let stale = editor
+                                    .scopes_image_cache
+                                    .as_ref()
+                                    .map(|(known, _)| *known != key)
+                                    .unwrap_or(true);
+                                editor.scopes = Some(scopes);
+                                if stale {
+                                    let drawn =
+                                        editor.scopes.as_deref().and_then(Self::scopes_to_image);
+                                    editor.scopes_image_cache = drawn.map(|img| (key, img));
+                                }
+                            }
                             if editor.timeline.playhead_ticks == tick || editor.playing {
                                 editor.preview_canvas_size = (decoded.width, decoded.height);
                                 match Self::decoded_to_image(decoded) {

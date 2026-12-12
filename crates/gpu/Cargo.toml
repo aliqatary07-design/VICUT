@@ -12,3 +12,4 @@ path = "src/lib.rs"
 [dependencies]
 vicut-core = { path = "../core" }
 vicut-engine-api = { path = "../engine-api" }
+wgpu = "26"

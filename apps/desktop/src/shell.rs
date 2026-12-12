@@ -214,6 +214,30 @@ impl Render for Shell {
                             e.set_proxy_cap_bytes();
                         },
                     ))
+                    .child(step_row(
+                        "GPU acceleration",
+                        settings.gpu_accel.clone(),
+                        ("settings-step", 11),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.gpu_accel =
+                                cycle_string(&e.settings.gpu_accel, &["auto", "off"]);
+                            e.reset_gpu_engine();
+                        },
+                    ))
+                    .child(step_row(
+                        "Scopes",
+                        if settings.scopes_enabled {
+                            "on".to_string()
+                        } else {
+                            "off".to_string()
+                        },
+                        ("settings-step", 12),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.scopes_enabled = !e.settings.scopes_enabled;
+                        },
+                    ))
                     .child(
                         Label::new(format!(
                             "Active decoder: {}{}",
@@ -225,7 +249,8 @@ impl Render for Shell {
                                 })
                         ))
                         .muted(),
-                    );
+                    )
+                    .child(Label::new(format!("Active GPU: {}", editor.gpu_engine_active)).muted());
             }
             2 => {
                 let test_editor = self.editor.clone();

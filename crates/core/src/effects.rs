@@ -29,6 +29,12 @@ pub enum EffectType {
     Curves,
     Wheels,
     Lut,
+    /// Phase 2 tonal grade (amount −1..1, `0` = unchanged).
+    Highlights,
+    Shadows,
+    Whites,
+    Blacks,
+    Vibrance,
 }
 
 impl EffectType {
@@ -45,6 +51,7 @@ impl EffectType {
             Self::Exposure | Self::Temperature => 0.0,
             Self::Chroma => 0.4,
             Self::Hsl | Self::Curves | Self::Wheels | Self::Lut => 0.0,
+            Self::Highlights | Self::Shadows | Self::Whites | Self::Blacks | Self::Vibrance => 0.0,
         }
     }
 
@@ -53,12 +60,16 @@ impl EffectType {
         match self {
             Self::Blur => (0.0, 50.0),
             Self::Brightness | Self::Contrast | Self::Saturate => (0.0, 2.0),
-            Self::Grayscale | Self::Tint | Self::Vignette | Self::Grain | Self::Chroma => {
-                (0.0, 1.0)
-            }
+            Self::Grayscale | Self::Vignette | Self::Grain | Self::Chroma => (0.0, 1.0),
+            // Tint: wash strength 0..1 (params.color) or grade shift −1..1
+            // (params None) — widened range keeps wash tints valid.
+            Self::Tint => (-1.0, 1.0),
             Self::Sharpen => (0.0, 2.0),
             Self::Exposure => (-3.0, 3.0),
             Self::Temperature => (-1.0, 1.0),
+            Self::Highlights | Self::Shadows | Self::Whites | Self::Blacks | Self::Vibrance => {
+                (-1.0, 1.0)
+            }
             Self::Hsl => (-180.0, 180.0),
             Self::Curves | Self::Wheels | Self::Lut => (0.0, 1.0),
         }
@@ -109,6 +120,9 @@ pub struct EffectMask {
     pub h: f32,
     pub feather: f32,
     pub invert: bool,
+    /// Phase 2 — mask rotation in degrees (`0` = axis-aligned). Older
+    /// project files without the key default to `0`.
+    pub rotation: f32,
 }
 
 /// Effect extras: tint wash color / chroma key color + edge softness.
@@ -203,6 +217,9 @@ pub fn validate_effect(effect: &Effect) -> bool {
         if mask.w <= 0.0 || mask.h <= 0.0 {
             return false;
         }
+        if !mask.rotation.is_finite() || !(-1080.0..=1080.0).contains(&mask.rotation) {
+            return false;
+        }
     }
     if let Some(params) = &effect.params {
         if let Some(color) = &params.color {
@@ -290,6 +307,21 @@ pub struct ColorGrade {
     pub saturation: f32,
     /// `-1.0` (cool) ..= `1.0` (warm), `0` = unchanged.
     pub temperature: f32,
+    /// Phase 2 tonal controls, `-1.0 ..= 1.0` each (`0` = unchanged):
+    /// lift/cut the bright tonal range without moving midtones.
+    pub highlights: f32,
+    /// Dark tonal range counterpart of [`Self::highlights`].
+    pub shadows: f32,
+    /// White-point remap (endpoint compression toward 1).
+    pub whites: f32,
+    /// Black-point remap (endpoint compression toward 0).
+    pub blacks: f32,
+    /// Saturation weighted by undersaturation (protects skin tones).
+    pub vibrance: f32,
+    /// `-1.0` (green) ..= `1.0` (magenta), `0` = unchanged. Distinct from a
+    /// wash-tint effect (which carries `params.color`); only param-less
+    /// tint entries fold into the grade.
+    pub tint: f32,
 }
 
 impl Default for ColorGrade {
@@ -300,6 +332,12 @@ impl Default for ColorGrade {
             contrast: 1.0,
             saturation: 1.0,
             temperature: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            vibrance: 0.0,
+            tint: 0.0,
         }
     }
 }
@@ -313,6 +351,12 @@ impl ColorGrade {
             && (self.contrast - 1.0).abs() < 1e-6
             && (self.saturation - 1.0).abs() < 1e-6
             && (self.temperature - 0.0).abs() < 1e-6
+            && self.highlights.abs() < 1e-6
+            && self.shadows.abs() < 1e-6
+            && self.whites.abs() < 1e-6
+            && self.blacks.abs() < 1e-6
+            && self.vibrance.abs() < 1e-6
+            && self.tint.abs() < 1e-6
     }
 
     /// Clamp every slider into its documented range (UI-safe).
@@ -324,6 +368,12 @@ impl ColorGrade {
             contrast: self.contrast.clamp(0.0, 2.0),
             saturation: self.saturation.clamp(0.0, 2.0),
             temperature: self.temperature.clamp(-1.0, 1.0),
+            highlights: self.highlights.clamp(-1.0, 1.0),
+            shadows: self.shadows.clamp(-1.0, 1.0),
+            whites: self.whites.clamp(-1.0, 1.0),
+            blacks: self.blacks.clamp(-1.0, 1.0),
+            vibrance: self.vibrance.clamp(-1.0, 1.0),
+            tint: self.tint.clamp(-1.0, 1.0),
         }
     }
 
@@ -336,6 +386,12 @@ impl ColorGrade {
             self.contrast,
             self.saturation,
             self.temperature,
+            self.highlights,
+            self.shadows,
+            self.whites,
+            self.blacks,
+            self.vibrance,
+            self.tint,
         ]
         .iter()
         .all(|v| v.is_finite());
@@ -373,6 +429,24 @@ impl ColorGrade {
         if (grade.temperature - 0.0).abs() > 1e-6 {
             push(EffectType::Temperature, grade.temperature);
         }
+        if grade.highlights.abs() > 1e-6 {
+            push(EffectType::Highlights, grade.highlights);
+        }
+        if grade.shadows.abs() > 1e-6 {
+            push(EffectType::Shadows, grade.shadows);
+        }
+        if grade.whites.abs() > 1e-6 {
+            push(EffectType::Whites, grade.whites);
+        }
+        if grade.blacks.abs() > 1e-6 {
+            push(EffectType::Blacks, grade.blacks);
+        }
+        if grade.vibrance.abs() > 1e-6 {
+            push(EffectType::Vibrance, grade.vibrance);
+        }
+        if grade.tint.abs() > 1e-6 {
+            push(EffectType::Tint, grade.tint);
+        }
         effects
     }
 
@@ -388,6 +462,14 @@ impl ColorGrade {
                 EffectType::Contrast => grade.contrast = effect.amount,
                 EffectType::Saturate => grade.saturation = effect.amount,
                 EffectType::Temperature => grade.temperature = effect.amount,
+                EffectType::Highlights => grade.highlights = effect.amount,
+                EffectType::Shadows => grade.shadows = effect.amount,
+                EffectType::Whites => grade.whites = effect.amount,
+                EffectType::Blacks => grade.blacks = effect.amount,
+                EffectType::Vibrance => grade.vibrance = effect.amount,
+                // Param-less tint folds into the grade; a wash tint carries
+                // `params.color` and must not (existing project behavior).
+                EffectType::Tint if effect.params.is_none() => grade.tint = effect.amount,
                 _ => {}
             }
         }
@@ -415,6 +497,11 @@ pub fn effect_type_slug(effect_type: EffectType) -> &'static str {
         EffectType::Curves => "curves",
         EffectType::Wheels => "wheels",
         EffectType::Lut => "lut",
+        EffectType::Highlights => "highlights",
+        EffectType::Shadows => "shadows",
+        EffectType::Whites => "whites",
+        EffectType::Blacks => "blacks",
+        EffectType::Vibrance => "vibrance",
     }
 }
 
@@ -543,6 +630,7 @@ mod tests {
             h: 0.5,
             feather: 0.1,
             invert: false,
+            rotation: 0.0,
         });
         assert!(validate_effect(&masked));
         masked.mask.as_mut().unwrap().feather = 5.0;
@@ -569,10 +657,16 @@ mod tests {
             contrast: 0.9,
             saturation: 1.4,
             temperature: -0.3,
+            highlights: 0.4,
+            shadows: -0.3,
+            whites: 0.2,
+            blacks: -0.1,
+            vibrance: 0.5,
+            tint: -0.2,
         };
         assert!(grade.is_valid());
         let stack = grade.to_effects("c");
-        assert_eq!(stack.len(), 5, "{stack:?}");
+        assert_eq!(stack.len(), 11, "{stack:?}");
         assert!(stack.iter().all(validate_effect));
         assert_eq!(stack[0].id, "c-exposure");
         assert_eq!(ColorGrade::from_effects(&stack), grade);
@@ -586,6 +680,12 @@ mod tests {
             contrast: 12.0,
             saturation: 0.0,
             temperature: 4.0,
+            highlights: 5.0,
+            shadows: -5.0,
+            whites: 2.0,
+            blacks: -2.0,
+            vibrance: 9.0,
+            tint: -9.0,
         };
         let clamped = wild.clamped();
         assert_eq!(
@@ -596,6 +696,12 @@ mod tests {
                 contrast: 2.0,
                 saturation: 0.0,
                 temperature: 1.0,
+                highlights: 1.0,
+                shadows: -1.0,
+                whites: 1.0,
+                blacks: -1.0,
+                vibrance: 1.0,
+                tint: -1.0,
             }
         );
         assert!(!wild.is_valid());
@@ -625,6 +731,11 @@ mod tests {
             EffectType::Curves,
             EffectType::Wheels,
             EffectType::Lut,
+            EffectType::Highlights,
+            EffectType::Shadows,
+            EffectType::Whites,
+            EffectType::Blacks,
+            EffectType::Vibrance,
         ];
         for effect_type in all {
             let slug = effect_type_slug(effect_type);

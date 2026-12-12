@@ -7,8 +7,9 @@
 
 use crate::decode::DecodedFrame;
 
-/// Exposure (stops), brightness/contrast/saturation multipliers and
-/// temperature (`-1` cool … `1` warm). Identity = `0, 1, 1, 1, 0`.
+/// Exposure (stops), brightness/contrast/saturation multipliers,
+/// temperature (`-1` cool … `1` warm), and the Phase 2 tonal controls
+/// (`-1..=1`, identity `0`). Identity = `0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorGrade {
     pub exposure: f32,
@@ -16,6 +17,12 @@ pub struct ColorGrade {
     pub contrast: f32,
     pub saturation: f32,
     pub temperature: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    pub vibrance: f32,
+    pub tint: f32,
 }
 
 impl Default for ColorGrade {
@@ -26,6 +33,12 @@ impl Default for ColorGrade {
             contrast: 1.0,
             saturation: 1.0,
             temperature: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            vibrance: 0.0,
+            tint: 0.0,
         }
     }
 }
@@ -38,6 +51,31 @@ impl ColorGrade {
             && (self.contrast - 1.0).abs() < 1e-6
             && (self.saturation - 1.0).abs() < 1e-6
             && (self.temperature).abs() < 1e-6
+            && self.highlights.abs() < 1e-6
+            && self.shadows.abs() < 1e-6
+            && self.whites.abs() < 1e-6
+            && self.blacks.abs() < 1e-6
+            && self.vibrance.abs() < 1e-6
+            && self.tint.abs() < 1e-6
+    }
+
+    /// Convert to the canonical core grade (single math source in
+    /// `vicut-engine-api::grade_pixel`).
+    #[must_use]
+    pub fn to_core(&self) -> vicut_core::ColorGrade {
+        vicut_core::ColorGrade {
+            exposure: self.exposure,
+            brightness: self.brightness,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            temperature: self.temperature,
+            highlights: self.highlights,
+            shadows: self.shadows,
+            whites: self.whites,
+            blacks: self.blacks,
+            vibrance: self.vibrance,
+            tint: self.tint,
+        }
     }
 
     #[must_use]
@@ -48,6 +86,12 @@ impl ColorGrade {
             contrast: self.contrast.clamp(0.0, 2.0),
             saturation: self.saturation.clamp(0.0, 2.0),
             temperature: self.temperature.clamp(-1.0, 1.0),
+            highlights: self.highlights.clamp(-1.0, 1.0),
+            shadows: self.shadows.clamp(-1.0, 1.0),
+            whites: self.whites.clamp(-1.0, 1.0),
+            blacks: self.blacks.clamp(-1.0, 1.0),
+            vibrance: self.vibrance.clamp(-1.0, 1.0),
+            tint: self.tint.clamp(-1.0, 1.0),
         }
     }
 }
@@ -59,34 +103,8 @@ pub fn apply_color_grade(frame: &mut DecodedFrame, grade: &ColorGrade) {
     if grade.is_identity() {
         return;
     }
-    let gain = grade.exposure.exp2() * grade.brightness;
-    let contrast = grade.contrast;
-    let saturation = grade.saturation;
-    let warm = grade.temperature * 60.0;
-    for px in frame.bgra.chunks_exact_mut(4) {
-        let mut b = px[0] as f32;
-        let mut g = px[1] as f32;
-        let mut r = px[2] as f32;
-        // Exposure + brightness gain.
-        r *= gain;
-        g *= gain;
-        b *= gain;
-        // Contrast around mid-grey.
-        r = (r - 128.0) * contrast + 128.0;
-        g = (g - 128.0) * contrast + 128.0;
-        b = (b - 128.0) * contrast + 128.0;
-        // Saturation around Rec.601 luma.
-        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        r = luma + (r - luma) * saturation;
-        g = luma + (g - luma) * saturation;
-        b = luma + (b - luma) * saturation;
-        // Temperature: warm shifts red up / blue down, cool the reverse.
-        r += warm;
-        b -= warm;
-        px[0] = b.clamp(0.0, 255.0).round() as u8;
-        px[1] = g.clamp(0.0, 255.0).round() as u8;
-        px[2] = r.clamp(0.0, 255.0).round() as u8;
-    }
+    // Single canonical math source shared with the GPU compositor.
+    vicut_engine_api::apply_grade_bgra(&mut frame.bgra, &grade.to_core());
 }
 
 #[cfg(test)]

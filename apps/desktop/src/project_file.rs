@@ -979,6 +979,11 @@ fn effect_type_from_str(s: &str) -> Option<EffectType> {
         "curves" => Some(EffectType::Curves),
         "wheels" => Some(EffectType::Wheels),
         "lut" => Some(EffectType::Lut),
+        "highlights" => Some(EffectType::Highlights),
+        "shadows" => Some(EffectType::Shadows),
+        "whites" => Some(EffectType::Whites),
+        "blacks" => Some(EffectType::Blacks),
+        "vibrance" => Some(EffectType::Vibrance),
         _ => None,
     }
 }
@@ -1001,6 +1006,11 @@ fn effect_type_to_str(t: EffectType) -> &'static str {
         EffectType::Curves => "curves",
         EffectType::Wheels => "wheels",
         EffectType::Lut => "lut",
+        EffectType::Highlights => "highlights",
+        EffectType::Shadows => "shadows",
+        EffectType::Whites => "whites",
+        EffectType::Blacks => "blacks",
+        EffectType::Vibrance => "vibrance",
     }
 }
 
@@ -1066,6 +1076,7 @@ fn parse_effect_mask(value: &Value, path: &str) -> Result<EffectMask, ProjectFil
         h: req_f32(obj, "h", path)?,
         feather: req_f32(obj, "feather", path)?,
         invert: opt_bool(obj, "invert", path, false)?,
+        rotation: opt_f32(obj, "rotation", path)?.unwrap_or(0.0),
     })
 }
 
@@ -1244,6 +1255,12 @@ fn parse_transform(value: Option<&Value>, path: &str) -> Result<ClipTransform, P
         flip_h: opt_bool(obj, "flipH", &tpath, false)?,
         flip_v: opt_bool(obj, "flipV", &tpath, false)?,
         blend,
+        corner_radius_px: opt_f32(obj, "cornerRadius", &tpath)?,
+        shadow_dx: opt_f32(obj, "shadowDx", &tpath)?,
+        shadow_dy: opt_f32(obj, "shadowDy", &tpath)?,
+        shadow_blur: opt_f32(obj, "shadowBlur", &tpath)?,
+        shadow_opacity: opt_f32(obj, "shadowOpacity", &tpath)?,
+        shadow_color: opt_str(obj, "shadowColor", &tpath)?,
     })
 }
 
@@ -1954,6 +1971,7 @@ pub(crate) fn effect_to_json(effect: &Effect) -> Value {
                 "x": mask.x, "y": mask.y, "w": mask.w, "h": mask.h,
                 "feather": mask.feather,
                 "invert": mask.invert,
+                "rotation": mask.rotation,
             }),
         );
     }
@@ -2048,6 +2066,14 @@ pub(crate) fn transform_to_json(transform: &ClipTransform) -> Option<Value> {
     set("cropTop", transform.crop_top);
     set("cropRight", transform.crop_right);
     set("cropBottom", transform.crop_bottom);
+    set("cornerRadius", transform.corner_radius_px);
+    set("shadowDx", transform.shadow_dx);
+    set("shadowDy", transform.shadow_dy);
+    set("shadowBlur", transform.shadow_blur);
+    set("shadowOpacity", transform.shadow_opacity);
+    if let Some(color) = &transform.shadow_color {
+        obj.insert("shadowColor".to_string(), Value::String(color.clone()));
+    }
     if transform.flip_h {
         obj.insert("flipH".to_string(), Value::Bool(true));
     }

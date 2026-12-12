@@ -1,6 +1,6 @@
 # VICUT — Architecture V2 (10-Agent Swarm Blueprint)
 
-Status: **Phases 0–1 implemented** (see §7 for verification metrics).
+Status: **Phases 0–2 implemented** (see §7 for verification metrics).
 Supersedes the crate-topology portions of `PLAN.md` Milestones 7+; the
 product rules in `AGENTS.md` remain binding and win on any conflict.
 
@@ -57,7 +57,7 @@ crates/
   cli         vicut-cli         headless validate/inspect/export   [existing]
   plugin      vicut-plugin      plugin sandbox                     [existing, out of V2 critical path]
   engine-api  vicut-engine-api  LOCKED CONTRACTS (below)            [Phase 0: new]
-  gpu         vicut-gpu         wgpu compositor + scopes           [Phase 0: reference impl]
+  gpu         vicut-gpu         wgpu compositor + scopes           [Phase 0: reference impl; Phase 2: wgpu impl, reference retained as golden oracle]
   audio       vicut-audio       cpal master-clock mixer + DSP      [Phase 0: clock + gain ramp]
   text        vicut-text        Arabic shaping + caption render    [Phase 0: direction contract]
   export      vicut-export      MF HW encode + queue + interchange [Phase 0: job state machine]
@@ -95,10 +95,16 @@ listed in §6 with their landing phase.
 | `AudioBuffer` | interleaved finite `f32`, whole frames; rounded-to-nearest `duration()`/`end()` in ticks (never summed into a position — see invariants below) | `AudioDecoder` impls; `vicut-audio` clock agreement test |
 | `Revision(u64)` | monotonic job generation token (stale results discarded) | `ExportJob` (bumps once per transition/progress change) |
 | `CompositeLayer` | frame + core `BlendMode` + validated opacity | `vicut-gpu` |
+| `LayerTransform` / `DropShadow` | pos/scale/rotation/anchor/crop/flip/corner-radius + optional shadow, validated | `vicut-gpu` (CPU reference + wgpu), desktop preview population |
+| `grade_pixel` / `apply_grade_bgra` | canonical normalized grading math (legacy chain, then highlights/shadows/whites/blacks/vibrance/tint), clamped | `vicut-gpu` (both impls), `vicut-media` grade mirror (single math source) |
+| `Lut3d` / `parse_cube` | strict .cube parser (2..=65, exact `size³·3` finite values), validated | `vicut-gpu` (CPU trilinear + GPU 3D texture), desktop `.cube` loader |
+| `MaskParams` / `ChromaKeyParams` / `LayerTransition` | rect/ellipse mask (feather/invert/rotation), chroma key (similarity/smoothness/spill), core-kind transition + progress | `vicut-gpu`, desktop preview population |
+| `Scopes` | RGB+luma histogram (256), luma waveform + vectorscope (64×64), canonical binning | `vicut-gpu` (compute atomics + CPU accumulation), desktop scopes panel |
+| `Compositor::composite_with_adjustment` | default trait method: composite + `apply_grade_bgra`; wgpu overrides with a final shader pass | `vicut-gpu`, desktop preview (preview/export share the graph from Phase 6) |
 | `EngineError` / `EngineResult` | typed boundary errors, always user-surfaceable | `engine-api`, `gpu`, `audio`, `export` (`text` depends on `core` only in Phase 0) |
 | `trait VideoDecoder` | `decode_at(MediaTime)`, `duration()` | `vicut-media` `MediaFoundationDecoder` (Phase 1) + test stub |
 | `trait AudioDecoder` | `decode_range(start, duration)` | `vicut-media` `SymphoniaAudioDecoder` (Phase 1) + test stub |
-| `trait Compositor` | `composite(&[CompositeLayer], CanvasSize, MediaTime)` | `ReferenceCompositor` (Phase 0) → wgpu (Phase 2), same signature |
+| `trait Compositor` | `composite(&[CompositeLayer], CanvasSize, MediaTime)` | `ReferenceCompositor` (golden oracle) + `WgpuCompositor` (Phase 2), same signature |
 
 Invariants: ticks are `vicut_core::MediaTime` (120_000/sec) everywhere —
 float seconds never cross the engine boundary; frames are BGRA
@@ -190,6 +196,38 @@ Phase 1 deviations, recorded honestly at the Phase 1 commit:
 - **Import thumbnails still decode via FFmpeg** (`dialogs.rs`); the
   native decoder covers preview/playback, not thumbnail generation.
 
+Phase 2 deviations, recorded honestly at the Phase 2 commit:
+
+- **Blend-mode naming:** the directive lists "Add" as the seventh mode;
+  `vicut-core`'s 7th `BlendMode` is `Difference` and the core enum wins
+  (serde compatibility). The CSS separable-blend set is otherwise
+  identical and golden-tested.
+- **Transitions:** core `TransitionType` has no `Push` kind — Push maps
+  to `Slide` (verified against the core enum). CrossDissolve/Fade/Zoom
+  opacity is engine-owned on the incoming carrier only; reveal/offset
+  remain solely for the single-layer stream fast-path.
+- **Stream fast-path retained:** single-plain-layer playback still
+  installs frames synchronously on the UI thread (identity path, no
+  effects); all multi-layer/effected previews composite on the
+  background executor through the `Compositor` trait.
+- **GPUI surface sharing deferred:** wgpu renders to offscreen
+  textures with readback to BGRA `RenderImage` (the §8 interim path);
+  direct GPUI surface sharing remains a later decision. `poll(Wait)`
+  happens only on the background executor, never in `render()`.
+- **Preset LUTs:** name-only presets (no inline table) are skipped by
+  the GPU path; user `.cube` files load as inline `LutData` and paint.
+- **Shadow approximation:** drop shadow is a shared 9-tap box-blur of
+  the layer alpha silhouette in both implementations (identical by
+  construction, not a multi-pass Gaussian).
+- **New tonal grade params are preview/GPU-only until Phase 6:** the
+  five new `EffectType`s (Highlights/Shadows/Whites/Blacks/Vibrance)
+  and grade `Tint` round-trip through project files and CLI JSON, but
+  the export filter graph does not yet consume them.
+- **Cargo.lock windows unification:** resolving the `wgpu-hal` 0.58 vs
+  `gpu-allocator` windows-version conflict unified `windows` at 0.58 in
+  the gpu graph (the GPUI graph shifted within its requirements);
+  desktop compile remains CI-MSVC-verified.
+
 ## 7. Phase 0 verification (A09 audit + A10 gate)
 
 Recorded at commit time; reproduced by the commands in §5 step 4 plus
@@ -276,6 +314,54 @@ cause with same-class sweeps; round 2 **FAIL** (narrow: two overflow
 sweep items in `scale_bgra_bilinear`/`SeekIndex::duration`) → fixed
 with checked/saturating arithmetic + regression asserts; round 3
 **PASS** (gates reproduced independently).
+
+### Phase 2 verification (appended at the Phase 2 commit)
+
+Shipped: `vicut-engine-api` gained the Phase 2 contracts (§4):
+`LayerTransform`/`DropShadow`, `MaskParams`/`ChromaKeyParams`/
+`LayerTransition`, `Lut3d` + strict `parse_cube`, `Scopes`, the shared
+canonical `grade_pixel`/`apply_grade_bgra`, and
+`composite_with_adjustment` (default trait method; wgpu overrides with
+a final pass). `vicut-core` gained the six tonal `ColorGrade` fields,
+five `EffectType`s (Highlights/Shadows/Whites/Blacks/Vibrance), the
+grade-vs-wash `Tint` split, `EffectMask.rotation`, and
+`ClipTransform` corner-radius/shadow fields with validation.
+`vicut-gpu` gained the full-math `ReferenceCompositor` (golden oracle;
+canvas-size restriction removed) and `WgpuCompositor` (wgpu 26,
+ping-pong RGBA8 canvas, pooled textures, 3D LUT textures, scopes
+compute atomics, loud parity/soak tests). `vicut-media`'s grade mirror
+delegates to the single `apply_grade_bgra`. Desktop wired it all:
+background-executor compositing (no CPU pre-grade), lazy wgpu init
+with labelled `Reference (CPU)` fallback incl. the adapter-failure
+reason in `Active GPU`, Inspector grade rows + Mask/Chroma sections +
+`.cube` loader/clear (undoable), toggleable scopes panel
+(histogram/waveform/vectorscope), Settings rows for GPU acceleration
+and scopes.
+
+Verified locally (actual executed runs only):
+- Scoped `cargo fmt --check` (9 gated packages): clean.
+- `RUSTFLAGS="-D warnings" cargo test --locked` over the five
+  locally-linkable packages: **106 passed** (core 71, engine-api 12,
+  audio 12, text 5, export 6), exit 0.
+- `cargo check --locked -p vicut-gpu -p vicut-media -p vicut-cli
+  --all-targets`: exit 0 (local type oracle for wgpu/windows code).
+- `vicut-gpu` parity/soak, `vicut-media`/`vicut-cli`, and desktop
+  **tests execute in CI** (windows-latest MSVC): the local GNU
+  toolchain has no `dlltool.exe` to link windows/wgpu test binaries,
+  and GPUI needs MSVC. Parity is asserted within ±1/255 vs the CPU
+  golden model; counts are not claimed until a CI run log is read.
+
+A09 adversarial audit: round 1 **FAIL** (8 findings — `preview_model`
+engine fields missing (desktop would not compile), BGRA/RGBA channel
+swap at the GPU boundary, adjustment ping-pong feedback selection,
+pointer-keyed LUT cache, scopes image never rendered, unbounded
+`block_on`, discarded adapter-failure reason, unclamped CPU LUT) → all
+fixed at root cause with same-class sweeps; round 2 **FAIL** (narrow:
+transition attached to both neighbours + placement-blind opacity mix
+skip) → incoming-only carrier + placement gating; round 3 **FAIL**
+(narrow: Zoom double-fade + stale dissolve test) → Zoom added to both
+engine-owns checks + test updates; round 4 **PASS** (gates reproduced
+independently).
 
 ## 8. Risks and open A01 decisions
 

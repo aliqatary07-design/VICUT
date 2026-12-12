@@ -406,6 +406,11 @@ fn parse_effect(value: &Value) -> Result<Effect> {
         "curves" => EffectType::Curves,
         "wheels" => EffectType::Wheels,
         "lut" => EffectType::Lut,
+        "highlights" => EffectType::Highlights,
+        "shadows" => EffectType::Shadows,
+        "whites" => EffectType::Whites,
+        "blacks" => EffectType::Blacks,
+        "vibrance" => EffectType::Vibrance,
         _ => anyhow::bail!("unknown effect type: {type_name}"),
     };
     let amount = get_f32(obj, "amount")?;
@@ -450,6 +455,7 @@ fn parse_effect_mask(value: &Value) -> Result<EffectMask> {
         h: get_f32(obj, "h")?,
         feather: get_f32(obj, "feather")?,
         invert: get_bool(obj, "invert").unwrap_or(false),
+        rotation: get_f32(obj, "rotation").unwrap_or(0.0),
     })
 }
 

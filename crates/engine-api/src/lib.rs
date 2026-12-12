@@ -25,7 +25,12 @@
 
 use std::fmt;
 
-use vicut_core::{BlendMode, MediaTime, TICKS_PER_SECOND};
+use std::sync::Arc;
+
+use vicut_core::{
+    BlendMode, ColorGrade, MaskKind, MediaTime, TICKS_PER_SECOND, TransitionDirection,
+    TransitionType,
+};
 
 /// Errors crossing the engine boundary. Failures are always typed — callers
 /// surface them to the user (AGENTS.md rule 2), never swallow them.
@@ -237,12 +242,486 @@ impl Revision {
     }
 }
 
-/// One compositor input: a frame, its blend mode and its opacity (0..=1).
+/// Drop shadow rendered beneath a layer (all values in canvas pixels /
+/// normalized color; `blur_px` is the box-blur radius).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropShadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur_px: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub opacity: f32,
+}
+
+impl DropShadow {
+    pub fn validate(&self) -> EngineResult<()> {
+        let finite = [
+            self.dx,
+            self.dy,
+            self.blur_px,
+            self.r,
+            self.g,
+            self.b,
+            self.opacity,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite || !(0.0..=256.0).contains(&self.blur_px) || !(0.0..=1.0).contains(&self.opacity)
+        {
+            return Err(EngineError::InvalidArgument(
+                "drop shadow values must be finite, blur in 0..=256, opacity in 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 2D layer placement. Semantics (shared by CPU reference and wgpu):
+/// the source is first cropped (fractions of the source frame), flipped,
+/// then mapped so its anchor point (fraction of the cropped frame) lands
+/// at (`pos_x`, `pos_y`) in canvas pixels, scaled by (`scale_x`,
+/// `scale_y`) and rotated by `rotation_deg` (clockwise, degrees).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerTransform {
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rotation_deg: f32,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub crop_left: f32,
+    pub crop_top: f32,
+    pub crop_right: f32,
+    pub crop_bottom: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub corner_radius_px: f32,
+    pub shadow: Option<DropShadow>,
+}
+
+impl Default for LayerTransform {
+    fn default() -> Self {
+        Self {
+            pos_x: 0.0,
+            pos_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+            anchor_x: 0.0,
+            anchor_y: 0.0,
+            crop_left: 0.0,
+            crop_top: 0.0,
+            crop_right: 0.0,
+            crop_bottom: 0.0,
+            flip_h: false,
+            flip_v: false,
+            corner_radius_px: 0.0,
+            shadow: None,
+        }
+    }
+}
+
+impl LayerTransform {
+    pub fn validate(&self) -> EngineResult<()> {
+        let finite = [
+            self.pos_x,
+            self.pos_y,
+            self.scale_x,
+            self.scale_y,
+            self.rotation_deg,
+            self.anchor_x,
+            self.anchor_y,
+            self.crop_left,
+            self.crop_top,
+            self.crop_right,
+            self.crop_bottom,
+            self.corner_radius_px,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite
+            || self.scale_x == 0.0
+            || self.scale_y == 0.0
+            || !(0.0..=1.0).contains(&self.anchor_x)
+            || !(0.0..=1.0).contains(&self.anchor_y)
+            || !(0.0..=1.0).contains(&self.crop_left)
+            || !(0.0..=1.0).contains(&self.crop_top)
+            || !(0.0..=1.0).contains(&self.crop_right)
+            || !(0.0..=1.0).contains(&self.crop_bottom)
+            || self.crop_left + self.crop_right >= 1.0
+            || self.crop_top + self.crop_bottom >= 1.0
+            || self.corner_radius_px < 0.0
+        {
+            return Err(EngineError::InvalidArgument(
+                "layer transform must be finite with non-zero scale, anchors/crops in 0..=1, crops not covering the frame",
+            ));
+        }
+        if let Some(shadow) = &self.shadow {
+            shadow.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Canvas-space mask: center/half-sizes are fractions of the canvas,
+/// `feather` is a canvas fraction soft-edge width (0 = hard edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaskParams {
+    pub kind: MaskKind,
+    pub cx: f32,
+    pub cy: f32,
+    pub half_w: f32,
+    pub half_h: f32,
+    pub rotation_deg: f32,
+    pub feather: f32,
+    pub invert: bool,
+}
+
+impl MaskParams {
+    pub fn validate(&self) -> EngineResult<()> {
+        let finite = [
+            self.cx,
+            self.cy,
+            self.half_w,
+            self.half_h,
+            self.rotation_deg,
+            self.feather,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite
+            || self.half_w <= 0.0
+            || self.half_h <= 0.0
+            || !(0.0..=1.0).contains(&self.feather)
+        {
+            return Err(EngineError::InvalidArgument(
+                "mask params must be finite with positive half-sizes and feather in 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Chroma key: normalized key color; `similarity` is the fully-transparent
+/// distance threshold (0..=1 of the RGB cube diagonal), `smoothness` the
+/// soft-edge width beyond it, `spill` the green-spill suppression strength.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChromaKeyParams {
+    pub key_r: f32,
+    pub key_g: f32,
+    pub key_b: f32,
+    pub similarity: f32,
+    pub smoothness: f32,
+    pub spill: f32,
+}
+
+impl ChromaKeyParams {
+    pub fn validate(&self) -> EngineResult<()> {
+        let finite = [
+            self.key_r,
+            self.key_g,
+            self.key_b,
+            self.similarity,
+            self.smoothness,
+            self.spill,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite
+            || !(0.0..=1.0).contains(&self.key_r)
+            || !(0.0..=1.0).contains(&self.key_g)
+            || !(0.0..=1.0).contains(&self.key_b)
+            || !(0.0..=1.0).contains(&self.similarity)
+            || !(0.0..=1.0).contains(&self.smoothness)
+            || !(0.0..=1.0).contains(&self.spill)
+        {
+            return Err(EngineError::InvalidArgument(
+                "chroma key params must be finite and in 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Incoming-layer transition driven by the core transition vocabulary.
+/// `progress` is the exact normalized transition position (0..=1).
+/// Mapping: CrossDissolve/Fade modulate opacity (Fade = dip), Wipe reveals
+/// along `direction`, Slide/Push offset along `direction`, Zoom scales +
+/// fades, Blur box-blurs by `progress`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerTransition {
+    pub kind: TransitionType,
+    pub direction: TransitionDirection,
+    pub progress: f32,
+}
+
+impl LayerTransition {
+    pub fn validate(&self) -> EngineResult<()> {
+        if !self.progress.is_finite() || !(0.0..=1.0).contains(&self.progress) {
+            return Err(EngineError::InvalidArgument(
+                "transition progress must be finite and in 0..=1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable 3D LUT (`size³` RGB triples, red varies fastest, values in
+/// `0.0..=1.0` input space).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lut3d {
+    pub size: u32,
+    pub data: Vec<f32>,
+}
+
+impl Lut3d {
+    pub fn validate(&self) -> EngineResult<()> {
+        let expected = (self.size as usize)
+            .checked_mul(self.size as usize)
+            .and_then(|n| n.checked_mul(self.size as usize))
+            .and_then(|n| n.checked_mul(3));
+        match expected {
+            Some(expected)
+                if (2..=65).contains(&self.size)
+                    && self.data.len() == expected
+                    && self.data.iter().all(|v| v.is_finite()) =>
+            {
+                Ok(())
+            }
+            _ => Err(EngineError::InvalidArgument(
+                "LUT must have size 2..=65 with exactly size^3*3 finite values",
+            )),
+        }
+    }
+}
+
+/// Strict `.cube` parser: requires `LUT_3D_SIZE`, accepts `TITLE` /
+/// `DOMAIN_MIN` / `DOMAIN_MAX` lines (domain is the unit cube — inputs are
+/// clamped to it), `#` comments and blank lines; the table must contain
+/// exactly `size³` RGB triples of finite floats.
+pub fn parse_cube(text: &str) -> EngineResult<Lut3d> {
+    let mut size: Option<u32> = None;
+    let mut data: Vec<f32> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let head = parts.next().unwrap_or("");
+        match head {
+            "TITLE" | "DOMAIN_MIN" | "DOMAIN_MAX" => {}
+            "LUT_1D_SIZE" => {
+                return Err(EngineError::InvalidArgument(
+                    "1D LUTs are not supported; expected LUT_3D_SIZE",
+                ));
+            }
+            "LUT_3D_SIZE" => {
+                let token = parts
+                    .next()
+                    .ok_or(EngineError::InvalidArgument("LUT_3D_SIZE requires a value"))?;
+                let parsed: u32 = token.parse().map_err(|_| {
+                    EngineError::InvalidArgument("LUT_3D_SIZE must be a positive integer")
+                })?;
+                if !(2..=65).contains(&parsed) {
+                    return Err(EngineError::InvalidArgument(
+                        "LUT_3D_SIZE must be in 2..=65",
+                    ));
+                }
+                if size.is_some() {
+                    return Err(EngineError::InvalidArgument("duplicate LUT_3D_SIZE"));
+                }
+                size = Some(parsed);
+            }
+            _ if head
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '.') =>
+            {
+                // `head` is token 0; `parts` yields the remaining tokens.
+                let mut tokens = parts.collect::<Vec<&str>>();
+                tokens.insert(0, head);
+                if tokens.len() != 3 {
+                    return Err(EngineError::InvalidArgument(
+                        "LUT data rows must have exactly 3 values",
+                    ));
+                }
+                for token in tokens {
+                    let value: f32 = token.parse().map_err(|_| {
+                        EngineError::InvalidArgument("LUT data values must be finite numbers")
+                    })?;
+                    data.push(value);
+                }
+            }
+            _ => {
+                return Err(EngineError::InvalidArgument(
+                    "unsupported .cube line; expected TITLE, LUT_3D_SIZE, DOMAIN_* or data",
+                ));
+            }
+        }
+    }
+    let size = size.ok_or(EngineError::InvalidArgument(
+        "missing LUT_3D_SIZE in .cube file",
+    ))?;
+    let lut = Lut3d { size, data };
+    lut.validate()?;
+    Ok(lut)
+}
+
+/// Live video scopes over one composited frame. Binning is canonical
+/// (shared by CPU reference and wgpu compute): histograms index by byte
+/// value; luma is Rec.601 rounded; `waveform[col][row]` with col =
+/// luma*64/256 and row = frame-row*64/height (row 0 = top);
+/// `vectorscope[u][v]` maps (B−luma)/255 and (R−luma)/255 from −1..1
+/// into 0..64 bins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scopes {
+    pub rgb_hist: [[u32; 256]; 3],
+    pub luma_hist: [u32; 256],
+    pub waveform: [[u32; 64]; 64],
+    pub vectorscope: [[u32; 64]; 64],
+}
+
+impl Scopes {
+    pub const EMPTY: Self = Self {
+        rgb_hist: [[0; 256]; 3],
+        luma_hist: [0; 256],
+        waveform: [[0; 64]; 64],
+        vectorscope: [[0; 64]; 64],
+    };
+
+    /// Accumulate one BGRA pixel at frame row `row` of `height` rows.
+    pub fn accumulate_bgra(&mut self, bgra: &[u8], row: u32, height: u32) {
+        let (b, g, r) = (bgra[0] as u32, bgra[1] as u32, bgra[2] as u32);
+        self.rgb_hist[0][r as usize] += 1;
+        self.rgb_hist[1][g as usize] += 1;
+        self.rgb_hist[2][b as usize] += 1;
+        let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32).round() as i32;
+        let luma = luma.clamp(0, 255) as u32;
+        self.luma_hist[luma as usize] += 1;
+        let col = ((luma * 64) / 256).min(63) as usize;
+        let row_bin = if height == 0 {
+            0
+        } else {
+            ((row * 64) / height).min(63) as usize
+        };
+        self.waveform[col][row_bin] += 1;
+        let lf = luma as f32 / 255.0;
+        let u_bin = (((b as f32 / 255.0 - lf) * 0.5 + 0.5) * 63.0)
+            .round()
+            .clamp(0.0, 63.0) as usize;
+        let v_bin = (((r as f32 / 255.0 - lf) * 0.5 + 0.5) * 63.0)
+            .round()
+            .clamp(0.0, 63.0) as usize;
+        self.vectorscope[u_bin][v_bin] += 1;
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Canonical color grade on one normalized pixel, shared by the CPU
+/// reference, the wgpu fragment shader and the media byte mirror so
+/// preview == export. Order: exposure/brightness gain → contrast around
+/// 128/255 → saturation around Rec.601 luma → temperature → vibrance
+/// (undersaturation-weighted) → highlights/shadows/whites/blacks tonal
+/// windows → tint; clamped to `0.0..=1.0` at the end.
+#[must_use]
+pub fn grade_pixel(r: f32, g: f32, b: f32, grade: &ColorGrade) -> (f32, f32, f32) {
+    let grade = grade.clamped();
+    let gain = grade.exposure.exp2() * grade.brightness;
+    let (mut r, mut g, mut b) = (r * gain, g * gain, b * gain);
+    let center = 128.0 / 255.0;
+    let k = grade.contrast;
+    r = (r - center) * k + center;
+    g = (g - center) * k + center;
+    b = (b - center) * k + center;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    let s = grade.saturation;
+    r = luma + (r - luma) * s;
+    g = luma + (g - luma) * s;
+    b = luma + (b - luma) * s;
+    let warm = grade.temperature * (60.0 / 255.0);
+    r += warm;
+    b -= warm;
+    if grade.vibrance != 0.0 {
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let current = if max > 1e-6 { (max - min) / max } else { 0.0 };
+        let boost = 1.0 + grade.vibrance * 0.5 * (1.0 - current.clamp(0.0, 1.0));
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        r = luma + (r - luma) * boost;
+        g = luma + (g - luma) * boost;
+        b = luma + (b - luma) * boost;
+    }
+    if grade.shadows != 0.0 {
+        let w = 1.0 - smoothstep(0.0, 0.5, r);
+        r += grade.shadows * 0.25 * w;
+        let w = 1.0 - smoothstep(0.0, 0.5, g);
+        g += grade.shadows * 0.25 * w;
+        let w = 1.0 - smoothstep(0.0, 0.5, b);
+        b += grade.shadows * 0.25 * w;
+    }
+    if grade.highlights != 0.0 {
+        r += grade.highlights * 0.25 * smoothstep(0.5, 1.0, r);
+        g += grade.highlights * 0.25 * smoothstep(0.5, 1.0, g);
+        b += grade.highlights * 0.25 * smoothstep(0.5, 1.0, b);
+    }
+    if grade.whites != 0.0 {
+        r += grade.whites * 0.15 * smoothstep(0.8, 1.0, r);
+        g += grade.whites * 0.15 * smoothstep(0.8, 1.0, g);
+        b += grade.whites * 0.15 * smoothstep(0.8, 1.0, b);
+    }
+    if grade.blacks != 0.0 {
+        r -= grade.blacks * 0.15 * (1.0 - smoothstep(0.0, 0.2, r));
+        g -= grade.blacks * 0.15 * (1.0 - smoothstep(0.0, 0.2, g));
+        b -= grade.blacks * 0.15 * (1.0 - smoothstep(0.0, 0.2, b));
+    }
+    if grade.tint != 0.0 {
+        r += grade.tint * 0.08;
+        g -= grade.tint * 0.08;
+    }
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+}
+
+/// Apply [`grade_pixel`] to a whole BGRA byte buffer (alpha untouched).
+/// Identity grades return immediately.
+pub fn apply_grade_bgra(bytes: &mut [u8], grade: &ColorGrade) {
+    if grade.is_identity() {
+        return;
+    }
+    for px in bytes.chunks_exact_mut(4) {
+        let (r, g, b) = grade_pixel(
+            px[2] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[0] as f32 / 255.0,
+            grade,
+        );
+        px[0] = (b * 255.0).round() as u8;
+        px[1] = (g * 255.0).round() as u8;
+        px[2] = (r * 255.0).round() as u8;
+    }
+}
+
+/// One compositor input: a frame plus everything Phase 2 layers may
+/// carry. `new` keeps the Phase 0 shape (identity transform/grade, no
+/// LUT/mask/chroma/transition); `with_*` builders validate eagerly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositeLayer {
     pub frame: VideoFrame,
     pub blend: BlendMode,
     pub opacity: f32,
+    pub transform: LayerTransform,
+    pub grade: ColorGrade,
+    pub lut: Option<Arc<Lut3d>>,
+    pub mask: Option<MaskParams>,
+    pub chroma: Option<ChromaKeyParams>,
+    pub transition: Option<LayerTransition>,
 }
 
 impl CompositeLayer {
@@ -256,7 +735,53 @@ impl CompositeLayer {
             frame,
             blend,
             opacity,
+            transform: LayerTransform::default(),
+            grade: ColorGrade::default(),
+            lut: None,
+            mask: None,
+            chroma: None,
+            transition: None,
         })
+    }
+
+    pub fn with_transform(mut self, transform: LayerTransform) -> EngineResult<Self> {
+        transform.validate()?;
+        self.transform = transform;
+        Ok(self)
+    }
+
+    pub fn with_grade(mut self, grade: ColorGrade) -> EngineResult<Self> {
+        if !grade.is_valid() {
+            return Err(EngineError::InvalidArgument(
+                "color grade must be finite and in range",
+            ));
+        }
+        self.grade = grade;
+        Ok(self)
+    }
+
+    pub fn with_lut(mut self, lut: Arc<Lut3d>) -> EngineResult<Self> {
+        lut.validate()?;
+        self.lut = Some(lut);
+        Ok(self)
+    }
+
+    pub fn with_mask(mut self, mask: MaskParams) -> EngineResult<Self> {
+        mask.validate()?;
+        self.mask = Some(mask);
+        Ok(self)
+    }
+
+    pub fn with_chroma(mut self, chroma: ChromaKeyParams) -> EngineResult<Self> {
+        chroma.validate()?;
+        self.chroma = Some(chroma);
+        Ok(self)
+    }
+
+    pub fn with_transition(mut self, transition: LayerTransition) -> EngineResult<Self> {
+        transition.validate()?;
+        self.transition = Some(transition);
+        Ok(self)
     }
 }
 
@@ -285,6 +810,22 @@ pub trait Compositor: Send + Sync {
         canvas: CanvasSize,
         at: MediaTime,
     ) -> EngineResult<VideoFrame>;
+
+    /// Composite, then apply a whole-frame adjustment grade. The default
+    /// implementation grades on the CPU via [`apply_grade_bgra`]; GPU
+    /// implementations override with a final shader pass over the same
+    /// canonical [`grade_pixel`] math.
+    fn composite_with_adjustment(
+        &self,
+        layers: &[CompositeLayer],
+        canvas: CanvasSize,
+        at: MediaTime,
+        adjustment: &ColorGrade,
+    ) -> EngineResult<VideoFrame> {
+        let mut frame = self.composite(layers, canvas, at)?;
+        apply_grade_bgra(&mut frame.bgra, adjustment);
+        Ok(frame)
+    }
 }
 
 #[cfg(test)]
@@ -407,5 +948,241 @@ mod tests {
             "native backend failure: MF_READWRITE_E_UNSUPPORTED_FORMAT"
         );
         assert!(matches!(err, EngineError::BackendFailure(_)));
+    }
+
+    fn cube_text(rows: usize) -> String {
+        let mut text = String::from(
+            "# test lut\nTITLE \"tiny\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n",
+        );
+        for i in 0..rows {
+            let v = i as f32 / 7.0;
+            text.push_str(&format!("{v} {v} {v}\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn parse_cube_valid_and_strict() {
+        let lut = parse_cube(&cube_text(8)).unwrap();
+        assert_eq!(lut.size, 2);
+        assert_eq!(lut.data.len(), 24);
+        // Truncated table.
+        assert!(parse_cube(&cube_text(7)).is_err());
+        // Extra values.
+        assert!(parse_cube(&cube_text(9)).is_err());
+        // Missing size.
+        assert!(parse_cube("0.0 0.0 0.0\n").is_err());
+        // 1D LUTs rejected.
+        assert!(parse_cube("LUT_1D_SIZE 2\n0.0 0.0 0.0\n").is_err());
+        // Non-finite / non-numeric data.
+        assert!(parse_cube("LUT_3D_SIZE 2\nNaN 0.0 0.0\n").is_err());
+        // Unsupported keyword.
+        assert!(parse_cube("LUT_3D_SIZE 2\nBOGUS 1\n").is_err());
+        // Size bounds.
+        assert!(parse_cube("LUT_3D_SIZE 1\n0.0 0.0 0.0\n").is_err());
+        assert!(parse_cube("LUT_3D_SIZE 66\n").is_err());
+        // Wrong row arity.
+        assert!(parse_cube(&cube_text(8).replace("0 0 0", "0 0")).is_err());
+    }
+
+    #[test]
+    fn layer_builders_validate() {
+        let frame = VideoFrame::new(2, 2, MediaTime::ZERO, vec![0; 16]).unwrap();
+        let layer = CompositeLayer::new(frame.clone(), BlendMode::Normal, 1.0).unwrap();
+        assert_eq!(layer.transform, LayerTransform::default());
+        assert!(layer.grade.is_identity());
+        assert!(layer.lut.is_none() && layer.mask.is_none());
+
+        let bad_transform = LayerTransform {
+            scale_x: 0.0,
+            ..Default::default()
+        };
+        assert!(layer.clone().with_transform(bad_transform).is_err());
+        let cropped_out = LayerTransform {
+            crop_left: 0.6,
+            crop_right: 0.6,
+            ..Default::default()
+        };
+        assert!(layer.clone().with_transform(cropped_out).is_err());
+
+        let bad_grade = ColorGrade {
+            exposure: f32::INFINITY,
+            ..Default::default()
+        };
+        assert!(layer.clone().with_grade(bad_grade).is_err());
+
+        let bad_lut = Arc::new(Lut3d {
+            size: 2,
+            data: vec![0.0; 3],
+        });
+        assert!(layer.clone().with_lut(bad_lut).is_err());
+
+        let bad_mask = MaskParams {
+            kind: MaskKind::Rect,
+            cx: 0.5,
+            cy: 0.5,
+            half_w: 0.5,
+            half_h: 0.5,
+            rotation_deg: 0.0,
+            feather: 2.0,
+            invert: false,
+        };
+        assert!(layer.clone().with_mask(bad_mask).is_err());
+
+        let bad_chroma = ChromaKeyParams {
+            key_r: 0.0,
+            key_g: 1.0,
+            key_b: 0.0,
+            similarity: 0.3,
+            smoothness: 0.1,
+            spill: f32::NAN,
+        };
+        assert!(layer.clone().with_chroma(bad_chroma).is_err());
+
+        let bad_transition = LayerTransition {
+            kind: TransitionType::Wipe,
+            direction: TransitionDirection::Left,
+            progress: 1.5,
+        };
+        assert!(layer.with_transition(bad_transition).is_err());
+    }
+
+    #[test]
+    fn grade_pixel_canonical_math() {
+        let identity = ColorGrade::default();
+        assert_eq!(grade_pixel(0.25, 0.5, 0.75, &identity), (0.25, 0.5, 0.75));
+        // Exposure +1 stop doubles (then clamps).
+        let (r, _, _) = grade_pixel(
+            0.25,
+            0.0,
+            0.0,
+            &ColorGrade {
+                exposure: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!((r - 0.5).abs() < 1e-6, "r={r}");
+        // Zero saturation collapses to luma.
+        let (r, g, b) = grade_pixel(
+            1.0,
+            0.0,
+            0.0,
+            &ColorGrade {
+                saturation: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!((r - g).abs() < 1e-6 && (g - b).abs() < 1e-6);
+        // Warm temperature lifts red, drops blue.
+        let (r, _, b) = grade_pixel(
+            0.5,
+            0.5,
+            0.5,
+            &ColorGrade {
+                temperature: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(r > 0.5 && b < 0.5);
+        // Vibrance pushes a muted color away from its luma.
+        let muted = (0.55, 0.5, 0.45);
+        let plain = grade_pixel(
+            muted.0,
+            muted.1,
+            muted.2,
+            &ColorGrade {
+                saturation: 1.5,
+                ..Default::default()
+            },
+        );
+        let vib = grade_pixel(
+            muted.0,
+            muted.1,
+            muted.2,
+            &ColorGrade {
+                saturation: 1.5,
+                vibrance: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            (vib.0 - vib.2).abs() > (plain.0 - plain.2).abs(),
+            "vibrance must widen the spread: {plain:?} -> {vib:?}"
+        );
+        // Tint +1 (magenta): red up, green down.
+        let (r, g, _) = grade_pixel(
+            0.5,
+            0.5,
+            0.5,
+            &ColorGrade {
+                tint: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(r > 0.5 && g < 0.5);
+        // Positive shadows lift near-black; identity blacks do not move it.
+        let (r, _, _) = grade_pixel(
+            0.02,
+            0.02,
+            0.02,
+            &ColorGrade {
+                shadows: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(r > 0.02, "shadow lift: {r}");
+    }
+
+    struct SolidCompositor;
+
+    impl Compositor for SolidCompositor {
+        fn composite(
+            &self,
+            _layers: &[CompositeLayer],
+            canvas: CanvasSize,
+            _at: MediaTime,
+        ) -> EngineResult<VideoFrame> {
+            let (w, h) = (canvas.width, canvas.height);
+            VideoFrame::new(w, h, MediaTime::ZERO, vec![100, 100, 100, 255])
+        }
+    }
+
+    #[test]
+    fn adjustment_default_method_grades_bytes() {
+        let compositor = SolidCompositor;
+        let canvas = CanvasSize::new(1, 1).unwrap();
+        let frame = compositor
+            .composite_with_adjustment(
+                &[],
+                canvas,
+                MediaTime::ZERO,
+                &ColorGrade {
+                    exposure: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(frame.bgra, vec![200, 200, 200, 255]);
+        let plain = compositor.composite(&[], canvas, MediaTime::ZERO).unwrap();
+        assert_eq!(plain.bgra, vec![100, 100, 100, 255]);
+    }
+
+    #[test]
+    fn scopes_accumulate_canonical_bins() {
+        let mut scopes = Scopes::EMPTY;
+        scopes.accumulate_bgra(&[0, 0, 255, 255], 0, 4); // pure red, top row
+        assert_eq!(scopes.rgb_hist[0][255], 1);
+        assert_eq!(scopes.rgb_hist[1][0], 1);
+        assert_eq!(scopes.rgb_hist[2][0], 1);
+        // Rec.601 luma of pure red = round(0.299*255) = 76.
+        assert_eq!(scopes.luma_hist[76], 1);
+        assert_eq!(scopes.waveform[(76 * 64) / 256][0], 1);
+        let mut total = 0u32;
+        for row in scopes.vectorscope {
+            for cell in row {
+                total += cell;
+            }
+        }
+        assert_eq!(total, 1);
     }
 }

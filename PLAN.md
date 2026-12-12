@@ -156,12 +156,20 @@ background jobs keyed by a generation token, bounded memory, and no work in
 - [ ] Effect stack per clip (order, enable/disable, copy/paste attributes)
 - [ ] Transitions: crossfade/dissolve/wipe/slide/zoom, duration handles,
       rendered the same way in preview and export (one shared filter graph)
+      (Phase 2 shipped the wgpu preview graph: CrossDissolve/Fade/Wipe/
+      Slide/Zoom/Blur via `LayerTransition`; export sharing lands Phase 6)
 - [ ] Speed ramps + freeze frames with keyframed time maps (model already
       supports `ClipTimeMap`)
 - [ ] Keyframe editor for effect parameters (linear/bezier easing, copy/paste)
 - [ ] Color: exposure/contrast/saturation/temperature/HSL, 3D LUT (.cube)
       import, scopes (histogram + waveform) on the preview
+      (Phase 2 shipped: exposure/contrast/highlights/shadows/whites/blacks/
+      saturation/vibrance/temperature/tint grading, `.cube` import, and
+      histogram/waveform/vectorscope scopes on the GPU preview path;
+      HSL effect + export graph remain Phase 6)
 - [ ] Masking: rectangle/ellipse/bezier with feather; tracker (P1 of effects)
+      (Phase 2 shipped rectangle/ellipse + feather/invert/rotation masks
+      and chroma key on the GPU preview; bezier/tracker remain)
 - [ ] Acceptance: preview and export pixel-match within tolerance on the same
       render plan hash (`hash_render_plan` already exists)
 

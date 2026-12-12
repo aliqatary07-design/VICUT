@@ -212,11 +212,46 @@ impl Render for Preview {
                     .border_b_1()
                     .border_color(colors.border)
                     .child(Label::new(format!("Preview · {}", frame.timecode)))
-                    .child(div().flex().items_center().gap_1().child(if playing {
-                        Badge::new("playing")
-                    } else {
-                        Badge::new("paused").variant(BadgeVariant::Secondary)
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(if playing {
+                                Badge::new("playing")
+                            } else {
+                                Badge::new("paused").variant(BadgeVariant::Secondary)
+                            })
+                            .child({
+                                let editor = editor.clone();
+                                let on = state.settings.scopes_enabled;
+                                Button::new(
+                                    "preview-scopes",
+                                    if on { "Scopes: On" } else { "Scopes: Off" },
+                                )
+                                .size(ButtonSize::Small)
+                                .variant(if on {
+                                    crate::components::ButtonVariant::Default
+                                } else {
+                                    crate::components::ButtonVariant::Secondary
+                                })
+                                .on_click(move |_, _, cx| {
+                                    editor.update(cx, |editor, cx| {
+                                        editor.settings.scopes_enabled =
+                                            !editor.settings.scopes_enabled;
+                                        editor.status = format!(
+                                            "Scopes panel {}.",
+                                            if editor.settings.scopes_enabled {
+                                                "on"
+                                            } else {
+                                                "off"
+                                            }
+                                        );
+                                        cx.notify();
+                                    });
+                                })
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -361,6 +396,19 @@ impl Render for Preview {
                             )),
                     ),
             )
+            .when(state.settings.scopes_enabled, |this| {
+                match &state.scopes_image_cache {
+                    Some((_, image)) => this.child(
+                        img(image.clone())
+                            .object_fit(ObjectFit::Contain)
+                            .h(px(96.0))
+                            .w_full()
+                            .mx_3()
+                            .mt_2(),
+                    ),
+                    None => this,
+                }
+            })
             .child(
                 div()
                     .flex_1()

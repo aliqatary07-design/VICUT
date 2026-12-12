@@ -372,6 +372,11 @@ fn effect_to_json(effect: &vicut_core::Effect) -> serde_json::Value {
         vicut_core::EffectType::Curves => "curves",
         vicut_core::EffectType::Wheels => "wheels",
         vicut_core::EffectType::Lut => "lut",
+        vicut_core::EffectType::Highlights => "highlights",
+        vicut_core::EffectType::Shadows => "shadows",
+        vicut_core::EffectType::Whites => "whites",
+        vicut_core::EffectType::Blacks => "blacks",
+        vicut_core::EffectType::Vibrance => "vibrance",
     };
 
     let mut obj = serde_json::json!({

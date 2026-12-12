@@ -36,6 +36,15 @@ struct SelectedClip {
     effects: Vec<String>,
     text: Option<vicut_core::TextStyle>,
     grade: vicut_core::ColorGrade,
+    /// First effect mask on the clip (Phase 2 GPU preview path).
+    mask: Option<vicut_core::EffectMask>,
+    /// Chroma-key snapshot: present + similarity/smoothness/key color.
+    has_chroma: bool,
+    chroma_similarity: f32,
+    chroma_smoothness: f32,
+    chroma_key: Option<String>,
+    /// Inline 3D LUT from the clip's Lut effect, when present.
+    lut: Option<vicut_core::LutData>,
 }
 
 /// Fade stepper increment: 0.25s in ticks.
@@ -64,6 +73,12 @@ fn set_grade_field(grade: &mut vicut_core::ColorGrade, key: &str, value: f32) {
         "brightness" => grade.brightness = value,
         "contrast" => grade.contrast = value,
         "saturation" => grade.saturation = value,
+        "highlights" => grade.highlights = value,
+        "shadows" => grade.shadows = value,
+        "whites" => grade.whites = value,
+        "blacks" => grade.blacks = value,
+        "vibrance" => grade.vibrance = value,
+        "tint" => grade.tint = value,
         _ => grade.temperature = value,
     }
 }
@@ -115,6 +130,34 @@ impl Render for Inspector {
                         compound: c.compound.is_some(),
                         text: c.text.clone(),
                         grade: vicut_core::ColorGrade::from_effects(&c.effects),
+                        mask: c.effects.iter().find_map(|e| e.mask.clone()),
+                        has_chroma: c
+                            .effects
+                            .iter()
+                            .any(|e| e.effect_type == vicut_core::EffectType::Chroma),
+                        chroma_similarity: c
+                            .effects
+                            .iter()
+                            .find(|e| e.effect_type == vicut_core::EffectType::Chroma)
+                            .map(|e| e.amount)
+                            .unwrap_or(0.35),
+                        chroma_smoothness: c
+                            .effects
+                            .iter()
+                            .find(|e| e.effect_type == vicut_core::EffectType::Chroma)
+                            .and_then(|e| e.params.as_ref())
+                            .and_then(|p| p.smooth)
+                            .unwrap_or(0.15),
+                        chroma_key: c
+                            .effects
+                            .iter()
+                            .find(|e| e.effect_type == vicut_core::EffectType::Chroma)
+                            .and_then(|e| e.params.as_ref())
+                            .and_then(|p| p.color.clone()),
+                        lut: c
+                            .effects
+                            .iter()
+                            .find_map(|e| e.params.as_ref().and_then(|p| p.lut.clone())),
                         effects: c
                             .effects
                             .iter()
@@ -716,6 +759,36 @@ impl Render for Inspector {
                                         1.0,
                                         0.0,
                                     ),
+                                    (
+                                        "highlights",
+                                        "Highlights",
+                                        sel.grade.highlights,
+                                        0.05,
+                                        -1.0,
+                                        1.0,
+                                        0.0,
+                                    ),
+                                    (
+                                        "shadows",
+                                        "Shadows",
+                                        sel.grade.shadows,
+                                        0.05,
+                                        -1.0,
+                                        1.0,
+                                        0.0,
+                                    ),
+                                    ("whites", "Whites", sel.grade.whites, 0.05, -1.0, 1.0, 0.0),
+                                    ("blacks", "Blacks", sel.grade.blacks, 0.05, -1.0, 1.0, 0.0),
+                                    (
+                                        "vibrance",
+                                        "Vibrance",
+                                        sel.grade.vibrance,
+                                        0.05,
+                                        -1.0,
+                                        1.0,
+                                        0.0,
+                                    ),
+                                    ("tint", "Tint", sel.grade.tint, 0.05, -1.0, 1.0, 0.0),
                                 ] {
                                     let mut minus_grade = sel.grade.clone();
                                     set_grade_field(
@@ -791,6 +864,332 @@ impl Render for Inspector {
                                             .muted(),
                                     );
                                 }
+                                // Mask + chroma key + 3D LUT (Phase 2 GPU
+                                // preview path; export graph lands Phase 6).
+                                match &sel.mask {
+                                    Some(mask) => {
+                                        let feather_down = {
+                                            let mut m = mask.clone();
+                                            m.feather = (m.feather - 0.05).clamp(0.0, 1.0);
+                                            m
+                                        };
+                                        let feather_up = {
+                                            let mut m = mask.clone();
+                                            m.feather = (m.feather + 0.05).clamp(0.0, 1.0);
+                                            m
+                                        };
+                                        let rotation_down = {
+                                            let mut m = mask.clone();
+                                            m.rotation = (m.rotation - 15.0).clamp(-1080.0, 1080.0);
+                                            m
+                                        };
+                                        let rotation_up = {
+                                            let mut m = mask.clone();
+                                            m.rotation = (m.rotation + 15.0).clamp(-1080.0, 1080.0);
+                                            m
+                                        };
+                                        let inverted = mask.clone();
+                                        rows = rows.child(Label::new("Mask").muted());
+                                        rows = rows.child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Label::new(format!(
+                                                        "Feather {:.2}",
+                                                        mask.feather
+                                                    ))
+                                                    .muted(),
+                                                )
+                                                .child(insp_button(
+                                                    format!("insp-mask-feather-m-{clip_id}"),
+                                                    "-",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.set_clip_mask(t, c, Some(feather_down))
+                                                    },
+                                                ))
+                                                .child(insp_button(
+                                                    format!("insp-mask-feather-p-{clip_id}"),
+                                                    "+",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.set_clip_mask(t, c, Some(feather_up))
+                                                    },
+                                                )),
+                                        );
+                                        rows = rows.child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    Label::new(format!(
+                                                        "Rotation {:.0}°",
+                                                        mask.rotation
+                                                    ))
+                                                    .muted(),
+                                                )
+                                                .child(insp_button(
+                                                    format!("insp-mask-rotation-m-{clip_id}"),
+                                                    "-",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.set_clip_mask(t, c, Some(rotation_down))
+                                                    },
+                                                ))
+                                                .child(insp_button(
+                                                    format!("insp-mask-rotation-p-{clip_id}"),
+                                                    "+",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.set_clip_mask(t, c, Some(rotation_up))
+                                                    },
+                                                )),
+                                        );
+                                        rows = rows.child(
+                                            div()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(insp_button(
+                                                    format!("insp-mask-invert-{clip_id}"),
+                                                    if mask.invert {
+                                                        "Mask: inverted"
+                                                    } else {
+                                                        "Mask: normal"
+                                                    },
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        let mut m = inverted;
+                                                        m.invert = !m.invert;
+                                                        e.set_clip_mask(t, c, Some(m))
+                                                    },
+                                                ))
+                                                .child(insp_button(
+                                                    format!("insp-mask-remove-{clip_id}"),
+                                                    "Remove mask",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| e.set_clip_mask(t, c, None),
+                                                )),
+                                        );
+                                    }
+                                    None => {
+                                        rows = rows.child(insp_button(
+                                            format!("insp-mask-add-{clip_id}"),
+                                            "Add mask",
+                                            editor.clone(),
+                                            track_id.clone(),
+                                            clip_id.clone(),
+                                            move |e, t, c| {
+                                                e.set_clip_mask(
+                                                    t,
+                                                    c,
+                                                    Some(vicut_core::EffectMask {
+                                                        kind: vicut_core::MaskKind::Ellipse,
+                                                        x: 0.25,
+                                                        y: 0.25,
+                                                        w: 0.5,
+                                                        h: 0.5,
+                                                        feather: 0.1,
+                                                        invert: false,
+                                                        rotation: 0.0,
+                                                    }),
+                                                )
+                                            },
+                                        ));
+                                    }
+                                }
+                                if sel.has_chroma {
+                                    let key_hex = sel.chroma_key.clone();
+                                    let similarity = sel.chroma_similarity;
+                                    let smoothness = sel.chroma_smoothness;
+                                    let sim_down = (similarity - 0.05).clamp(0.0, 1.0);
+                                    let sim_up = (similarity + 0.05).clamp(0.0, 1.0);
+                                    let smooth_down = (smoothness - 0.05).clamp(0.0, 1.0);
+                                    let smooth_up = (smoothness + 0.05).clamp(0.0, 1.0);
+                                    rows = rows.child(Label::new("Chroma key").muted());
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!("Similarity {:.2}", similarity))
+                                                    .muted(),
+                                            )
+                                            .child(insp_button(
+                                                format!("insp-chroma-sim-m-{clip_id}"),
+                                                "-",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                {
+                                                    let key_hex = key_hex.clone();
+                                                    move |e, t, c| {
+                                                        e.set_clip_chroma(
+                                                            t,
+                                                            c,
+                                                            Some((sim_down, smoothness, key_hex)),
+                                                        )
+                                                    }
+                                                },
+                                            ))
+                                            .child(insp_button(
+                                                format!("insp-chroma-sim-p-{clip_id}"),
+                                                "+",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                {
+                                                    let key_hex = key_hex.clone();
+                                                    move |e, t, c| {
+                                                        e.set_clip_chroma(
+                                                            t,
+                                                            c,
+                                                            Some((sim_up, smoothness, key_hex)),
+                                                        )
+                                                    }
+                                                },
+                                            )),
+                                    );
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!("Smoothness {:.2}", smoothness))
+                                                    .muted(),
+                                            )
+                                            .child(insp_button(
+                                                format!("insp-chroma-smooth-m-{clip_id}"),
+                                                "-",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                {
+                                                    let key_hex = key_hex.clone();
+                                                    move |e, t, c| {
+                                                        e.set_clip_chroma(
+                                                            t,
+                                                            c,
+                                                            Some((
+                                                                similarity,
+                                                                smooth_down,
+                                                                key_hex,
+                                                            )),
+                                                        )
+                                                    }
+                                                },
+                                            ))
+                                            .child(insp_button(
+                                                format!("insp-chroma-smooth-p-{clip_id}"),
+                                                "+",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                {
+                                                    let key_hex = key_hex.clone();
+                                                    move |e, t, c| {
+                                                        e.set_clip_chroma(
+                                                            t,
+                                                            c,
+                                                            Some((similarity, smooth_up, key_hex)),
+                                                        )
+                                                    }
+                                                },
+                                            )),
+                                    );
+                                    rows = rows.child(insp_button(
+                                        format!("insp-chroma-remove-{clip_id}"),
+                                        "Remove chroma key",
+                                        editor.clone(),
+                                        track_id.clone(),
+                                        clip_id.clone(),
+                                        move |e, t, c| e.set_clip_chroma(t, c, None),
+                                    ));
+                                } else {
+                                    rows = rows.child(insp_button(
+                                        format!("insp-chroma-add-{clip_id}"),
+                                        "Add chroma key",
+                                        editor.clone(),
+                                        track_id.clone(),
+                                        clip_id.clone(),
+                                        move |e, t, c| {
+                                            e.set_clip_chroma(t, c, Some((0.35, 0.15, None)))
+                                        },
+                                    ));
+                                }
+                                rows = rows.child(
+                                    Label::new(match &sel.lut {
+                                        Some(data) => {
+                                            format!("3D LUT (.cube): {}³ loaded", data.size)
+                                        }
+                                        None => "3D LUT (.cube): none".to_string(),
+                                    })
+                                    .muted(),
+                                );
+                                rows =
+                                    rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(
+                                                    SharedString::from(format!(
+                                                        "insp-lut-load-{clip_id}"
+                                                    )),
+                                                    "Load .cube…",
+                                                )
+                                                .size(ButtonSize::XSmall)
+                                                .on_click({
+                                                    let editor = editor.clone();
+                                                    let track_id = track_id.clone();
+                                                    let clip_id = clip_id.clone();
+                                                    move |_, _, cx| {
+                                                        crate::dialogs::pick_lut_file(
+                                                            editor.clone(),
+                                                            track_id.clone(),
+                                                            clip_id.clone(),
+                                                            cx,
+                                                        )
+                                                    }
+                                                }),
+                                            )
+                                            .child(insp_button(
+                                                format!("insp-lut-clear-{clip_id}"),
+                                                "Clear LUT",
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                move |e, t, c| e.set_clip_lut(t, c, None),
+                                            )),
+                                    );
                                 rows.into_any_element()
                             }
                             None => Label::new("Nothing selected — click a clip in the timeline.")

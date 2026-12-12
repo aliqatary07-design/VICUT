@@ -208,6 +208,19 @@ pub struct ClipTransform {
     pub crop_bottom: Option<f32>,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Phase 2: corner rounding radius in canvas pixels (`None` = square).
+    pub corner_radius_px: Option<f32>,
+    /// Phase 2 drop shadow offset in canvas pixels (`None` = shadow absent;
+    /// absent dx/dy read as 0 when a shadow is otherwise configured).
+    pub shadow_dx: Option<f32>,
+    /// See [`Self::shadow_dx`].
+    pub shadow_dy: Option<f32>,
+    /// Shadow blur radius in canvas pixels (`None` = hard edge).
+    pub shadow_blur: Option<f32>,
+    /// Shadow opacity `0.0 ..= 1.0` (`None` = shadow absent).
+    pub shadow_opacity: Option<f32>,
+    /// Shadow color as `#RRGGBB` (`None` = black).
+    pub shadow_color: Option<String>,
     /// Layer composite blend mode.
     pub blend: BlendMode,
 }

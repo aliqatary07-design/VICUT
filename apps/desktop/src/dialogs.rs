@@ -579,6 +579,56 @@ pub fn pick_export_path(editor: Entity<EditorState>, cx: &mut App) {
 
 /// Open the system file manager with `path` selected, off the UI thread.
 /// Failures surface in the editor status line (never silently ignored).
+/// "Load .cube…" from Inspector → Effects: native open picker; the file
+/// is read + parsed off the UI thread and lands as an undoable LUT
+/// effect on the clip. Every failure surfaces in the editor status line
+/// (never silently ignored); cancelling the picker is a no-op.
+pub fn pick_lut_file(editor: Entity<EditorState>, track_id: String, clip_id: String, cx: &mut App) {
+    let receiver = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Load .cube LUT".into()),
+    });
+    cx.spawn(async move |cx| {
+        let outcome = match receiver.await {
+            Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
+                let path = paths.remove(0);
+                cx.background_executor()
+                    .spawn(async move {
+                        let text = std::fs::read_to_string(&path)
+                            .map_err(|err| format!("couldn't read LUT file: {err}"))?;
+                        let lut = vicut_engine_api::parse_cube(&text)
+                            .map_err(|err| format!("invalid .cube file: {err}"))?;
+                        Ok::<vicut_core::LutData, String>(vicut_core::LutData {
+                            size: lut.size,
+                            table: lut.data,
+                            title: path.file_stem().map(|s| s.to_string_lossy().into_owned()),
+                        })
+                    })
+                    .await
+            }
+            Ok(Ok(_)) => return, // user cancelled
+            Ok(Err(err)) => Err(format!("file picker failed: {err}")),
+            Err(err) => Err(format!("file picker closed unexpectedly: {err}")),
+        };
+        editor
+            .update(cx, |editor, cx| {
+                match outcome {
+                    Ok(data) => {
+                        if let Err(message) = editor.set_clip_lut(&track_id, &clip_id, Some(data)) {
+                            editor.status = message;
+                        }
+                    }
+                    Err(message) => editor.status = message,
+                }
+                cx.notify();
+            })
+            .ok();
+    })
+    .detach();
+}
+
 pub fn open_output_folder(editor: Entity<EditorState>, path: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let outcome = cx

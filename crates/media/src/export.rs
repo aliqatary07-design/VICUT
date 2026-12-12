@@ -1488,6 +1488,7 @@ mod tests {
             contrast: 1.1,
             saturation: 0.6,
             temperature: 0.5,
+            ..Default::default()
         });
         seg.transition_in = Some(ExportTransition {
             kind: TransitionKind::Wipe,
@@ -1639,6 +1640,7 @@ mod tests {
             contrast: 1.05,
             saturation: 1.2,
             temperature: -0.4,
+            ..Default::default()
         });
         let mut second = video(b.to_str().unwrap(), 2, 2);
         second.transition_in = Some(ExportTransition {

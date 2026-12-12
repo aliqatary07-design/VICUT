@@ -17,7 +17,9 @@
 //! Document math — timing, ordering, motion, captions — is exact (f64
 //! tick math, core time-map integration for retimed clips).
 
-use vicut_core::{CaptionCue, Clip, MediaTime, Project, TrackKind, resolve_motion};
+use std::sync::Arc;
+
+use vicut_core::{BlendMode, CaptionCue, Clip, MediaTime, Project, TrackKind, resolve_motion};
 
 use crate::media::DesktopAsset;
 use crate::timeline_state::{active_clips, all_tracks};
@@ -57,6 +59,22 @@ pub struct PreviewLayer {
     /// Clip color grade (Exposure/Brightness/Contrast/Saturation/
     /// Temperature effects folded into one value).
     pub grade: vicut_core::ColorGrade,
+    /// Paint blend mode from the clip's transform base (`Normal` when
+    /// the clip carries no transform).
+    pub blend: BlendMode,
+    /// Evaluated 2D transform (motion + transform base): position,
+    /// scale, rotation, anchor, crop, flips, corner radius, shadow.
+    pub transform: vicut_engine_api::LayerTransform,
+    /// First masked effect as canvas-fraction engine params, if any.
+    pub mask: Option<vicut_engine_api::MaskParams>,
+    /// Chroma-key params from the clip's Chroma effect, if keyed.
+    pub chroma: Option<vicut_engine_api::ChromaKeyParams>,
+    /// Inline 3D LUT (user `.cube`) from the clip's Lut effect, if any.
+    pub lut: Option<Arc<vicut_engine_api::Lut3d>>,
+    /// Active transition at the playhead (engine-owned geometry and —
+    /// for CrossDissolve/Fade — opacity). `reveal`/`offset` above are
+    /// retained only for the stream fast-path painter.
+    pub transition: Option<vicut_engine_api::LayerTransition>,
 }
 
 /// One active text clip at the playhead. Text paints as a native GPUI
@@ -210,7 +228,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         // Effective opacity = evaluated motion opacity × fade envelope,
         // matching export (ffmpeg fade filters multiply the layer alpha).
         let opacity = motion.opacity * fade_factor(clip, at);
-        layers.push(layer_for(
+        let mut layer = layer_for(
             &clip.id,
             &clip.name,
             order,
@@ -220,7 +238,13 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
             vicut_core::ColorGrade::from_effects(&clip.effects),
             assets,
             &mut missing_assets,
-        ));
+        );
+        layer.blend = clip.transform.blend;
+        layer.transform = layer_transform(&motion, clip);
+        layer.mask = mask_from_effects(&clip.effects);
+        layer.chroma = chroma_from_effects(&clip.effects);
+        layer.lut = lut_from_effects(&clip.effects);
+        layers.push(layer);
     }
 
     // Transition mixing: scale opacity and set wipe/slide geometry on both
@@ -255,6 +279,20 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
             );
             let apply_geometry = |layer: &mut PreviewLayer| {
                 if resolved.kind == vicut_core::TransitionPlacementKind::Cross {
+                    // The engine applies the transition to its carrier:
+                    // only the incoming layer carries it (the outgoing
+                    // paints full underneath — attaching it to both
+                    // would gate/dip/shrink the outgoing half too).
+                    // Reveal/offset below stay role-shaped for the
+                    // stream fast-path painter, which never sees the
+                    // engine transition.
+                    if role == vicut_core::TransitionRole::Incoming {
+                        layer.transition = Some(vicut_engine_api::LayerTransition {
+                            kind: resolved.transition.kind,
+                            direction,
+                            progress,
+                        });
+                    }
                     match resolved.transition.kind {
                         vicut_core::TransitionType::Wipe
                             if role == vicut_core::TransitionRole::Incoming =>
@@ -272,7 +310,24 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 }
             };
             if let Some(layer) = layers.iter_mut().find(|layer| layer.clip_id == clip.id) {
-                layer.opacity *= mix;
+                // CrossDissolve/Fade/Zoom opacity on a Cross placement
+                // is owned by the engine transition (effective_transform
+                // on the incoming carrier, incl. Zoom's 0.2 + 0.8p fade
+                // factor); mixing here too would double-apply. FadeIn/
+                // FadeOut placements carry no engine transition, so they
+                // keep the legacy mix (as do the geometry-only kinds,
+                // Slide/Blur, whose mix is 1.0 / engine-free).
+                let engine_owns_opacity = resolved.kind
+                    == vicut_core::TransitionPlacementKind::Cross
+                    && matches!(
+                        resolved.transition.kind,
+                        vicut_core::TransitionType::CrossDissolve
+                            | vicut_core::TransitionType::Fade
+                            | vicut_core::TransitionType::Zoom
+                    );
+                if !engine_owns_opacity {
+                    layer.opacity *= mix;
+                }
                 apply_geometry(layer);
                 continue;
             }
@@ -309,6 +364,23 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 assets,
                 &mut missing_assets,
             );
+            let motion = resolve_motion(clip.start, &clip.keyframes, &clip.transform, at);
+            layer.blend = clip.transform.blend;
+            layer.transform = layer_transform(&motion, &clip);
+            layer.mask = mask_from_effects(&clip.effects);
+            layer.chroma = chroma_from_effects(&clip.effects);
+            layer.lut = lut_from_effects(&clip.effects);
+            if matches!(
+                resolved.transition.kind,
+                vicut_core::TransitionType::CrossDissolve
+                    | vicut_core::TransitionType::Fade
+                    | vicut_core::TransitionType::Zoom
+            ) {
+                // Engine owns CrossDissolve/Fade/Zoom opacity (see
+                // found-layer note above); the synthesized half paints at
+                // full clip opacity and the engine fades it by progress.
+                layer.opacity = motion.opacity * fade_factor(&clip, at);
+            }
             apply_geometry(&mut layer);
             layers.push(layer);
         }
@@ -362,6 +434,24 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         }
         if folded.temperature != 0.0 {
             grade.temperature = folded.temperature;
+        }
+        if folded.highlights != 0.0 {
+            grade.highlights = folded.highlights;
+        }
+        if folded.shadows != 0.0 {
+            grade.shadows = folded.shadows;
+        }
+        if folded.whites != 0.0 {
+            grade.whites = folded.whites;
+        }
+        if folded.blacks != 0.0 {
+            grade.blacks = folded.blacks;
+        }
+        if folded.vibrance != 0.0 {
+            grade.vibrance = folded.vibrance;
+        }
+        if folded.tint != 0.0 {
+            grade.tint = folded.tint;
         }
     }
 
@@ -428,7 +518,138 @@ fn layer_for(
         reveal: None,
         offset: [0.0, 0.0],
         grade,
+        blend: BlendMode::Normal,
+        transform: vicut_engine_api::LayerTransform::default(),
+        mask: None,
+        chroma: None,
+        lut: None,
+        transition: None,
     }
+}
+
+/// Parse `#RRGGBB` / `RRGGBB` into normalized RGB; `None` when malformed.
+fn parse_hex_rgb(text: &str) -> Option<(f32, f32, f32)> {
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if hex.len() != 6 {
+        return None;
+    }
+    let byte = |s: &str| u8::from_str_radix(s, 16).ok();
+    Some((
+        byte(&hex[0..2])? as f32 / 255.0,
+        byte(&hex[2..4])? as f32 / 255.0,
+        byte(&hex[4..6])? as f32 / 255.0,
+    ))
+}
+
+/// Engine transform for a clip: evaluated motion (position/scale/rotation/
+/// anchor) over the clip's static transform base (crop/flips, corner
+/// radius, drop shadow).
+fn layer_transform(
+    motion: &vicut_core::MotionState,
+    clip: &Clip,
+) -> vicut_engine_api::LayerTransform {
+    let base = &clip.transform;
+    let shadow = if base.shadow_opacity.is_some()
+        || base.shadow_dx.is_some()
+        || base.shadow_dy.is_some()
+        || base.shadow_blur.is_some()
+        || base.shadow_color.is_some()
+    {
+        let (r, g, b) = base
+            .shadow_color
+            .as_deref()
+            .and_then(parse_hex_rgb)
+            .unwrap_or((0.0, 0.0, 0.0));
+        Some(vicut_engine_api::DropShadow {
+            dx: base.shadow_dx.unwrap_or(0.0),
+            dy: base.shadow_dy.unwrap_or(0.0),
+            blur_px: base.shadow_blur.unwrap_or(0.0),
+            r,
+            g,
+            b,
+            opacity: base.shadow_opacity.unwrap_or(1.0),
+        })
+    } else {
+        None
+    };
+    vicut_engine_api::LayerTransform {
+        pos_x: motion.x,
+        pos_y: motion.y,
+        scale_x: motion.scale_x,
+        scale_y: motion.scale_y,
+        rotation_deg: motion.rotation,
+        anchor_x: motion.anchor_x,
+        anchor_y: motion.anchor_y,
+        crop_left: base.crop_left.unwrap_or(0.0),
+        crop_top: base.crop_top.unwrap_or(0.0),
+        crop_right: base.crop_right.unwrap_or(0.0),
+        crop_bottom: base.crop_bottom.unwrap_or(0.0),
+        flip_h: base.flip_h,
+        flip_v: base.flip_v,
+        corner_radius_px: base.corner_radius_px.unwrap_or(0.0),
+        shadow,
+    }
+}
+
+/// First masked effect as canvas-fraction mask params (the effect mask's
+/// layer-box fractions double as canvas fractions in the preview).
+fn mask_from_effects(effects: &[vicut_core::Effect]) -> Option<vicut_engine_api::MaskParams> {
+    let mask = effects.iter().find_map(|e| e.mask.as_ref())?;
+    Some(vicut_engine_api::MaskParams {
+        kind: mask.kind,
+        cx: mask.x + mask.w / 2.0,
+        cy: mask.y + mask.h / 2.0,
+        half_w: mask.w / 2.0,
+        half_h: mask.h / 2.0,
+        rotation_deg: mask.rotation,
+        feather: mask.feather,
+        invert: mask.invert,
+    })
+}
+
+/// Chroma-key params from the clip's Chroma effect (key color from its
+/// hex param, similarity from amount, smoothness from `params.smooth`;
+/// spill is the engine default 0.5 — no UI scales it yet).
+fn chroma_from_effects(
+    effects: &[vicut_core::Effect],
+) -> Option<vicut_engine_api::ChromaKeyParams> {
+    let effect = effects
+        .iter()
+        .find(|e| e.effect_type == vicut_core::EffectType::Chroma)?;
+    let (key_r, key_g, key_b) = effect
+        .params
+        .as_ref()
+        .and_then(|p| p.color.as_deref())
+        .and_then(parse_hex_rgb)
+        .unwrap_or((0.0, 1.0, 0.0));
+    Some(vicut_engine_api::ChromaKeyParams {
+        key_r,
+        key_g,
+        key_b,
+        similarity: effect.amount.clamp(0.0, 1.0),
+        smoothness: effect
+            .params
+            .as_ref()
+            .and_then(|p| p.smooth)
+            .unwrap_or(0.15)
+            .clamp(0.0, 1.0),
+        spill: 0.5,
+    })
+}
+
+/// Inline `.cube` LUT from the clip's Lut effect (name-only presets have
+/// no table and paint identity). Malformed inline data (validated at
+/// project load) simply does not paint rather than failing the frame.
+fn lut_from_effects(effects: &[vicut_core::Effect]) -> Option<Arc<vicut_engine_api::Lut3d>> {
+    let data = effects
+        .iter()
+        .find_map(|e| e.params.as_ref().and_then(|p| p.lut.as_ref()))?;
+    let lut = vicut_engine_api::Lut3d {
+        size: data.size,
+        data: data.table.clone(),
+    };
+    lut.validate().ok()?;
+    Some(Arc::new(lut))
 }
 
 #[cfg(test)]
@@ -604,16 +825,62 @@ mod tests {
         let project = two_clip_project(vicut_core::TransitionType::CrossDissolve);
         // Window is [54_000, 66_000): at the cut, progress is exactly 0.5
         // and clip a must be synthesized from its post-roll handle.
+        // Opacity mixing is engine-owned (incoming carrier), so both
+        // layers report full clip opacity here and only the incoming
+        // layer carries the engine transition.
         let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(60_000));
         assert_eq!(frame.layers.len(), 2);
+        let incoming = frame
+            .layers
+            .iter()
+            .find(|l| l.clip_id == "b")
+            .expect("incoming");
+        let outgoing = frame
+            .layers
+            .iter()
+            .find(|l| l.clip_id == "a")
+            .expect("outgoing");
+        assert!(
+            incoming.transition.is_some(),
+            "incoming carries the engine transition"
+        );
+        assert!(
+            outgoing.transition.is_none(),
+            "outgoing paints full underneath"
+        );
         for layer in &frame.layers {
             assert!(
-                (layer.opacity - 0.5).abs() < 1e-4,
-                "clip {} opacity {} should be ~0.5",
+                (layer.opacity - 1.0).abs() < f32::EPSILON,
+                "clip {} opacity {} should be 1.0 (engine owns the fade)",
                 layer.clip_id,
                 layer.opacity
             );
         }
+    }
+
+    #[test]
+    fn zoom_transition_is_engine_owned() {
+        let project = two_clip_project(vicut_core::TransitionType::Zoom);
+        let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(60_000));
+        assert_eq!(frame.layers.len(), 2);
+        for layer in &frame.layers {
+            assert!(
+                (layer.opacity - 1.0).abs() < f32::EPSILON,
+                "clip {} opacity {} should be 1.0 (engine owns the zoom fade)",
+                layer.clip_id,
+                layer.opacity
+            );
+        }
+        let incoming = frame
+            .layers
+            .iter()
+            .find(|l| l.clip_id == "b")
+            .expect("incoming");
+        assert!(incoming.transition.is_some());
+        assert_eq!(
+            incoming.transition.expect("checked above").kind,
+            vicut_core::TransitionType::Zoom
+        );
     }
 
     #[test]

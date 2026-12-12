@@ -47,6 +47,16 @@ pub struct AppSettings {
     /// On-disk budget for background proxy files in MiB.
     #[serde(default = "default_proxy_cap_mb")]
     pub proxy_disk_cap_mb: u32,
+    /// GPU compositing preference: "auto" (wgpu hardware/software
+    /// adapter) or "off" (CPU reference compositor). Adapter-init
+    /// failure falls back to the reference compositor, visibly in
+    /// Settings → Engine ("Active GPU").
+    #[serde(default = "default_gpu_accel")]
+    pub gpu_accel: String,
+    /// Live video scopes panel (histogram / waveform / vectorscope)
+    /// under the preview monitor.
+    #[serde(default)]
+    pub scopes_enabled: bool,
     /// Custom `ffmpeg.exe` path override; empty means auto-discovery.
     #[serde(default)]
     pub ffmpeg_path: String,
@@ -92,6 +102,9 @@ fn default_decode_engine() -> String {
 fn default_proxy_cap_mb() -> u32 {
     2048
 }
+fn default_gpu_accel() -> String {
+    "auto".to_string()
+}
 fn default_theme() -> String {
     "indigo-dark".to_string()
 }
@@ -111,6 +124,8 @@ impl Default for AppSettings {
             hw_accel: default_hw(),
             decode_engine: default_decode_engine(),
             proxy_disk_cap_mb: default_proxy_cap_mb(),
+            gpu_accel: default_gpu_accel(),
+            scopes_enabled: false,
             ffmpeg_path: String::new(),
             text_font_path: String::new(),
             default_export_dir: String::new(),
@@ -198,6 +213,13 @@ impl AppSettings {
         u64::from(self.proxy_disk_cap_mb) * 1024 * 1024
     }
 
+    /// True unless the user explicitly disabled GPU compositing
+    /// (Settings → GPU acceleration). Adapter failure still falls
+    /// back to the CPU reference compositor, visibly.
+    pub fn gpu_enabled(&self) -> bool {
+        self.gpu_accel != "off"
+    }
+
     /// (width, height) for the default-resolution preset.
     pub fn default_dimensions(&self) -> (u32, u32) {
         match self.default_resolution.as_str() {
@@ -239,6 +261,12 @@ mod tests {
         let mut ffmpeg = settings.clone();
         ffmpeg.decode_engine = "ffmpeg".to_string();
         assert!(!ffmpeg.native_decode_enabled());
+        assert_eq!(settings.gpu_accel, "auto");
+        assert!(settings.gpu_enabled());
+        assert!(!settings.scopes_enabled);
+        let mut cpu = settings.clone();
+        cpu.gpu_accel = "off".to_string();
+        assert!(!cpu.gpu_enabled());
     }
 
     #[test]
