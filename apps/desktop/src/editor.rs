@@ -164,7 +164,7 @@ pub struct EditorState {
     pub scopes: Option<Arc<vicut_engine_api::Scopes>>,
     /// Cached scopes-panel image + the scopes Arc it was drawn from
     /// (regenerated only when the Arc changes, never per render()).
-    pub scopes_image_cache: Option<(usize, gpui::RenderImage)>,
+    pub scopes_image_cache: Option<(usize, Arc<gpui::RenderImage>)>,
     pub export_state: Option<ExportState>,
     /// Whether the Export modal overlay is visible.
     pub show_export_modal: bool,
@@ -1090,7 +1090,7 @@ impl EditorState {
     /// one 256x192 image for the preview scopes panel. Pure CPU drawing
     /// from the compositor's bins; called only when the scopes Arc
     /// changes, never per render().
-    fn scopes_to_image(scopes: &vicut_engine_api::Scopes) -> Option<RenderImage> {
+    fn scopes_to_image(scopes: &vicut_engine_api::Scopes) -> Option<Arc<RenderImage>> {
         const W: u32 = 256;
         const H: u32 = 192;
         let mut buffer = ImageBuffer::from_pixel(W, H, image::Rgba([16, 18, 30, 255]));
@@ -1140,7 +1140,7 @@ impl EditorState {
                 plot(164 + u, 80 + (63 - v), [shade, shade, 255]);
             }
         }
-        Some(RenderImage::new(vec![ImageFrame::new(buffer)]))
+        Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])))
     }
 
     /// Fold a background-decoded thumbnail into the asset table. Display-only
@@ -3486,7 +3486,12 @@ impl EditorState {
                                 if stale {
                                     let drawn =
                                         editor.scopes.as_deref().and_then(Self::scopes_to_image);
-                                    editor.scopes_image_cache = drawn.map(|img| (key, img));
+                                    if let Some(old) = editor
+                                        .scopes_image_cache
+                                        .replace(drawn.map(|img| (key, img)))
+                                    {
+                                        editor.prev_frames_to_drop.push(old.1);
+                                    }
                                 }
                             }
                             if editor.timeline.playhead_ticks == tick || editor.playing {

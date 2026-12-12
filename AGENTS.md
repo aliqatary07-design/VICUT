@@ -72,9 +72,15 @@ the hard way — violations cost a CI round-trip each:
   `arc.as_ref()`, and `OnceLock<Result<Arc<T>, _>>` init must wrap with
   `.map(Arc::new)`; (5) `?` in `Result<_, String>` fns needs
   `.map_err(|e| e.to_string())?`; (6) keep ownership shapes identical to the
-  working precedent in the same file (`RenderImage`, not `Arc<RenderImage>`,
-  when the field/monitor precedent stores `RenderImage`). When unsure, read
-  the precedent site in the same file and copy its exact shape.
+  working precedent in the same file — verify the precedent's ACTUAL type
+  before copying (the monitor stores `Arc<RenderImage>`, not `RenderImage`);
+  (7) `RenderImage` is NOT `Clone` and `&RenderImage` does NOT impl
+  `Into<ImageSource>`: `img()` needs an owned `Arc<RenderImage>` (`.clone()`
+  on `&RenderImage` silently clones the reference → E0277 only at MSVC CI).
+  Panel-cached images are stored as `Arc<RenderImage>` exactly like
+  `preview_image`/`decoded_to_image`, and superseded arcs go to
+  `prev_frames_to_drop` for `cx.drop_image`. When unsure, read the precedent
+  site in the same file and copy its exact shape.
 
 ## Pre-Push Desktop Audit (Zero-Warning Gate) — MANDATORY
 
