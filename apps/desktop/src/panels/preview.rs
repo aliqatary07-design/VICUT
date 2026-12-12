@@ -51,12 +51,19 @@ impl Render for Preview {
                 decode_editor.update(cx, |editor, cx| editor.request_preview_decode(cx));
             });
         }
-        if let Some(previous) = state.prev_frame_to_drop.clone() {
+        if !state.prev_frames_to_drop.is_empty() {
             let drop_editor = editor.clone();
+            let queued = state.prev_frames_to_drop.clone();
+            let queued_count = queued.len();
             window.on_next_frame(move |_window, cx| {
-                cx.drop_image(previous.clone(), None);
+                for image in &queued {
+                    cx.drop_image(image.clone(), None);
+                }
                 drop_editor.update(cx, |editor, _cx| {
-                    editor.prev_frame_to_drop = None;
+                    // Drain only the snapshot we just dropped; frames
+                    // queued since this render stay for the next one.
+                    let n = queued_count.min(editor.prev_frames_to_drop.len());
+                    editor.prev_frames_to_drop.drain(..n);
                 });
             });
         }

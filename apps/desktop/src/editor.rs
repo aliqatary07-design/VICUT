@@ -60,6 +60,13 @@ const AUDIO_PREFETCH_TICKS: i64 = 2 * 120_000;
 /// Live MP4 export handle: cancellation flag, progress atomics, and the
 /// finished result, shared between the export thread, the UI poller, and
 /// the cancel action.
+/// One open sequential playback stream plus the index of the next
+/// frame to hand out (0-based from its open tick).
+struct StreamState {
+    stream: vicut_media::VideoPlaybackStream,
+    next_index: u64,
+}
+
 pub(crate) struct ExportState {
     cancel: Arc<AtomicBool>,
     processed_ticks: Arc<AtomicI64>,
@@ -88,7 +95,15 @@ pub struct EditorState {
     pub preview_canvas_size: (u32, u32),
     /// Previous preview image awaiting `drop_image` on the next frame
     /// (keeps sprite-atlas entries from leaking).
-    pub prev_frame_to_drop: Option<Arc<RenderImage>>,
+    /// Superseded preview images awaiting `drop_image` on the next
+    /// frame (keeps the GPU sprite atlas from filling during playback).
+    pub prev_frames_to_drop: Vec<Arc<RenderImage>>,
+    /// Persistent sequential playback stream (single plain layer fast
+    /// path): opened once at a playhead, frames pop from its bounded
+    /// ring buffer per tick instead of spawning ffmpeg per frame.
+    video_stream: Option<Arc<Mutex<StreamState>>>,
+    /// (asset path, open playhead tick, rev) the stream was opened for.
+    video_stream_key: Option<(PathBuf, i64, u64)>,
     pub preview_decode_pending: bool,
     /// Lazily created decode source (FFmpeg discovery happens on first use).
     preview_source: Option<Arc<Mutex<FfmpegFrameSource>>>,
@@ -289,7 +304,9 @@ impl EditorState {
             rev: 0,
             preview_image: None,
             preview_canvas_size: (0, 0),
-            prev_frame_to_drop: None,
+            prev_frames_to_drop: Vec::new(),
+            video_stream: None,
+            video_stream_key: None,
             preview_decode_pending: false,
             preview_source: None,
             preview_cache: Arc::new(Mutex::new(FrameCache::new(32))),
@@ -468,7 +485,7 @@ impl EditorState {
         self.assets = assets;
         self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
         if let Some(old) = self.preview_image.take() {
-            self.prev_frame_to_drop = Some(old.2);
+            self.prev_frames_to_drop.push(old.2);
         }
         self.preview_decode_pending = false;
         self.stop_audio_playback();
@@ -1363,6 +1380,10 @@ impl EditorState {
         // Explicit seeks always re-buffer audio from the new position.
         self.audio_chunk_start = i64::MIN;
         self.audio_chunk_end = i64::MIN;
+        // …and invalidate the sequential video stream (reopens at the
+        // new playhead on the next playback tick).
+        self.video_stream = None;
+        self.video_stream_key = None;
     }
 
     /// Jump ±1 second (transport shortcut; clamped to the timeline).
@@ -1376,6 +1397,8 @@ impl EditorState {
             .step_frames(frames, self.project.fps, duration);
         self.audio_chunk_start = i64::MIN;
         self.audio_chunk_end = i64::MIN;
+        self.video_stream = None;
+        self.video_stream_key = None;
     }
 
     pub fn seek_to_start(&mut self) {
@@ -1783,6 +1806,10 @@ impl EditorState {
         self.audio_chunk_end = i64::MIN;
         self.audio_start_pending = false;
         self.audio_prefetch_pending = false;
+        // Loop wraps and edit-stops also invalidate the video stream;
+        // dropping the last Arc kills its ffmpeg child via RAII.
+        self.video_stream = None;
+        self.video_stream_key = None;
         self.audio_engine.stop();
     }
 
@@ -1849,6 +1876,40 @@ impl EditorState {
         )
     }
 
+    /// (path, source tick) of the single ready layer eligible for the
+    /// sequential playback stream, when playing: exactly one ready layer
+    /// whose clip is plain (speed 1, no time map, no multicam/compound)
+    /// so source time advances 1:1 with the playhead and stream frame
+    /// indices map linearly to ticks. Everything else (paused scrubbing,
+    /// multi-layer, retimed) keeps single-frame decode + LRU cache.
+    fn stream_candidate(&self, frame: &PreviewFrame) -> Option<(PathBuf, i64)> {
+        if !self.playing {
+            return None;
+        }
+        let mut ready = frame
+            .layers
+            .iter()
+            .filter(|layer| layer.status == LayerStatus::Ready && layer.path.is_some());
+        let layer = ready.next()?;
+        if ready.next().is_some() {
+            return None;
+        }
+        let clip = [&self.project.tracks.main]
+            .into_iter()
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+            .flat_map(|t| t.clips.iter())
+            .find(|c| c.id == layer.clip_id)?;
+        if clip.speed != 1.0
+            || clip.time_map != vicut_core::ClipTimeMap::default()
+            || clip.multicam.is_some()
+            || clip.compound.is_some()
+        {
+            return None;
+        }
+        Some((layer.path.clone()?, layer.source_ticks))
+    }
+
     /// Coalesced background decode + composite of every ready layer at the
     /// playhead (each layer served by the shared frame cache when possible).
     /// Never decodes on the UI thread or inside `render()`; stale results
@@ -1858,6 +1919,32 @@ impl EditorState {
             return;
         };
         let frame = self.preview_frame();
+        // Sequential-stream fast path plan (see `stream_candidate`): reuse
+        // the open stream when its (path, open tick, rev) still matches,
+        // otherwise open a fresh one inside the background task below.
+        let stream_candidate = self.stream_candidate(&frame);
+        let (stream_arc, stream_frame_idx) = match &stream_candidate {
+            Some((path, _source_tick)) => {
+                let valid = matches!(&self.video_stream_key, Some((kpath, open_tick, krev))
+                    if kpath == path && *krev == rev && tick >= *open_tick)
+                    && self.video_stream.is_some();
+                if valid {
+                    let open_tick = self.video_stream_key.as_ref().expect("checked above").1;
+                    let tpf = self.project.fps.ticks_per_frame().max(1) as f64;
+                    let idx = ((tick - open_tick) as f64 / tpf).round().max(0.0) as u64;
+                    (self.video_stream.clone(), Some(idx))
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        let want_open_stream = stream_candidate.is_some() && stream_arc.is_none();
+        let stream_bins = if want_open_stream {
+            self.media_binaries().ok()
+        } else {
+            None
+        };
         // (path, source_tick, opacity, z_index) per ready layer, bottom→top.
         let layers: Vec<_> = frame
             .layers
@@ -1882,7 +1969,9 @@ impl EditorState {
         if self.preview_source.is_none() {
             match self.media_binaries() {
                 Ok(bins) => {
-                    self.preview_source = Some(Arc::new(Mutex::new(FfmpegFrameSource::new(bins))));
+                    self.preview_source = Some(Arc::new(Mutex::new(
+                        FfmpegFrameSource::new_with_hw_accel(bins, self.settings.hw_accel != "off"),
+                    )));
                 }
                 Err(err) => {
                     self.status = format!("Preview unavailable: {err}");
@@ -1896,90 +1985,157 @@ impl EditorState {
         let cache = Arc::clone(&self.preview_cache);
         self.preview_decode_pending = true;
         let max_w = self.settings.preview_max_width(self.project.width);
-        let bg: gpui::Task<Result<(vicut_media::DecodedFrame, Option<String>), String>> =
-            cx.background_executor().spawn(async move {
-                let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
-                    Vec::with_capacity(layers.len());
-                let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
-                let mut errors: Vec<String> = Vec::new();
-                for (path, source_tick, opacity, z_index) in &layers {
-                    let key = FrameKey::new(path.as_path(), *source_tick, max_w);
-                    let cached = cache
-                        .lock()
-                        .ok()
-                        .and_then(|mut guard| guard.get(&key).cloned());
-                    let decoded = match cached {
-                        Some(hit) => Some(hit),
-                        None => {
-                            let mut decoder = match source.lock() {
-                                Ok(guard) => guard,
-                                Err(_) => {
-                                    errors.push(format!("{}: decoder unavailable", path.display()));
-                                    continue;
-                                }
-                            };
-                            match FrameSource::frame_at(
-                                &mut *decoder,
-                                path,
-                                *source_tick,
-                                Some(max_w),
-                            ) {
-                                Ok(frame) => {
-                                    if let Ok(mut guard) = cache.lock() {
-                                        guard.put(key, frame.clone());
+        let fps_num = self.project.fps.numerator;
+        let fps_den = self.project.fps.denominator;
+        let stream_hw_accel = self.settings.hw_accel != "off";
+        let bg: gpui::Task<
+            Result<
+                (
+                    vicut_media::DecodedFrame,
+                    Option<String>,
+                    Option<Arc<Mutex<StreamState>>>,
+                ),
+                String,
+            >,
+        > = cx.background_executor().spawn(async move {
+            // Open the sequential stream once (handed to the
+            // foreground to store for later ticks; this tick's frame
+            // still comes from single-frame decode below).
+            let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
+            if want_open_stream && let Some(bins) = &stream_bins {
+                let (path0, source_tick0) = &layers[0];
+                if let Ok(info) = vicut_media::probe_media(bins, path0)
+                    && let Ok(stream) = vicut_media::VideoPlaybackStream::open_with_info(
+                        bins,
+                        path0,
+                        &info,
+                        *source_tick0,
+                        vicut_media::VideoStreamConfig {
+                            max_width: max_w,
+                            fps_num,
+                            fps_den,
+                            hw_accel: stream_hw_accel,
+                        },
+                    )
+                {
+                    opened_stream = Some(Arc::new(Mutex::new(StreamState {
+                        stream,
+                        next_index: 0,
+                    })));
+                }
+            }
+            let mut decoded_frames: Vec<vicut_media::DecodedFrame> =
+                Vec::with_capacity(layers.len());
+            let mut metas: Vec<(f32, i32)> = Vec::with_capacity(layers.len());
+            let mut errors: Vec<String> = Vec::new();
+            for (path, source_tick, opacity, z_index) in &layers {
+                // Sequential stream fast path (single-layer case):
+                // pop frames until the playhead's index; fall through
+                // to single-frame decode when the buffer is
+                // momentarily empty (ffmpeg still catching up).
+                let streamed = match (&stream_arc, stream_frame_idx) {
+                    (Some(state_arc), Some(target_idx)) if layers.len() == 1 => {
+                        match state_arc.lock() {
+                            Ok(mut state) => {
+                                while state.next_index < target_idx {
+                                    match state.stream.try_next_frame() {
+                                        Some(_) => state.next_index += 1,
+                                        None => break,
                                     }
-                                    Some(frame)
                                 }
-                                Err(err) => {
-                                    errors.push(format!("{}: {err}", path.display()));
+                                let frame = if state.next_index == target_idx {
+                                    state.stream.try_next_frame()
+                                } else {
                                     None
+                                };
+                                if frame.is_some() {
+                                    state.next_index += 1;
                                 }
+                                frame
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(frame) = streamed {
+                    decoded_frames.push(frame);
+                    metas.push((*opacity, *z_index));
+                    continue;
+                }
+                let key = FrameKey::new(path.as_path(), *source_tick, max_w);
+                let cached = cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.get(&key).cloned());
+                let decoded = match cached {
+                    Some(hit) => Some(hit),
+                    None => {
+                        let mut decoder = match source.lock() {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                errors.push(format!("{}: decoder unavailable", path.display()));
+                                continue;
+                            }
+                        };
+                        match FrameSource::frame_at(&mut *decoder, path, *source_tick, Some(max_w))
+                        {
+                            Ok(frame) => {
+                                if let Ok(mut guard) = cache.lock() {
+                                    guard.put(key, frame.clone());
+                                }
+                                Some(frame)
+                            }
+                            Err(err) => {
+                                errors.push(format!("{}: {err}", path.display()));
+                                None
                             }
                         }
-                    };
-                    if let Some(frame) = decoded {
-                        decoded_frames.push(frame);
-                        metas.push((*opacity, *z_index));
                     }
-                }
-                if decoded_frames.is_empty() {
-                    let reason = if errors.is_empty() {
-                        "no preview layer could be decoded".to_string()
-                    } else {
-                        errors.join("; ")
-                    };
-                    return Err(reason);
-                }
-                let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
-                    .iter()
-                    .zip(&metas)
-                    .map(|(frame, &(opacity, z_index))| vicut_media::CompositeLayer {
-                        frame,
-                        opacity,
-                        z_index,
-                    })
-                    .collect();
-                let frame =
-                    vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
-                        .map_err(|err| err.to_string())?;
-                let warning = if errors.is_empty() {
-                    None
-                } else {
-                    Some(format!(
-                        "{} layer(s) failed to decode: {}",
-                        errors.len(),
-                        errors.join("; ")
-                    ))
                 };
-                Ok((frame, warning))
-            });
+                if let Some(frame) = decoded {
+                    decoded_frames.push(frame);
+                    metas.push((*opacity, *z_index));
+                }
+            }
+            if decoded_frames.is_empty() {
+                let reason = if errors.is_empty() {
+                    "no preview layer could be decoded".to_string()
+                } else {
+                    errors.join("; ")
+                };
+                return Err(reason);
+            }
+            let composite: Vec<vicut_media::CompositeLayer<'_>> = decoded_frames
+                .iter()
+                .zip(&metas)
+                .map(|(frame, &(opacity, z_index))| vicut_media::CompositeLayer {
+                    frame,
+                    opacity,
+                    z_index,
+                })
+                .collect();
+            let frame =
+                vicut_media::composite_layers(canvas_w, canvas_h, &background_hex, &composite)
+                    .map_err(|err| err.to_string())?;
+            let warning = if errors.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{} layer(s) failed to decode: {}",
+                    errors.len(),
+                    errors.join("; ")
+                ))
+            };
+            Ok((frame, warning, opened_stream))
+        });
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = bg.await;
             weak.update(cx, |editor, cx| {
                 editor.preview_decode_pending = false;
                 if editor.rev == rev {
                     match result {
-                        Ok((decoded, warning)) => {
+                        Ok((decoded, warning, new_stream)) => {
                             if editor.timeline.playhead_ticks == tick || editor.playing {
                                 editor.preview_canvas_size = (decoded.width, decoded.height);
                                 match Self::decoded_to_image(decoded) {
@@ -1987,7 +2143,7 @@ impl EditorState {
                                         if let Some(old) =
                                             editor.preview_image.replace((tick, rev, image))
                                         {
-                                            editor.prev_frame_to_drop = Some(old.2);
+                                            editor.prev_frames_to_drop.push(old.2);
                                         }
                                         if let Some(warning) = warning {
                                             editor.status = warning;
@@ -1999,6 +2155,12 @@ impl EditorState {
                                         editor.preview_error = Some((tick, rev, message.clone()));
                                         editor.status = format!("Preview decode failed: {message}");
                                     }
+                                }
+                                if let Some(new_stream) = new_stream
+                                    && let Some((path, _src)) = &stream_candidate
+                                {
+                                    editor.video_stream = Some(new_stream);
+                                    editor.video_stream_key = Some((path.clone(), tick, rev));
                                 }
                             }
                         }

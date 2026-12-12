@@ -36,7 +36,10 @@ pub use audio::{
     mix_audio_window,
 };
 pub use composite::{CompositeLayer, composite_layers};
-pub use decode::{DecodedFrame, FfmpegFrameSource, FrameCache, FrameKey, FrameSource};
+pub use decode::{
+    DecodedFrame, FfmpegFrameSource, FrameCache, FrameKey, FrameSource, VIDEO_STREAM_BUFFER_FRAMES,
+    VideoPlaybackStream, VideoStreamConfig,
+};
 pub use error::MediaError;
 pub use export::{
     ExportAudioSegment, ExportProgress, ExportSettings, ExportSpec, ExportVideoSegment,

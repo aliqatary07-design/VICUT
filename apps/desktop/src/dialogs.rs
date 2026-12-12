@@ -280,19 +280,27 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
     // `read_with` on an `AsyncApp` returns `Result<R, anyhow::Error>`; a
     // failure here means the editor entity is gone, so surface it through
     // the same bins error the per-asset statuses already report.
-    let bins: Result<vicut_media::MediaBinaries, String> =
-        match editor.read_with(cx, |state, _cx| state.settings.ffmpeg_path.clone()) {
-            Ok(ffmpeg_path) => {
-                let override_path = if ffmpeg_path.trim().is_empty() {
-                    None
-                } else {
-                    Some(std::path::PathBuf::from(&ffmpeg_path))
-                };
+    let (bins, hw_accel): (Result<vicut_media::MediaBinaries, String>, bool) = match editor
+        .read_with(cx, |state, _cx| {
+            (
+                state.settings.ffmpeg_path.clone(),
+                state.settings.hw_accel != "off",
+            )
+        }) {
+        Ok((ffmpeg_path, hw_accel)) => {
+            let override_path = if ffmpeg_path.trim().is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(&ffmpeg_path))
+            };
+            (
                 vicut_media::MediaBinaries::discover_with_override(override_path.as_deref())
-                    .map_err(|error| error.to_string())
-            }
-            Err(error) => Err(format!("editor state unavailable: {error}")),
-        };
+                    .map_err(|error| error.to_string()),
+                hw_accel,
+            )
+        }
+        Err(error) => (Err(format!("editor state unavailable: {error}")), false),
+    };
     cx.spawn(async move |cx| {
         for asset in assets {
             let is_image = matches!(asset.kind, MediaKind::Image);
@@ -347,9 +355,10 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
                 let thumb_path = path.clone();
                 let tick = probed.as_ref().map_or(0, |info| (info.duration_ticks / 4).max(0));
                 let thumb_bins = bins.clone();
+                let thumb_hw = hw_accel;
                 let thumbnail = cx.background_executor().spawn(async move {
                     let bins = thumb_bins?;
-                    let mut source = vicut_media::FfmpegFrameSource::new(bins);
+                    let mut source = vicut_media::FfmpegFrameSource::new_with_hw_accel(bins, thumb_hw);
                     vicut_media::FrameSource::frame_at(
                         &mut source,
                         &thumb_path,

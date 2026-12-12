@@ -57,6 +57,7 @@ pub trait FrameSource {
 pub struct FfmpegFrameSource {
     binaries: MediaBinaries,
     probe_cache: HashMap<PathBuf, MediaInfo>,
+    hw_accel: bool,
 }
 
 impl FfmpegFrameSource {
@@ -64,6 +65,17 @@ impl FfmpegFrameSource {
         FfmpegFrameSource {
             binaries,
             probe_cache: HashMap::new(),
+            hw_accel: false,
+        }
+    }
+
+    /// Source honoring the Settings hw-accel preference
+    /// (`-hwaccel auto` when enabled, software decode otherwise).
+    pub fn new_with_hw_accel(binaries: MediaBinaries, hw_accel: bool) -> Self {
+        FfmpegFrameSource {
+            binaries,
+            probe_cache: HashMap::new(),
+            hw_accel,
         }
     }
 
@@ -85,7 +97,7 @@ impl FrameSource for FfmpegFrameSource {
         max_width: Option<u32>,
     ) -> Result<DecodedFrame, MediaError> {
         let info = self.info_for(path)?;
-        decode_frame_with_info(&self.binaries, path, &info, tick, max_width)
+        decode_frame_with_info(&self.binaries, path, &info, tick, max_width, self.hw_accel)
     }
 }
 
@@ -97,7 +109,7 @@ pub fn decode_frame(
     max_width: Option<u32>,
 ) -> Result<DecodedFrame, MediaError> {
     let info = probe_media(binaries, path)?;
-    decode_frame_with_info(binaries, path, &info, tick, max_width)
+    decode_frame_with_info(binaries, path, &info, tick, max_width, false)
 }
 
 fn decode_frame_with_info(
@@ -106,6 +118,7 @@ fn decode_frame_with_info(
     info: &MediaInfo,
     tick: i64,
     max_width: Option<u32>,
+    hw_accel: bool,
 ) -> Result<DecodedFrame, MediaError> {
     let tick = tick.max(0);
     let fail = |reason: String| MediaError::Decode {
@@ -125,9 +138,11 @@ fn decode_frame_with_info(
 
     let seconds = format!("{:.6}", ticks_to_seconds(tick));
     let filter = format!("scale={w}:{h},format=bgra");
-    let mut args = os_args(&[
-        "-nostdin", "-v", "error", "-threads", "2", "-ss", &seconds, "-i",
-    ]);
+    let mut args = os_args(&["-nostdin", "-v", "error", "-threads", "2"]);
+    if hw_accel {
+        args.extend(os_args(&["-hwaccel", "auto"]));
+    }
+    args.extend(os_args(&["-ss", &seconds, "-i"]));
     push_path(&mut args, path);
     args.extend(os_args(&[
         "-frames:v",
@@ -151,6 +166,227 @@ fn decode_frame_with_info(
         height: h,
         bgra: bytes,
     })
+}
+
+/// Configuration for a persistent sequential playback stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoStreamConfig {
+    /// Downscale width cap (aspect preserved, never upscales).
+    pub max_width: u32,
+    /// Project frame-rate numerator (fps filter rate).
+    pub fps_num: u32,
+    /// Project frame-rate denominator.
+    pub fps_den: u32,
+    /// `-hwaccel auto` when true, software decode when false.
+    pub hw_accel: bool,
+}
+
+/// Maximum frames buffered ahead of the playhead (ring buffer depth).
+/// 16 frames ≈ 20–30 MB at 720p preview sizes; OS pipe backpressure
+/// naturally pauses ffmpeg when the buffer is full.
+pub const VIDEO_STREAM_BUFFER_FRAMES: usize = 16;
+
+/// RAII guard: killing + reaping the ffmpeg child on drop (pause, seek,
+/// edit, app exit) so no orphan `ffmpeg.exe` processes survive.
+struct StreamChildGuard(std::process::Child);
+
+impl Drop for StreamChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Persistent sequential BGRA decoder for smooth playback: ONE ffmpeg
+/// child decodes frame-after-frame into a bounded channel from a reader
+/// thread, instead of a fresh subprocess per frame. Frames are handed
+/// out in order via [`Self::try_next_frame`]; dropping the stream kills
+/// the child and joins both threads without deadlocking.
+pub struct VideoPlaybackStream {
+    _guard: StreamChildGuard,
+    rx: Option<std::sync::mpsc::Receiver<DecodedFrame>>,
+    reader_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub width: u32,
+    pub height: u32,
+    frames_read: u64,
+}
+
+impl VideoPlaybackStream {
+    /// Open a stream decoding sequentially from `start_tick`, scaled to
+    /// `config.max_width` (even dimensions) and resampled to the project
+    /// frame rate. `info` comes from a prior probe.
+    pub fn open_with_info(
+        binaries: &MediaBinaries,
+        path: &Path,
+        info: &MediaInfo,
+        start_tick: i64,
+        config: VideoStreamConfig,
+    ) -> Result<Self, MediaError> {
+        let decode_err = |reason: String| MediaError::Decode {
+            path: path.to_path_buf(),
+            tick: start_tick,
+            reason,
+        };
+        if !info.has_video {
+            return Err(decode_err("media has no video stream".to_string()));
+        }
+        if info.width == 0 || info.height == 0 {
+            return Err(decode_err(
+                "could not determine video dimensions".to_string(),
+            ));
+        }
+        let (mut w, mut h) = scaled_dims(info.width, info.height, Some(config.max_width));
+        if w % 2 == 1 {
+            w = w.saturating_sub(1).max(2);
+        }
+        if h % 2 == 1 {
+            h = h.saturating_sub(1).max(2);
+        }
+        let frame_bytes = DecodedFrame::expected_bytes(w, h)
+            .ok_or_else(|| decode_err(format!("frame dimensions {w}x{h} overflow usize")))?;
+        let start_sec = format!("{:.6}", ticks_to_seconds(start_tick.max(0)));
+        let fps = format!("{}/{}", config.fps_num.max(1), config.fps_den.max(1));
+        let filter = format!("scale={w}:{h}:flags=fast_bilinear,fps={fps}");
+        let mut args = os_args(&["-nostdin", "-hide_banner", "-v", "error", "-threads", "2"]);
+        if config.hw_accel {
+            args.extend(os_args(&["-hwaccel", "auto"]));
+        }
+        args.extend(os_args(&["-ss", &start_sec, "-i"]));
+        push_path(&mut args, path);
+        args.extend(os_args(&[
+            "-vf", &filter, "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
+        ]));
+
+        let mut cmd = std::process::Command::new(&binaries.ffmpeg);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|source| MediaError::Spawn {
+            tool: "ffmpeg",
+            path: binaries.ffmpeg.clone(),
+            source,
+        })?;
+        let other_io = |what: &str| {
+            MediaError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("ffmpeg {what} was not piped"),
+            ))
+        };
+        let mut stdout = child.stdout.take().ok_or_else(|| other_io("stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| other_io("stderr"))?;
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<DecodedFrame>(VIDEO_STREAM_BUFFER_FRAMES);
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_finished = finished.clone();
+        let reader_thread = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = vec![0u8; frame_bytes];
+            loop {
+                match stdout.read_exact(&mut buf) {
+                    Ok(()) => {
+                        let frame = DecodedFrame {
+                            width: w,
+                            height: h,
+                            bgra: buf.clone(),
+                        };
+                        if tx.send(frame).is_err() {
+                            break; // receiver dropped (stream closed)
+                        }
+                    }
+                    Err(_) => break, // EOF or child killed
+                }
+            }
+            reader_finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    // Drained and discarded: keeps the pipe moving so
+                    // ffmpeg can never stall on a full stderr buffer.
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        Ok(VideoPlaybackStream {
+            _guard: StreamChildGuard(child),
+            rx: Some(rx),
+            reader_thread: Some(reader_thread),
+            stderr_thread: Some(stderr_thread),
+            finished,
+            width: w,
+            height: h,
+            frames_read: 0,
+        })
+    }
+
+    /// Non-blocking pop of the next sequential frame. `None` when the
+    /// ring buffer is momentarily empty (ffmpeg still catching up) or
+    /// the stream has ended — callers fall back to single-frame decode.
+    pub fn try_next_frame(&mut self) -> Option<DecodedFrame> {
+        let rx = self.rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(frame) => {
+                self.frames_read += 1;
+                Some(frame)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Blocking pop with a deadline (tests / first-frame waits).
+    pub fn next_frame_timeout(&mut self, timeout: std::time::Duration) -> Option<DecodedFrame> {
+        let rx = self.rx.as_ref()?;
+        match rx.recv_timeout(timeout) {
+            Ok(frame) => {
+                self.frames_read += 1;
+                Some(frame)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Frames handed out so far (monotonic within a stream).
+    pub fn frames_read(&self) -> u64 {
+        self.frames_read
+    }
+
+    /// True once the reader thread reached EOF (end of stream reached
+    /// or the child was stopped).
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for VideoPlaybackStream {
+    fn drop(&mut self) {
+        // Close the channel first so a reader blocked on send unblocks,
+        // then kill the child so a reader blocked on read hits EOF;
+        // both threads then exit and join without deadlocking. The
+        // guard's own Drop reaps the child (kill/wait are no-ops once
+        // it has exited).
+        self.rx.take();
+        let _ = self._guard.0.kill();
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Downscale dimensions preserving aspect ratio; never upscales.
@@ -343,5 +579,110 @@ mod tests {
         assert_eq!((small.width, small.height), (32, 24));
         assert_eq!(small.byte_len(), 32 * 24 * 4);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Integration: a persistent sequential stream decodes 60 consecutive
+    /// frames (2s of 30fps video) faster than real time, with exact frame
+    /// sizes and monotonic progression — the anti-stutter contract. The
+    /// generated clip animates (testsrc), so frames must differ over time.
+    /// Skipped when no ffmpeg is available on this machine.
+    #[test]
+    fn playback_stream_reads_60_frames_faster_than_realtime() {
+        let Some(bins) = MediaBinaries::discover().ok() else {
+            return;
+        };
+        let dir =
+            std::env::temp_dir().join(format!("vicut-media-stream-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stream.mp4");
+        let gen_status = std::process::Command::new(&bins.ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=3:rate=30:size=64x48",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3",
+                "-map",
+                "0:v",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-map",
+                "1:a",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("spawn ffmpeg fixture");
+        assert!(gen_status.success(), "stream fixture generation failed");
+        let info = probe_media(&bins, &path).expect("probe stream fixture");
+        assert!(info.has_video && info.has_audio, "{info:?}");
+
+        let config = VideoStreamConfig {
+            max_width: 64,
+            fps_num: 30,
+            fps_den: 1,
+            hw_accel: false,
+        };
+        let mut stream = VideoPlaybackStream::open_with_info(&bins, &path, &info, 0, config)
+            .expect("open playback stream");
+        assert_eq!((stream.width, stream.height), (64, 48));
+
+        let started = std::time::Instant::now();
+        let mut first: Option<Vec<u8>> = None;
+        let mut last: Option<Vec<u8>> = None;
+        for i in 0..60 {
+            let frame = stream
+                .next_frame_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|| panic!("frame {i} must arrive"));
+            assert_eq!((frame.width, frame.height), (64, 48), "frame {i} dims");
+            assert_eq!(frame.byte_len(), 64 * 48 * 4, "frame {i} exact byte size");
+            if i == 0 {
+                first = Some(frame.bgra.clone());
+            }
+            if i == 30 {
+                assert!(
+                    frame.bgra.iter().any(|b| *b != 0),
+                    "mid-stream frame must be non-blank"
+                );
+            }
+            last = Some(frame.bgra);
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(stream.frames_read(), 60);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "60 frames (2s of video) must decode faster than real time, took {elapsed:?}"
+        );
+        assert_ne!(
+            first, last,
+            "testsrc animates: frame 0 and frame 59 must differ (monotonic progression)"
+        );
+
+        // Dropping mid-stream must terminate the child + threads promptly
+        // (RAII guard + channel close + joins), never hang or orphan.
+        let dropped_at = std::time::Instant::now();
+        drop(stream);
+        assert!(
+            dropped_at.elapsed() < std::time::Duration::from_secs(2),
+            "stream drop must stop the child promptly"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
