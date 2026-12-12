@@ -262,11 +262,12 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                             if role == vicut_core::TransitionRole::Incoming =>
                         {
                             layer.reveal =
-                                Some(vicut_core::transition_wipe_rect(progress, direction));
+                                Some(vicut_core::transition_wipe_rect(progress, direction).into());
                         }
                         vicut_core::TransitionType::Slide => {
                             layer.offset =
-                                vicut_core::transition_slide_offset(progress, direction, role);
+                                vicut_core::transition_slide_offset(progress, direction, role)
+                                    .into();
                         }
                         _ => {}
                     }
