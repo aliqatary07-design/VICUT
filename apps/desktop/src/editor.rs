@@ -2003,7 +2003,7 @@ impl EditorState {
             // still comes from single-frame decode below).
             let mut opened_stream: Option<Arc<Mutex<StreamState>>> = None;
             if want_open_stream && let Some(bins) = &stream_bins {
-                let (path0, source_tick0) = &layers[0];
+                let (path0, source_tick0, _, _) = &layers[0];
                 if let Ok(info) = vicut_media::probe_media(bins, path0)
                     && let Ok(stream) = vicut_media::VideoPlaybackStream::open_with_info(
                         bins,
