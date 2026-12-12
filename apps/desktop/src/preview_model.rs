@@ -38,14 +38,8 @@ pub enum LayerStatus {
 pub struct PreviewLayer {
     pub clip_id: String,
     pub clip_name: String,
-    pub track_id: String,
     /// 0 = bottom (main); higher paints later (on top).
     pub order: usize,
-    /// Compound provenance (`None` = top-level clip).
-    pub compound_id: Option<String>,
-    pub compound_name: Option<String>,
-    /// Resolved source asset (multicam resolves through the active angle).
-    pub asset_id: Option<String>,
     pub status: LayerStatus,
     /// Source file the renderer will decode (present when ready).
     pub path: Option<std::path::PathBuf>,
@@ -54,7 +48,6 @@ pub struct PreviewLayer {
     pub opacity: f32,
     /// Source-media timestamp for this frame, in ticks.
     pub source_ticks: i64,
-    pub label: String,
 }
 
 /// One composed preview frame: layers plus live captions.
@@ -135,9 +128,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
                 layers.push(layer_for(
                     &expanded.id,
                     &expanded.name,
-                    &track.id,
                     order,
-                    Some((clip.id.clone(), clip.name.clone())),
                     expanded.asset_id.as_deref(),
                     1.0,
                     expanded.source_in.as_ticks()
@@ -187,9 +178,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
         layers.push(layer_for(
             &clip.id,
             &clip.name,
-            &track.id,
             order,
-            None,
             asset_id.as_deref(),
             opacity,
             source_ticks,
@@ -238,9 +227,7 @@ pub fn compose_preview(project: &Project, assets: &[DesktopAsset], at: MediaTime
 fn layer_for(
     clip_id: &str,
     clip_name: &str,
-    track_id: &str,
     order: usize,
-    compound: Option<(String, String)>,
     asset_id: Option<&str>,
     opacity: f32,
     source_ticks: i64,
@@ -275,16 +262,11 @@ fn layer_for(
     PreviewLayer {
         clip_id: clip_id.to_string(),
         clip_name: clip_name.to_string(),
-        track_id: track_id.to_string(),
         order,
-        compound_id: compound.as_ref().map(|(id, _)| id.clone()),
-        compound_name: compound.as_ref().map(|(_, name)| name.clone()),
-        asset_id: asset_id.map(str::to_string),
         status,
         path,
         opacity,
         source_ticks,
-        label: format!("{clip_name} @ {order}"),
     }
 }
 

@@ -153,6 +153,7 @@ impl Render for Shell {
                         self.editor.clone(),
                         |e| {
                             e.settings.snap_default = !e.settings.snap_default;
+                            e.timeline.snap = e.settings.snap_default;
                         },
                     ));
             }

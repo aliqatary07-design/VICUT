@@ -504,10 +504,12 @@ pub fn ensure_mp4_extension(path: PathBuf) -> PathBuf {
 pub fn export_mp4_dialog(editor: Entity<EditorState>, cx: &mut App) {
     let (suggested, dir) = {
         let state = editor.read(cx);
-        (
-            suggested_export_name(&state.project.name, "mp4"),
-            default_dir(state.file_path.as_deref()),
-        )
+        let dir = if state.settings.default_export_dir.trim().is_empty() {
+            default_dir(state.file_path.as_deref())
+        } else {
+            PathBuf::from(&state.settings.default_export_dir)
+        };
+        (suggested_export_name(&state.project.name, "mp4"), dir)
     };
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
     cx.spawn(async move |cx| {

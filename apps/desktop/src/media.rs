@@ -58,15 +58,6 @@ impl MediaKind {
             _ => None,
         }
     }
-
-    /// Picture lanes (`main`/`overlay`) take video + stills; audio takes audio.
-    #[must_use]
-    pub fn preferred_lane(self) -> &'static str {
-        match self {
-            Self::Video | Self::Image => "main",
-            Self::Audio => "audio",
-        }
-    }
 }
 
 /// One imported file in the session bin.

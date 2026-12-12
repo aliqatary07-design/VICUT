@@ -8,7 +8,7 @@
 //!   documents, applying the same additive migration the web uses
 //!   (missing `updatedAt`, track flags, and clip optionals gain defaults;
 //!   values are never rewritten).
-//! - [`save_json`] writes a v4 envelope with the same camelCase field
+//! - [`save_json_with_assets`] writes a v4 envelope with the same camelCase field
 //!   names, so `importProjectJSON` on the web accepts desktop output and
 //!   vice versa.
 //! - The desktop media bin persists as `desktopAssets` records beside the
@@ -38,7 +38,7 @@ use vicut_core::{
 
 use crate::media::{AssetRecord, DesktopAsset, MediaKind};
 
-/// On-disk schema written by [`save_json`].
+/// On-disk schema written by [`save_json_with_assets`].
 ///
 /// Must stay in sync with `CURRENT_PROJECT_JSON_VERSION` in
 /// `apps/web/src/lib/editor/project.ts` (see `scripts/verify-desktop26.mjs`).
@@ -65,17 +65,6 @@ pub struct DocExtras {
 }
 
 impl DocExtras {
-    /// Move the sidecar entry when a clip id changes (split second halves,
-    /// pack/expand re-parenting). Missing entries are a no-op.
-    pub fn rekey_clip(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        if let Some(extra) = self.clip_extra.remove(from) {
-            self.clip_extra.insert(to.to_string(), extra);
-        }
-    }
-
     /// Duplicate a clip's sidecar (split: both halves inherit `audioFx`).
     pub fn fork_clip(&mut self, from: &str, to: &str) {
         if from == to {
@@ -437,6 +426,7 @@ fn asset_record_to_json(record: &AssetRecord) -> Value {
 /// Unknown/extra fields from [`DocExtras`] merge back under their original
 /// keys (core-managed keys always win), so web → desktop → web round-trips
 /// are lossless. `updatedAt` is stamped fresh, like the web store.
+#[cfg(test)]
 pub fn save_json(project: &Project, extras: &DocExtras) -> String {
     save_json_with_assets(project, extras, &[])
 }

@@ -8,7 +8,7 @@
 //!   rendering never touches UI state.
 //! - Determinism: lanes carry an explicit `order`, segments sort by
 //!   `(start, track_order, clip_id)`, keyframes/captions/transitions sort by
-//!   their documented keys. [`hash_render_plan`] is the FNV-1a hex of the
+//!   their documented keys. `hash_render_plan` (test helper) is the FNV-1a hex of the
 //!   canonical JSON (same `fnv1a_........` shape as the web) for change
 //!   detection and cache keys.
 //! - [`render_plan_to_edl`] prints the `# VICUT EDL v4` handoff the web
@@ -629,6 +629,7 @@ fn render_plan_to_value(plan: &RenderPlan) -> Value {
 
 /// FNV-1a hash (hex) of the canonical plan JSON — cheap change detection.
 /// Same `fnv1a_........` shape as the web `hashRenderPlan`.
+#[cfg(test)]
 #[must_use]
 pub fn hash_render_plan(plan: &RenderPlan) -> String {
     // Canonical: re-serialize through Value so map keys sort.

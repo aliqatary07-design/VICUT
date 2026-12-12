@@ -3,7 +3,10 @@ use std::sync::OnceLock;
 #[cfg(test)]
 use std::f32::consts::PI;
 
-use gpui::{Hsla, Rems, Rgba, Window, WindowAppearance, rems};
+use gpui::{Hsla, Rems, Window, WindowAppearance, rems};
+
+#[cfg(test)]
+use gpui::Rgba;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SemanticColors {
