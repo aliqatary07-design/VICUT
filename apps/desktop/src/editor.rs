@@ -28,7 +28,7 @@ use vicut_media::{
 
 use crate::audio::DesktopAudioEngine;
 use crate::media::{self, DesktopAsset, ImportFailure, MediaKind};
-use crate::preview_model::{LayerStatus, PreviewFrame, compose_preview};
+use crate::preview_model::{LayerStatus, PreviewFrame, PreviewLayer, compose_preview};
 use crate::project_file::{self, DocExtras, LoadedProject, ProjectFileError};
 use crate::render_plan::{RenderPlan, build_render_plan, render_plan_to_edl, render_plan_to_json};
 use crate::settings::AppSettings;
@@ -164,7 +164,7 @@ pub struct EditorState {
     pub scopes: Option<Arc<vicut_engine_api::Scopes>>,
     /// Cached scopes-panel image + the scopes Arc it was drawn from
     /// (regenerated only when the Arc changes, never per render()).
-    scopes_image_cache: Option<(usize, gpui::RenderImage)>,
+    pub scopes_image_cache: Option<(usize, gpui::RenderImage)>,
     pub export_state: Option<ExportState>,
     /// Whether the Export modal overlay is visible.
     pub show_export_modal: bool,
@@ -1090,7 +1090,7 @@ impl EditorState {
     /// one 256x192 image for the preview scopes panel. Pure CPU drawing
     /// from the compositor's bins; called only when the scopes Arc
     /// changes, never per render().
-    fn scopes_to_image(scopes: &vicut_engine_api::Scopes) -> Option<Arc<RenderImage>> {
+    fn scopes_to_image(scopes: &vicut_engine_api::Scopes) -> Option<RenderImage> {
         const W: u32 = 256;
         const H: u32 = 192;
         let mut buffer = ImageBuffer::from_pixel(W, H, image::Rgba([16, 18, 30, 255]));
@@ -1140,7 +1140,7 @@ impl EditorState {
                 plot(164 + u, 80 + (63 - v), [shade, shade, 255]);
             }
         }
-        Some(Arc::new(RenderImage::new(vec![ImageFrame::new(buffer)])))
+        Some(RenderImage::new(vec![ImageFrame::new(buffer)]))
     }
 
     /// Fold a background-decoded thumbnail into the asset table. Display-only
@@ -1653,7 +1653,7 @@ impl EditorState {
                 size: data.size,
                 data: data.table.clone(),
             };
-            engine_lut.validate()?;
+            engine_lut.validate().map_err(|err| err.to_string())?;
             if data.size == 0 || data.table.len() != (data.size as usize).pow(3) * 3 {
                 return Err("LUT table length does not match its size".to_string());
             }
@@ -1671,6 +1671,7 @@ impl EditorState {
                     .retain(|effect| effect.effect_type != vicut_core::EffectType::Lut);
                 if let Some(data) = lut {
                     clip.effects.push(vicut_core::Effect {
+                        id: format!("{clip_id}-lut"),
                         effect_type: vicut_core::EffectType::Lut,
                         amount: 1.0,
                         opacity: None,
@@ -1713,6 +1714,7 @@ impl EditorState {
                 if let Some(mask) = mask {
                     if clip.effects.is_empty() {
                         clip.effects.push(vicut_core::Effect {
+                            id: format!("{clip_id}-mask-host"),
                             effect_type: vicut_core::EffectType::Exposure,
                             amount: 0.0,
                             opacity: None,
@@ -1767,6 +1769,7 @@ impl EditorState {
                     .retain(|effect| effect.effect_type != vicut_core::EffectType::Chroma);
                 if let Some((similarity, smoothness, key_hex)) = chroma {
                     clip.effects.push(vicut_core::Effect {
+                        id: format!("{clip_id}-chroma"),
                         effect_type: vicut_core::EffectType::Chroma,
                         amount: similarity,
                         opacity: None,
@@ -3380,7 +3383,9 @@ impl EditorState {
                 let at = vicut_core::MediaTime(0);
                 let gpu = gpu_cell.get_or_init(|| {
                     if gpu_enabled {
-                        vicut_gpu::WgpuCompositor::new().map_err(|err| err.to_string())
+                        vicut_gpu::WgpuCompositor::new()
+                            .map(Arc::new)
+                            .map_err(|err| err.to_string())
                     } else {
                         Err("GPU acceleration is off in Settings".to_string())
                     }
@@ -3397,7 +3402,7 @@ impl EditorState {
                     }
                     Ok(wgpu) => Ok((
                         vicut_engine_api::Compositor::composite_with_adjustment(
-                            wgpu,
+                            wgpu.as_ref(),
                             &engine_layers,
                             canvas,
                             at,

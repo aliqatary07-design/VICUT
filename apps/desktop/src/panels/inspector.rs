@@ -911,7 +911,11 @@ impl Render for Inspector {
                                                     track_id.clone(),
                                                     clip_id.clone(),
                                                     move |e, t, c| {
-                                                        e.set_clip_mask(t, c, Some(feather_down))
+                                                        e.set_clip_mask(
+                                                            t,
+                                                            c,
+                                                            Some(feather_down.clone()),
+                                                        )
                                                     },
                                                 ))
                                                 .child(insp_button(
@@ -921,7 +925,11 @@ impl Render for Inspector {
                                                     track_id.clone(),
                                                     clip_id.clone(),
                                                     move |e, t, c| {
-                                                        e.set_clip_mask(t, c, Some(feather_up))
+                                                        e.set_clip_mask(
+                                                            t,
+                                                            c,
+                                                            Some(feather_up.clone()),
+                                                        )
                                                     },
                                                 )),
                                         );
@@ -946,7 +954,11 @@ impl Render for Inspector {
                                                     track_id.clone(),
                                                     clip_id.clone(),
                                                     move |e, t, c| {
-                                                        e.set_clip_mask(t, c, Some(rotation_down))
+                                                        e.set_clip_mask(
+                                                            t,
+                                                            c,
+                                                            Some(rotation_down.clone()),
+                                                        )
                                                     },
                                                 ))
                                                 .child(insp_button(
@@ -956,7 +968,11 @@ impl Render for Inspector {
                                                     track_id.clone(),
                                                     clip_id.clone(),
                                                     move |e, t, c| {
-                                                        e.set_clip_mask(t, c, Some(rotation_up))
+                                                        e.set_clip_mask(
+                                                            t,
+                                                            c,
+                                                            Some(rotation_up.clone()),
+                                                        )
                                                     },
                                                 )),
                                         );
@@ -977,7 +993,7 @@ impl Render for Inspector {
                                                     track_id.clone(),
                                                     clip_id.clone(),
                                                     move |e, t, c| {
-                                                        let mut m = inverted;
+                                                        let mut m = inverted.clone();
                                                         m.invert = !m.invert;
                                                         e.set_clip_mask(t, c, Some(m))
                                                     },
@@ -1050,7 +1066,11 @@ impl Render for Inspector {
                                                         e.set_clip_chroma(
                                                             t,
                                                             c,
-                                                            Some((sim_down, smoothness, key_hex)),
+                                                            Some((
+                                                                sim_down,
+                                                                smoothness,
+                                                                key_hex.clone(),
+                                                            )),
                                                         )
                                                     }
                                                 },
@@ -1067,7 +1087,11 @@ impl Render for Inspector {
                                                         e.set_clip_chroma(
                                                             t,
                                                             c,
-                                                            Some((sim_up, smoothness, key_hex)),
+                                                            Some((
+                                                                sim_up,
+                                                                smoothness,
+                                                                key_hex.clone(),
+                                                            )),
                                                         )
                                                     }
                                                 },
@@ -1099,7 +1123,7 @@ impl Render for Inspector {
                                                             Some((
                                                                 similarity,
                                                                 smooth_down,
-                                                                key_hex,
+                                                                key_hex.clone(),
                                                             )),
                                                         )
                                                     }
@@ -1117,7 +1141,11 @@ impl Render for Inspector {
                                                         e.set_clip_chroma(
                                                             t,
                                                             c,
-                                                            Some((similarity, smooth_up, key_hex)),
+                                                            Some((
+                                                                similarity,
+                                                                smooth_up,
+                                                                key_hex.clone(),
+                                                            )),
                                                         )
                                                     }
                                                 },

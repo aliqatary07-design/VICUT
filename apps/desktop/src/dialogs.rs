@@ -577,8 +577,6 @@ pub fn pick_export_path(editor: Entity<EditorState>, cx: &mut App) {
     .detach();
 }
 
-/// Open the system file manager with `path` selected, off the UI thread.
-/// Failures surface in the editor status line (never silently ignored).
 /// "Load .cube…" from Inspector → Effects: native open picker; the file
 /// is read + parsed off the UI thread and lands as an undoable LUT
 /// effect on the clip. Every failure surfaces in the editor status line
@@ -629,6 +627,8 @@ pub fn pick_lut_file(editor: Entity<EditorState>, track_id: String, clip_id: Str
     .detach();
 }
 
+/// Open the system file manager with `path` selected, off the UI thread.
+/// Failures surface in the editor status line (never silently ignored).
 pub fn open_output_folder(editor: Entity<EditorState>, path: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let outcome = cx

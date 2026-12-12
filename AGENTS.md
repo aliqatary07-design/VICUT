@@ -59,6 +59,22 @@ the hard way — violations cost a CI round-trip each:
 - `Entity::update` on `&mut App` returns `()`, not `Result` — no `.ok()` there.
 - Check unfamiliar GPUI APIs in the cached registry source
   (`~/.cargo/registry/src/*/gpui-0.2.2/src`) before using them.
+- **Blind-edit failure classes (Phase 2 CI, 18 errors, `ff70985`):** the
+  desktop cannot compile locally (no MSVC/`cc`), so every name/type must be
+  verified against exact source BEFORE writing: (1) struct literals need
+  EVERY field — check the core struct def (`Effect.id: String` was missed
+  ×3; mint ids as `format!("{clip_id}-<kind>")` like `to_effects`); (2) types
+  used across desktop modules need both `use` imports (`PreviewLayer` in
+  editor.rs) and `pub` fields (`scopes_image_cache` read from panels);
+  (3) `insp_button`/GPUI callbacks are `Fn` — never move a non-`Copy` capture
+  (`EffectMask`, `String`) out of the closure body; `.clone()` inside (9×
+  E0507); (4) `Arc<T>` does not impl trait `T` — UFCS calls need
+  `arc.as_ref()`, and `OnceLock<Result<Arc<T>, _>>` init must wrap with
+  `.map(Arc::new)`; (5) `?` in `Result<_, String>` fns needs
+  `.map_err(|e| e.to_string())?`; (6) keep ownership shapes identical to the
+  working precedent in the same file (`RenderImage`, not `Arc<RenderImage>`,
+  when the field/monitor precedent stores `RenderImage`). When unsure, read
+  the precedent site in the same file and copy its exact shape.
 
 ## Pre-Push Desktop Audit (Zero-Warning Gate) — MANDATORY
 
