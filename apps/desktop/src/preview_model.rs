@@ -679,6 +679,8 @@ mod tests {
             adjustment: None,
             tracking: None,
             multicam: None,
+            link_group_id: None,
+            color_label: None,
         }
     }
 

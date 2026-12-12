@@ -73,6 +73,24 @@ pub struct AppSettings {
     /// UI scale factor (1.0 = 100%). Recorded preference.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Interface language code: "en" or "ar" (Phase 3 bilingual
+    /// workspace; Arabic mirrors the shell chrome RTL).
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    /// Shortcut preset code: "vicut" / "premiere" / "davinci" /
+    /// "capcut" (see `vicut_core::ShortcutPreset`).
+    #[serde(default = "default_shortcut_preset")]
+    pub shortcut_preset: String,
+    /// Preview safe-area (9:16) guide overlay.
+    #[serde(default)]
+    pub safe_area: bool,
+    /// Resizable split-pane sizes in px (persisted drag dividers).
+    #[serde(default = "default_browser_w")]
+    pub browser_w: f32,
+    #[serde(default = "default_inspector_w")]
+    pub inspector_w: f32,
+    #[serde(default = "default_timeline_h")]
+    pub timeline_h: f32,
 }
 
 fn default_fps() -> u32 {
@@ -111,6 +129,21 @@ fn default_theme() -> String {
 fn default_ui_scale() -> f32 {
     1.0
 }
+fn default_locale() -> String {
+    "en".to_string()
+}
+fn default_shortcut_preset() -> String {
+    "vicut".to_string()
+}
+fn default_browser_w() -> f32 {
+    280.0
+}
+fn default_inspector_w() -> f32 {
+    320.0
+}
+fn default_timeline_h() -> f32 {
+    230.0
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -131,6 +164,12 @@ impl Default for AppSettings {
             default_export_dir: String::new(),
             theme: default_theme(),
             ui_scale: default_ui_scale(),
+            locale: default_locale(),
+            shortcut_preset: default_shortcut_preset(),
+            safe_area: false,
+            browser_w: default_browser_w(),
+            inspector_w: default_inspector_w(),
+            timeline_h: default_timeline_h(),
         }
     }
 }
@@ -220,6 +259,29 @@ impl AppSettings {
         self.gpu_accel != "off"
     }
 
+    /// Interface locale ("en" default, "ar" for the Arabic RTL chrome).
+    pub fn locale(&self) -> vicut_text::Locale {
+        vicut_text::Locale::from_code(&self.locale)
+    }
+
+    /// Active shortcut preset (unknown codes fall back to Vicut).
+    pub fn shortcut_preset(&self) -> vicut_core::ShortcutPreset {
+        vicut_core::ShortcutPreset::from_code(&self.shortcut_preset)
+    }
+
+    /// Clamp a split-pane size into its drag bounds.
+    pub fn clamp_browser_w(value: f32) -> f32 {
+        value.clamp(180.0, 520.0)
+    }
+
+    pub fn clamp_inspector_w(value: f32) -> f32 {
+        value.clamp(220.0, 560.0)
+    }
+
+    pub fn clamp_timeline_h(value: f32) -> f32 {
+        value.clamp(120.0, 480.0)
+    }
+
     /// (width, height) for the default-resolution preset.
     pub fn default_dimensions(&self) -> (u32, u32) {
         match self.default_resolution.as_str() {
@@ -267,6 +329,23 @@ mod tests {
         let mut cpu = settings.clone();
         cpu.gpu_accel = "off".to_string();
         assert!(!cpu.gpu_enabled());
+        assert_eq!(settings.locale, "en");
+        assert_eq!(settings.locale(), vicut_text::Locale::En);
+        let mut arabic = settings.clone();
+        arabic.locale = "ar".to_string();
+        assert_eq!(arabic.locale(), vicut_text::Locale::Ar);
+        assert_eq!(arabic.locale().direction(), vicut_text::TextDirection::Rtl);
+        assert_eq!(settings.shortcut_preset, "vicut");
+        assert_eq!(
+            settings.shortcut_preset(),
+            vicut_core::ShortcutPreset::Vicut
+        );
+        assert!(!settings.safe_area);
+        assert_eq!(settings.browser_w, 280.0);
+        assert_eq!(settings.inspector_w, 320.0);
+        assert_eq!(settings.timeline_h, 230.0);
+        assert_eq!(AppSettings::clamp_browser_w(10.0), 180.0);
+        assert_eq!(AppSettings::clamp_timeline_h(9999.0), 480.0);
     }
 
     #[test]

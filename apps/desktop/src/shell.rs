@@ -91,12 +91,212 @@ fn step_row(
         )
 }
 
+/// Vertical split-pane divider: drag resizes the adjacent pane
+/// (`browser_w` / `inspector_w`, persisted on mouse-up).
+fn pane_divider(
+    editor: Entity<EditorState>,
+    kind: crate::editor::PaneKind,
+    id: (&'static str, usize),
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(6.0))
+        .h_full()
+        .cursor(gpui::CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            move |event: &gpui::MouseDownEvent, _window, cx| {
+                let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
+                editor.update(cx, |e, cx| {
+                    e.begin_pane_resize(kind, x, y);
+                    cx.notify();
+                });
+            },
+        )
+}
+
+/// One command-palette row action (dialogs are handled by the shell
+/// click closure, which owns the `App`); everything else is an editor
+/// method. Closes the palette either way.
+fn execute_palette_action(e: &mut EditorState, action: &str) {
+    use crate::timeline_state::TimelineTool;
+    e.show_palette = false;
+    e.palette_input_focused = false;
+    match action {
+        "play_pause" => e.toggle_play(),
+        "undo" => {
+            e.undo();
+        }
+        "redo" => {
+            e.redo();
+        }
+        "split_at_playhead" => {
+            if let Err(message) = e.split_at_playhead() {
+                e.status = message;
+            }
+        }
+        "delete_selected" => {
+            if let Err(message) = e.remove_selected() {
+                e.status = message;
+            }
+        }
+        "ripple_delete" => {
+            if let Err(message) = e.remove_selected_ripple() {
+                e.status = message;
+            }
+        }
+        "duplicate_clip" => {
+            if let Err(message) = e.duplicate_selected() {
+                e.status = message;
+            }
+        }
+        "zoom_in" => e.timeline.set_zoom(e.timeline.px_per_second * 1.25),
+        "zoom_out" => e.timeline.set_zoom(e.timeline.px_per_second / 1.25),
+        "add_marker" => e.add_marker_at_playhead(None),
+        "next_marker" => e.go_to_next_marker(),
+        "prev_marker" => e.go_to_prev_marker(),
+        "toggle_snap" => e.timeline.snap = !e.timeline.snap,
+        "tool_select" => e.timeline.tool = TimelineTool::Select,
+        "tool_razor" => e.timeline.tool = TimelineTool::Razor,
+        "tool_ripple" => e.timeline.tool = TimelineTool::Ripple,
+        "tool_roll" => e.timeline.tool = TimelineTool::Roll,
+        "tool_slip" => e.timeline.tool = TimelineTool::Slip,
+        "tool_slide" => e.timeline.tool = TimelineTool::Slide,
+        "link_selection" => {
+            if let Err(message) = e.link_selected_clips() {
+                e.status = message;
+            }
+        }
+        "unlink_selection" => {
+            if let Err(message) = e.unlink_selected_clips() {
+                e.status = message;
+            }
+        }
+        "toggle_scopes" => {
+            e.settings.scopes_enabled = !e.settings.scopes_enabled;
+            if !e.settings.save() {
+                e.status = "Settings could not be saved to disk.".to_string();
+            }
+        }
+        "toggle_safe_area" => {
+            e.settings.safe_area = !e.settings.safe_area;
+            if !e.settings.save() {
+                e.status = "Settings could not be saved to disk.".to_string();
+            }
+        }
+        "open_settings" => e.show_settings = true,
+        _ => {}
+    }
+}
+
+/// Palette registry: (localized label, shortcut badge, action id).
+/// Badges follow the active shortcut preset where one exists.
+fn palette_commands(e: &EditorState) -> Vec<(String, String, &'static str)> {
+    let preset = e.settings.shortcut_preset();
+    let badge = |action: &str| -> String {
+        vicut_core::preset_bindings(preset)
+            .into_iter()
+            .find(|b| b.action == action)
+            .map(|b| b.keys.to_string())
+            .unwrap_or_default()
+    };
+    let t = |key| e.t(key).to_string();
+    let raw: Vec<(String, &'static str)> = vec![
+        (t(vicut_text::StrKey::Play), "play_pause"),
+        (t(vicut_text::StrKey::Undo), "undo"),
+        (t(vicut_text::StrKey::Redo), "redo"),
+        (t(vicut_text::StrKey::SplitAtPlayhead), "split_at_playhead"),
+        (t(vicut_text::StrKey::DeleteSelected), "delete_selected"),
+        (t(vicut_text::StrKey::RippleDelete), "ripple_delete"),
+        (t(vicut_text::StrKey::DuplicateClip), "duplicate_clip"),
+        (t(vicut_text::StrKey::ZoomIn), "zoom_in"),
+        (t(vicut_text::StrKey::ZoomOut), "zoom_out"),
+        (t(vicut_text::StrKey::AddMarker), "add_marker"),
+        (t(vicut_text::StrKey::NextMarker), "next_marker"),
+        (t(vicut_text::StrKey::PrevMarker), "prev_marker"),
+        (t(vicut_text::StrKey::ToggleSnap), "toggle_snap"),
+        (t(vicut_text::StrKey::Save), "save_project"),
+        (t(vicut_text::StrKey::Export), "export_mp4"),
+        (t(vicut_text::StrKey::ToolSelect), "tool_select"),
+        (t(vicut_text::StrKey::ToolRazor), "tool_razor"),
+        (t(vicut_text::StrKey::ToolRipple), "tool_ripple"),
+        (t(vicut_text::StrKey::ToolRoll), "tool_roll"),
+        (t(vicut_text::StrKey::ToolSlip), "tool_slip"),
+        (t(vicut_text::StrKey::ToolSlide), "tool_slide"),
+        (t(vicut_text::StrKey::LinkClips), "link_selection"),
+        (t(vicut_text::StrKey::UnlinkClips), "unlink_selection"),
+        (t(vicut_text::StrKey::Scopes), "toggle_scopes"),
+        (t(vicut_text::StrKey::SafeArea), "toggle_safe_area"),
+        (t(vicut_text::StrKey::Settings), "open_settings"),
+    ];
+    raw.into_iter()
+        .map(|(label, action)| (label, badge(action), action))
+        .collect()
+}
+
+/// One context-menu row: runs `then`, surfaces errors, closes the menu.
+fn ctx_button(
+    id: (&'static str, usize),
+    label: String,
+    editor: Entity<EditorState>,
+    then: impl Fn(&mut EditorState) -> Result<(), String> + 'static,
+) -> Button {
+    Button::new(id, label)
+        .size(ButtonSize::Small)
+        .variant(ButtonVariant::Secondary)
+        .on_click(move |_, _, cx| {
+            editor.update(cx, |e, cx| {
+                if let Err(message) = then(e) {
+                    e.status = message;
+                }
+                e.context_menu = None;
+                cx.notify();
+            });
+        })
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
         let editor = self.editor.read(_cx);
         let status = editor.status_line();
         let settings = &editor.settings;
+        // Phase 3 global drag forwarding: scrub/gizmo/pane drags started
+        // in panels report every move/up here (registered each render —
+        // GPUI clears window listeners after the next frame). Capture
+        // phase also dismisses the context menu on outside clicks.
+        {
+            let drag_editor = self.editor.clone();
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _window, cx| {
+                let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
+                drag_editor.update(cx, |e, _cx| e.drag_mouse_move(x, y, event.modifiers.shift));
+            });
+            let up_editor = self.editor.clone();
+            window.on_mouse_event(move |_event: &gpui::MouseUpEvent, _phase, _window, cx| {
+                up_editor.update(cx, |e, cx| e.drag_mouse_up(cx));
+            });
+            let click_editor = self.editor.clone();
+            window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, _window, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && click_editor.read(cx).context_menu.is_some()
+                {
+                    let _ = event;
+                    click_editor.update(cx, |e, cx| {
+                        e.context_menu = None;
+                        cx.notify();
+                    });
+                }
+            });
+            if editor.show_palette && !editor.palette_input_focused {
+                let focus_editor = self.editor.clone();
+                window.on_next_frame(move |window, cx| {
+                    focus_editor.update(cx, |e, cx| {
+                        e.focus_palette_input(window, cx);
+                    });
+                });
+            }
+        }
         let mut dim = colors.muted_foreground;
         dim.a = 0.45;
 
@@ -371,7 +571,7 @@ impl Render for Shell {
                         .muted(),
                     );
             }
-            _ => {
+            3 => {
                 settings_body = settings_body
                     .child(step_row(
                         "Theme",
@@ -398,6 +598,63 @@ impl Render for Shell {
                                 125 => 1.5,
                                 _ => 1.0,
                             };
+                        },
+                    ));
+            }
+            _ => {
+                // Interface tab (Phase 3): language, shortcut preset,
+                // safe area, split-pane layout reset.
+                settings_body = settings_body
+                    .child(step_row(
+                        "Language",
+                        if settings.locale() == vicut_text::Locale::Ar {
+                            "العربية (RTL)".to_string()
+                        } else {
+                            "English".to_string()
+                        },
+                        ("settings-step", 13),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(&e.settings.locale, &["en", "ar"]);
+                            e.settings.locale = next;
+                        },
+                    ))
+                    .child(step_row(
+                        "Shortcut preset",
+                        settings.shortcut_preset.clone(),
+                        ("settings-step", 14),
+                        self.editor.clone(),
+                        |e| {
+                            let next = cycle_string(
+                                &e.settings.shortcut_preset,
+                                &["vicut", "premiere", "davinci", "capcut"],
+                            );
+                            e.settings.shortcut_preset = next;
+                        },
+                    ))
+                    .child(step_row(
+                        "Safe area (9:16)",
+                        if settings.safe_area { "On" } else { "Off" }.to_string(),
+                        ("settings-step", 15),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.safe_area = !e.settings.safe_area;
+                        },
+                    ))
+                    .child(step_row(
+                        "Pane layout",
+                        format!(
+                            "{}×{}×{}",
+                            settings.browser_w.round() as i64,
+                            settings.inspector_w.round() as i64,
+                            settings.timeline_h.round() as i64
+                        ),
+                        ("settings-step", 16),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.browser_w = 280.0;
+                            e.settings.inspector_w = 320.0;
+                            e.settings.timeline_h = 230.0;
                         },
                     ));
             }
@@ -429,14 +686,28 @@ impl Render for Shell {
                     .border_color(colors.border)
                     .bg(colors.card)
                     .child(Label::new("VICUT"))
-                    .child(
-                        Label::new(format!(
-                            "{}{}",
-                            editor.project.name,
-                            if editor.dirty { " ●" } else { "" }
-                        ))
-                        .muted(),
-                    )
+                    .child({
+                        let rename_editor = self.editor.clone();
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
+                                rename_editor.update(cx, |e, cx| {
+                                    e.focus_text_input(
+                                        &crate::editor::TextSubmitTarget::ProjectName,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                Label::new(format!(
+                                    "{}{}",
+                                    editor.project.name,
+                                    if editor.dirty { " ●" } else { "" }
+                                ))
+                                .muted(),
+                            )
+                    })
                     .child(div().flex_1())
                     .child(
                         Button::new("shell-undo", "Undo")
@@ -478,7 +749,7 @@ impl Render for Shell {
                             )
                     })
                     .child(
-                        Button::new("shell-settings", "Settings")
+                        Button::new("shell-settings", editor.t(vicut_text::StrKey::Settings))
                             .size(ButtonSize::XSmall)
                             .variant(ButtonVariant::Secondary)
                             .on_click(move |_, _, cx| {
@@ -562,9 +833,31 @@ impl Render for Shell {
                     .h_2_3()
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(self.browser.clone())
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(editor.settings.browser_w))
+                            .flex()
+                            .child(self.browser.clone()),
+                    )
+                    .child(pane_divider(
+                        self.editor.clone(),
+                        crate::editor::PaneKind::Browser,
+                        ("pane-divider", 0),
+                    ))
                     .child(self.preview.clone())
-                    .child(self.inspector.clone()),
+                    .child(pane_divider(
+                        self.editor.clone(),
+                        crate::editor::PaneKind::Inspector,
+                        ("pane-divider", 1),
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(editor.settings.inspector_w))
+                            .flex()
+                            .child(self.inspector.clone()),
+                    ),
             )
             .child(self.timeline.clone())
             .child(
@@ -579,6 +872,304 @@ impl Render for Shell {
                     .text_xs()
                     .child(status),
             )
+            .when(true, |this| match &editor.context_menu {
+                Some(menu) => {
+                    let mut panel = div()
+                        .absolute()
+                        .bottom(px(44.0))
+                        .right(px(12.0))
+                        .w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.card)
+                        .text_color(colors.card_foreground);
+                    let ced = self.editor.clone();
+                    match menu {
+                        crate::editor::ContextMenu::Clip { track, clip } => {
+                            let track = track.clone();
+                            let clip = clip.clone();
+                            panel = panel
+                                .child(ctx_button(
+                                    ("ctx-menu", 0),
+                                    "Delete".to_string(),
+                                    ced.clone(),
+                                    {
+                                        let track = track.clone();
+                                        let clip = clip.clone();
+                                        move |e| e.remove_clip(&track, &clip)
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 1),
+                                    "Ripple Delete".to_string(),
+                                    ced.clone(),
+                                    {
+                                        let track = track.clone();
+                                        let clip = clip.clone();
+                                        move |e| e.ripple_delete_clip(&track, &clip)
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 2),
+                                    "Duplicate".to_string(),
+                                    ced.clone(),
+                                    {
+                                        let track = track.clone();
+                                        let clip = clip.clone();
+                                        move |e| {
+                                            e.timeline.select(&clip);
+                                            let _ = track;
+                                            e.duplicate_selected().map(|_| ())
+                                        }
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 3),
+                                    "Link Selection".to_string(),
+                                    ced.clone(),
+                                    move |e| e.link_selected_clips(),
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 4),
+                                    "Unlink Selection".to_string(),
+                                    ced.clone(),
+                                    move |e| e.unlink_selected_clips(),
+                                ));
+                        }
+                        crate::editor::ContextMenu::Track { track } => {
+                            let track = track.clone();
+                            let t1 = track.clone();
+                            let t2 = track.clone();
+                            let t3 = track.clone();
+                            let t4 = track.clone();
+                            let t5 = track.clone();
+                            let t6 = track.clone();
+                            let t7 = track.clone();
+                            panel = panel
+                                .child(ctx_button(
+                                    ("ctx-menu", 0),
+                                    "Lock / Unlock".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        let locked = e
+                                            .project
+                                            .tracks
+                                            .find_track(&t1)
+                                            .is_some_and(|t| t.locked);
+                                        e.set_track_flags(&t1, None, Some(!locked), None, None)
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 1),
+                                    "Mute / Unmute".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        let muted = e
+                                            .project
+                                            .tracks
+                                            .find_track(&t2)
+                                            .is_some_and(|t| t.muted);
+                                        e.set_track_flags(&t2, Some(!muted), None, None, None)
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 2),
+                                    "Solo".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        let solo = e
+                                            .project
+                                            .tracks
+                                            .find_track(&t3)
+                                            .is_some_and(|t| t.solo);
+                                        e.set_track_flags(&t3, None, None, None, Some(!solo))
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 3),
+                                    "Hide / Show".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        let visible = e
+                                            .project
+                                            .tracks
+                                            .find_track(&t4)
+                                            .is_some_and(|t| t.visible);
+                                        e.set_track_flags(&t4, None, None, Some(!visible), None)
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 4),
+                                    "Move Up".to_string(),
+                                    ced.clone(),
+                                    move |e| e.move_track_by(&t5, -1),
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 5),
+                                    "Move Down".to_string(),
+                                    ced.clone(),
+                                    move |e| e.move_track_by(&t6, 1),
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 6),
+                                    "Remove Track".to_string(),
+                                    ced.clone(),
+                                    move |e| e.remove_track(&t7),
+                                ));
+                        }
+                        crate::editor::ContextMenu::Preview => {
+                            panel = panel
+                                .child(ctx_button(
+                                    ("ctx-menu", 0),
+                                    "Toggle Safe Area".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        e.settings.safe_area = !e.settings.safe_area;
+                                        Ok(())
+                                    },
+                                ))
+                                .child(ctx_button(
+                                    ("ctx-menu", 1),
+                                    "Toggle Scopes".to_string(),
+                                    ced.clone(),
+                                    move |e| {
+                                        e.settings.scopes_enabled = !e.settings.scopes_enabled;
+                                        Ok(())
+                                    },
+                                ));
+                        }
+                    }
+                    panel = panel.child(ctx_button(
+                        ("ctx-menu", 9),
+                        "Close".to_string(),
+                        ced.clone(),
+                        move |e| {
+                            e.context_menu = None;
+                            Ok(())
+                        },
+                    ));
+                    this.child(panel)
+                }
+                None => this,
+            })
+            .when(editor.show_palette, |this| {
+                let commands = palette_commands(editor);
+                let query = editor.palette_query(_cx);
+                let labels: Vec<&str> = commands
+                    .iter()
+                    .map(|(label, _, _)| label.as_str())
+                    .collect();
+                let ranked = vicut_core::fuzzy_filter(&query, &labels);
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(dim)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .w(px(560.0))
+                                .p_4()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(colors.border)
+                                .bg(colors.card)
+                                .text_color(colors.card_foreground)
+                                .child(
+                                    Label::new(editor.t(vicut_text::StrKey::SearchCommands))
+                                        .muted(),
+                                )
+                                .child(
+                                    div()
+                                        .on_mouse_down(gpui::MouseButton::Left, {
+                                            let focus_editor = self.editor.clone();
+                                            move |_event, window, cx| {
+                                                focus_editor.update(cx, |e, cx| {
+                                                    e.focus_palette_input(window, cx);
+                                                });
+                                            }
+                                        })
+                                        .child(editor.palette_input()),
+                                )
+                                .child(div().flex().flex_col().gap_1().children(
+                                    ranked.iter().take(12).map(|(label, _score)| {
+                                        let action = commands
+                                            .iter()
+                                            .find(|(l, _, _)| l == label)
+                                            .map(|(_, _, a)| *a)
+                                            .unwrap_or("");
+                                        let badge = commands
+                                            .iter()
+                                            .find(|(l, _, _)| l == label)
+                                            .map(|(_, b, _)| b.clone())
+                                            .unwrap_or_default();
+                                        let row_editor = self.editor.clone();
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new(
+                                                    gpui::SharedString::from(format!(
+                                                        "palette-{action}"
+                                                    )),
+                                                    label.to_string(),
+                                                )
+                                                .size(ButtonSize::Small)
+                                                .variant(ButtonVariant::Secondary)
+                                                .on_click(move |_, _, cx| match action {
+                                                    "save_project" => {
+                                                        dialogs::save_project_dialog(
+                                                            row_editor.clone(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    "export_mp4" => {
+                                                        dialogs::open_export_modal(
+                                                            row_editor.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                    _ => {
+                                                        row_editor.update(cx, |e, cx| {
+                                                            execute_palette_action(e, action);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                            .child(crate::components::Badge::new(badge).variant(
+                                                crate::components::BadgeVariant::Secondary,
+                                            ))
+                                            .into_any_element()
+                                    }),
+                                ))
+                                .child(
+                                    Label::new(if ranked.is_empty() {
+                                        editor.t(vicut_text::StrKey::NoResults)
+                                    } else {
+                                        ""
+                                    })
+                                    .muted(),
+                                ),
+                        ),
+                )
+            })
             .when(editor.show_settings, |this| {
                 this.child(
                     div()
@@ -625,10 +1216,17 @@ impl Render for Shell {
                                 )
                                 .child(
                                     div().flex().flex_none().items_center().gap_1().children(
-                                        ["General", "Performance", "Engine", "Appearance"]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(tab, label)| {
+                                        [
+                                            "General",
+                                            "Performance",
+                                            "Engine",
+                                            "Appearance",
+                                            "Interface",
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(
+                                            |(tab, label)| {
                                                 let tab_editor = self.editor.clone();
                                                 let active = editor.settings_tab == tab;
                                                 Button::new(("settings-tab", tab), label)
@@ -645,7 +1243,8 @@ impl Render for Shell {
                                                         });
                                                     })
                                                     .into_any_element()
-                                            }),
+                                            },
+                                        ),
                                     ),
                                 )
                                 .child(settings_body),

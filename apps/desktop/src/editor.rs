@@ -13,11 +13,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{AsyncApp, Context, RenderImage, WeakEntity};
+use gpui::{AsyncApp, Context, Focusable, RenderImage, WeakEntity};
 use image::{Frame as ImageFrame, ImageBuffer};
 use vicut_core::{FrameRate, MediaTime, Project, TrackKind, ValidationError};
 use vicut_media::{
@@ -27,6 +28,7 @@ use vicut_media::{
 };
 
 use crate::audio::DesktopAudioEngine;
+use crate::components::TextInput;
 use crate::media::{self, DesktopAsset, ImportFailure, MediaKind};
 use crate::preview_model::{LayerStatus, PreviewFrame, PreviewLayer, compose_preview};
 use crate::project_file::{self, DocExtras, LoadedProject, ProjectFileError};
@@ -109,6 +111,108 @@ pub(crate) struct ExportState {
     output_path: PathBuf,
 }
 
+/// Transform fields scrub-dragged in the Inspector (Phase 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransformField {
+    X,
+    Y,
+    Scale,
+    Rotation,
+    Opacity,
+}
+
+/// One numeric inspector value that can be scrub-dragged (live preview,
+/// one undo checkpoint on mouse-up), reset with a right-click, or typed
+/// exactly with a double-click.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ScrubTarget {
+    Transform {
+        track: String,
+        clip: String,
+        field: TransformField,
+    },
+    Grade {
+        track: String,
+        clip: String,
+        field: &'static str,
+    },
+    Volume {
+        track: String,
+        clip: String,
+    },
+    Speed {
+        track: String,
+        clip: String,
+    },
+    TransitionDuration {
+        track: String,
+        at_ticks: i64,
+    },
+}
+
+/// Which fixed TextInput a commit/cancel belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TextSubmitTarget {
+    ProjectName,
+    MarkerLabel(String),
+    TextClip { track: String, clip: String },
+    Palette,
+    Scrub(ScrubTarget),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GizmoMode {
+    Move,
+    Scale,
+    Rotate,
+}
+
+/// Right-click context menu target (rendered by the shell overlay).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContextMenu {
+    Clip { track: String, clip: String },
+    Track { track: String },
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneKind {
+    Browser,
+    Inspector,
+    Timeline,
+}
+
+/// One in-flight pointer drag. Moves mutate the document live inside a
+/// transaction (see `begin_drag_transaction`); mouse-up commits exactly
+/// one undo checkpoint, Escape/abort restores the pre-drag snapshot.
+enum ActiveDrag {
+    Scrub {
+        target: ScrubTarget,
+        start_x: f32,
+        start_value: f64,
+    },
+    Gizmo {
+        track: String,
+        clip: String,
+        mode: GizmoMode,
+        start_x: f32,
+        start_y: f32,
+        orig_x: f32,
+        orig_y: f32,
+        orig_scale_x: f32,
+        orig_scale_y: f32,
+        orig_uniform: f32,
+        orig_rotation: f32,
+        start_angle: f64,
+    },
+    Pane {
+        kind: PaneKind,
+        start_x: f32,
+        start_y: f32,
+        start_value: f32,
+    },
+}
+
 /// The whole editable session: document + bin + transport + history.
 pub struct EditorState {
     pub project: Project,
@@ -165,6 +269,25 @@ pub struct EditorState {
     /// Cached scopes-panel image + the scopes Arc it was drawn from
     /// (regenerated only when the Arc changes, never per render()).
     pub scopes_image_cache: Option<(usize, Arc<gpui::RenderImage>)>,
+    /// Phase 3: a TextInput owns keyboard focus; global editing
+    /// shortcuts stand down while typing.
+    pub text_input_focused: bool,
+    pub show_palette: bool,
+    pub palette_input_focused: bool,
+    pub context_menu: Option<ContextMenu>,
+    /// Marker being renamed inline in the timeline header, if any.
+    pub editing_marker: Option<String>,
+    /// Monitor window rect (x, y, w, h in px) captured by the preview
+    /// panel each frame; gizmo hit-testing converts through it.
+    pub monitor_rect: (f32, f32, f32, f32),
+    project_name_input: gpui::Entity<TextInput>,
+    marker_label_input: gpui::Entity<TextInput>,
+    text_clip_input: gpui::Entity<TextInput>,
+    palette_input: gpui::Entity<TextInput>,
+    scrub_input: gpui::Entity<TextInput>,
+    text_target: TextSubmitTarget,
+    drag_base: Option<(Project, DocExtras)>,
+    active_drag: Option<ActiveDrag>,
     pub export_state: Option<ExportState>,
     /// Whether the Export modal overlay is visible.
     pub show_export_modal: bool,
@@ -375,7 +498,7 @@ fn download_ffmpeg_windows() -> Result<(), String> {
 impl EditorState {
     /// Fresh demo document (same shape as the old shell stub, now editable).
     #[must_use]
-    pub fn with_demo() -> Self {
+    pub fn with_demo(cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
         let (width, height) = settings.default_dimensions();
         let (fps_num, fps_den) = settings.default_frame_rate();
@@ -388,16 +511,47 @@ impl EditorState {
             "main-track",
         )
         .expect("demo project constants are valid");
-        let saved_snapshot = Some((project.clone(), DocExtras::default()));
+        // Crash recovery (Phase 3): a leftover recovery journal from an
+        // unsaved session is restored as the working document.
+        let recovery_path = AppSettings::settings_path()
+            .parent()
+            .map(|parent| parent.join("recovery.json"))
+            .unwrap_or_else(|| PathBuf::from("recovery.json"));
+        let mut recovered = false;
+        let mut extras = DocExtras::default();
+        let mut assets: Vec<DesktopAsset> = Vec::new();
+        let mut project = project;
+        if let Ok(text) = std::fs::read_to_string(&recovery_path)
+            && let Ok(loaded) = project_file::load_json(&text)
+        {
+            project = loaded.project;
+            extras = loaded.extras;
+            assets = loaded.assets;
+            recovered = true;
+        }
+        let saved_snapshot = if recovered {
+            None
+        } else {
+            Some((project.clone(), DocExtras::default()))
+        };
+        let project_name_input = Self::make_text_input(cx, "Project name");
+        let marker_label_input = Self::make_text_input(cx, "Marker label");
+        let text_clip_input = Self::make_text_input(cx, "Text…");
+        let palette_input = Self::make_text_input(cx, "Search commands…");
+        let scrub_input = Self::make_text_input(cx, "0");
         Self {
             project,
-            extras: DocExtras::default(),
-            assets: Vec::new(),
+            extras,
+            assets,
             timeline: TimelineState::default(),
             playing: false,
             file_path: None,
-            dirty: false,
-            status: "Ready — open a .vicut project or import media.".to_string(),
+            dirty: recovered,
+            status: if recovered {
+                "Recovered unsaved work from a previous crash — Save to keep it.".to_string()
+            } else {
+                "Ready — open a .vicut project or import media.".to_string()
+            },
             rev: 0,
             preview_image: None,
             preview_canvas_size: (0, 0),
@@ -416,6 +570,20 @@ impl EditorState {
             gpu_engine_active: "—".to_string(),
             scopes: None,
             scopes_image_cache: None,
+            text_input_focused: false,
+            show_palette: false,
+            palette_input_focused: false,
+            context_menu: None,
+            editing_marker: None,
+            monitor_rect: (0.0, 0.0, 0.0, 0.0),
+            project_name_input,
+            marker_label_input,
+            text_clip_input,
+            palette_input,
+            scrub_input,
+            text_target: TextSubmitTarget::Palette,
+            drag_base: None,
+            active_drag: None,
             export_state: None,
             show_export_modal: false,
             export_preset: vicut_media::ExportPreset::MatchProject,
@@ -606,6 +774,7 @@ impl EditorState {
         self.future.clear();
         self.file_path = path;
         self.dirty = false;
+        self.clear_recovery_journal();
         self.status = format!("Opened {}.", self.project.name);
         Ok(())
     }
@@ -649,6 +818,7 @@ impl EditorState {
         self.file_path = Some(path.to_path_buf());
         self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
         self.dirty = false;
+        self.clear_recovery_journal();
         self.status = format!("Saved {}.", path.display());
         Ok(())
     }
@@ -982,6 +1152,11 @@ impl EditorState {
         // The decode source may hold a stale binary path after an override
         // change; recreate it lazily on the next preview request.
         self.preview_source = None;
+        // Phase 3: locale switch rebuilds native menus; shortcut preset
+        // rebinds its keys (later bindings win; stale preset keys are
+        // shadowed with NoAction inside `apply_shortcut_preset`).
+        cx.set_menus(crate::build_menus(&self.settings.locale));
+        crate::apply_shortcut_preset(cx, &self.settings.shortcut_preset);
         self.bump_rev();
         self.check_ffmpeg(cx);
     }
@@ -1007,6 +1182,1183 @@ impl EditorState {
         if let Some(manager) = &self.proxy_manager {
             manager.set_cap_bytes(self.settings.proxy_cap_bytes());
         }
+    }
+
+    // -- Phase 3: text inputs, transactions, scrub/gizmo drags --------------
+
+    /// Create one fixed TextInput whose submit/cancel handlers read the
+    /// editor's current `text_target` at commit time (inputs are
+    /// retargeted on focus, so handlers must stay dynamic).
+    fn make_text_input(
+        cx: &mut Context<Self>,
+        placeholder: &'static str,
+    ) -> gpui::Entity<TextInput> {
+        let input = cx.new(|cx| TextInput::new(cx, placeholder));
+        let submit = Rc::new(move |text: &str, app: &mut gpui::App| {
+            let text = text.to_string();
+            let editor = app.global::<crate::ActiveEditor>().0.clone();
+            editor.update(app, |e, cx| {
+                let target = e.text_target.clone();
+                e.submit_text_input(&target, &text);
+                cx.notify();
+            });
+        });
+        let cancel = Rc::new(move |app: &mut gpui::App| {
+            let editor = app.global::<crate::ActiveEditor>().0.clone();
+            editor.update(app, |e, cx| {
+                let was_palette = matches!(e.text_target, TextSubmitTarget::Palette);
+                e.text_input_focused = false;
+                e.palette_input_focused = false;
+                if was_palette {
+                    e.show_palette = false;
+                }
+                cx.notify();
+            });
+        });
+        input.update(cx, |input, _cx| input.set_handlers(submit, cancel));
+        input
+    }
+
+    /// Focus one fixed text input for `target`, synced to its current
+    /// value. Callers own a `Window` (panel mouse handlers, shell).
+    pub fn focus_text_input(
+        &mut self,
+        target: &TextSubmitTarget,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.text_target = target.clone();
+        let (input, content): (gpui::Entity<TextInput>, String) = match target {
+            TextSubmitTarget::ProjectName => {
+                (self.project_name_input.clone(), self.project.name.clone())
+            }
+            TextSubmitTarget::MarkerLabel(id) => (
+                self.marker_label_input.clone(),
+                self.project
+                    .markers
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default(),
+            ),
+            TextSubmitTarget::TextClip { track, clip } => (
+                self.text_clip_input.clone(),
+                self.clip_ref(track, clip)
+                    .and_then(|c| c.text.as_ref())
+                    .map(|t| t.text.clone())
+                    .unwrap_or_default(),
+            ),
+            TextSubmitTarget::Palette => (self.palette_input.clone(), String::new()),
+            TextSubmitTarget::Scrub(scrub) => (
+                self.scrub_input.clone(),
+                self.scrub_value(scrub)
+                    .map(|v| format!("{v:.4}"))
+                    .unwrap_or_default(),
+            ),
+        };
+        input.update(cx, |input, cx| input.set_content(&content, cx));
+        window.focus(&input.focus_handle(cx));
+        self.text_input_focused = true;
+        if matches!(target, TextSubmitTarget::Palette) {
+            self.palette_input_focused = true;
+        }
+        cx.notify();
+    }
+
+    /// Focus the command-palette search input (shell pending-focus path).
+    pub fn focus_palette_input(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.focus_text_input(&TextSubmitTarget::Palette, window, cx);
+    }
+
+    /// Palette search text (live, read from the input entity by the shell).
+    pub fn palette_query(&self, cx: &gpui::App) -> String {
+        self.palette_input.read(cx).content_str().to_string()
+    }
+
+    pub fn marker_label_input(&self) -> gpui::Entity<TextInput> {
+        self.marker_label_input.clone()
+    }
+
+    pub fn text_clip_input(&self) -> gpui::Entity<TextInput> {
+        self.text_clip_input.clone()
+    }
+
+    pub fn palette_input(&self) -> gpui::Entity<TextInput> {
+        self.palette_input.clone()
+    }
+
+    /// Apply a TextInput commit for the current target (Enter key or a
+    /// panel-side submit). Every failure surfaces in the status line.
+    pub fn submit_text_input(&mut self, target: &TextSubmitTarget, text: &str) {
+        self.text_input_focused = false;
+        match target {
+            TextSubmitTarget::ProjectName => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    self.status = "Project name cannot be empty.".to_string();
+                    return;
+                }
+                let saved_future = self.checkpoint();
+                let old_name = std::mem::replace(&mut self.project.name, name);
+                match self.project.validate() {
+                    Ok(()) => {
+                        self.dirty = true;
+                        self.status = "Project renamed.".to_string();
+                    }
+                    Err(err) => {
+                        self.project.name = old_name;
+                        self.rollback(saved_future);
+                        self.status = Self::validation_message(err);
+                    }
+                }
+            }
+            TextSubmitTarget::MarkerLabel(id) => {
+                let saved_future = self.checkpoint();
+                match self.project.rename_marker(id, text) {
+                    Ok(()) => {
+                        self.dirty = true;
+                        self.status = "Marker renamed.".to_string();
+                    }
+                    Err(err) => {
+                        self.rollback(saved_future);
+                        self.status = Self::validation_message(err);
+                    }
+                }
+                if self.editing_marker.as_deref() == Some(id.as_str()) {
+                    self.editing_marker = None;
+                }
+            }
+            TextSubmitTarget::TextClip { track, clip } => {
+                let track = track.clone();
+                let clip = clip.clone();
+                let text = text.to_string();
+                if let Err(message) =
+                    self.mutate_clip(&track, &clip, "Text updated.".to_string(), move |c| {
+                        match &mut c.text {
+                            Some(style) => {
+                                let changed = style.text != text;
+                                style.text = text.clone();
+                                changed
+                            }
+                            None => false,
+                        }
+                    })
+                {
+                    self.status = message;
+                }
+            }
+            TextSubmitTarget::Palette => {
+                self.show_palette = false;
+                self.palette_input_focused = false;
+            }
+            TextSubmitTarget::Scrub(scrub) => match text.trim().parse::<f64>() {
+                Ok(value) => {
+                    if let Err(message) = self.apply_scrub_final(scrub, value) {
+                        self.status = message;
+                    }
+                }
+                Err(_) => {
+                    self.status = format!("\"{text}\" is not a number.");
+                }
+            },
+        }
+        self.bump_rev();
+    }
+
+    /// Localized chrome string for the active settings locale.
+    #[must_use]
+    pub fn t(&self, key: vicut_text::StrKey) -> &'static str {
+        vicut_text::translate(key, self.settings.locale())
+    }
+
+    fn clip_ref<'a>(&'a self, track_id: &str, clip_id: &str) -> Option<&'a vicut_core::Clip> {
+        self.project
+            .tracks
+            .find_track(track_id)?
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+    }
+
+    fn selected_clip_refs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for track in [&self.project.tracks.main]
+            .into_iter()
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+        {
+            for clip in &track.clips {
+                if self.timeline.selection.iter().any(|s| s == &clip.id) {
+                    out.push((track.id.clone(), clip.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    // -- drag transactions (scrub / gizmo live preview, one undo) -----------
+
+    fn begin_drag_transaction(&mut self) {
+        if self.playing {
+            self.stop_audio_playback();
+        }
+        self.drag_base = Some((self.project.clone(), self.extras.clone()));
+    }
+
+    fn commit_drag_transaction(&mut self, status: &str) {
+        if let Some(base) = self.drag_base.take() {
+            self.past.push(base);
+            if self.past.len() > HISTORY_CAP {
+                self.past.remove(0);
+            }
+            self.future.clear();
+            self.refresh_dirty();
+            self.status = status.to_string();
+        }
+        self.bump_rev();
+    }
+
+    fn abort_drag_transaction(&mut self) {
+        if let Some((project, extras)) = self.drag_base.take() {
+            self.project = project;
+            self.extras = extras;
+        }
+        self.bump_rev();
+    }
+
+    /// Global mouse-move forwarding (shell registers the listener);
+    /// routes to the active scrub/gizmo/pane drag. `shift` is the
+    /// Shift modifier (free scale / 15° rotation snap).
+    pub fn drag_mouse_move(&mut self, x: f32, y: f32, shift: bool) {
+        enum Job {
+            Scrub {
+                target: ScrubTarget,
+                value: f64,
+            },
+            Gizmo {
+                track: String,
+                clip: String,
+                mode: GizmoMode,
+            },
+            Pane {
+                kind: PaneKind,
+                value: f32,
+            },
+        }
+        let job = match &self.active_drag {
+            None => return,
+            Some(ActiveDrag::Scrub {
+                target,
+                start_x,
+                start_value,
+            }) => Job::Scrub {
+                target: target.clone(),
+                value: start_value + f64::from(x - *start_x) * Self::scrub_step(target),
+            },
+            Some(ActiveDrag::Pane {
+                kind,
+                start_x,
+                start_y,
+                start_value,
+            }) => Job::Pane {
+                kind: *kind,
+                value: start_value
+                    + if *kind == PaneKind::Timeline {
+                        y - *start_y
+                    } else {
+                        x - *start_x
+                    },
+            },
+            Some(ActiveDrag::Gizmo {
+                track, clip, mode, ..
+            }) => Job::Gizmo {
+                track: track.clone(),
+                clip: clip.clone(),
+                mode: *mode,
+            },
+        };
+        match job {
+            Job::Scrub { target, value } => self.scrub_apply_live(&target, value),
+            Job::Pane { kind, value } => {
+                match kind {
+                    PaneKind::Browser => {
+                        self.settings.browser_w = AppSettings::clamp_browser_w(value);
+                    }
+                    PaneKind::Inspector => {
+                        self.settings.inspector_w = AppSettings::clamp_inspector_w(value);
+                    }
+                    PaneKind::Timeline => {
+                        self.settings.timeline_h = AppSettings::clamp_timeline_h(value);
+                    }
+                }
+                self.bump_rev();
+            }
+            Job::Gizmo { track, clip, mode } => {
+                self.gizmo_apply_live(&track, &clip, mode, x, y, shift);
+            }
+        }
+    }
+
+    /// Global mouse-up forwarding: commit the drag as one undo step
+    /// (scrub/gizmo) or persist pane sizes (settings, unjournaled).
+    pub fn drag_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.active_drag.take() else {
+            return;
+        };
+        match drag {
+            ActiveDrag::Scrub {
+                target,
+                start_value,
+            } => {
+                let now = self.scrub_value(&target).unwrap_or(start_value);
+                if (now - start_value).abs() > 1e-9 {
+                    self.commit_drag_transaction("Value updated.");
+                } else {
+                    self.abort_drag_transaction();
+                }
+            }
+            ActiveDrag::Gizmo { .. } => {
+                let changed = self
+                    .drag_base
+                    .as_ref()
+                    .is_some_and(|(project, _)| *project != self.project);
+                if changed {
+                    self.commit_drag_transaction("Transform updated.");
+                } else {
+                    self.abort_drag_transaction();
+                }
+            }
+            ActiveDrag::Pane { .. } => {
+                self.drag_base.take();
+                if !self.settings.save() {
+                    self.status = "Layout could not be saved.".to_string();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn begin_pane_resize(&mut self, kind: PaneKind, x: f32, y: f32) {
+        let start_value = match kind {
+            PaneKind::Browser => self.settings.browser_w,
+            PaneKind::Inspector => self.settings.inspector_w,
+            PaneKind::Timeline => self.settings.timeline_h,
+        };
+        self.active_drag = Some(ActiveDrag::Pane {
+            kind,
+            start_x: x,
+            start_y: y,
+            start_value,
+        });
+    }
+
+    #[must_use]
+    pub fn is_gizmo_move_dragging(&self) -> bool {
+        matches!(
+            self.active_drag,
+            Some(ActiveDrag::Gizmo {
+                mode: GizmoMode::Move,
+                ..
+            })
+        )
+    }
+
+    // -- scrub numbers --------------------------------------------------------
+
+    fn set_grade_field_value(grade: &mut vicut_core::ColorGrade, key: &str, value: f32) {
+        match key {
+            "exposure" => grade.exposure = value,
+            "brightness" => grade.brightness = value,
+            "contrast" => grade.contrast = value,
+            "saturation" => grade.saturation = value,
+            "highlights" => grade.highlights = value,
+            "shadows" => grade.shadows = value,
+            "whites" => grade.whites = value,
+            "blacks" => grade.blacks = value,
+            "vibrance" => grade.vibrance = value,
+            "tint" => grade.tint = value,
+            _ => grade.temperature = value,
+        }
+    }
+
+    fn scrub_set_on_clip(clip: &mut vicut_core::Clip, target: &ScrubTarget, value: f64) -> bool {
+        match target {
+            ScrubTarget::Transform { field, .. } => {
+                let v = value as f32;
+                let tr = &mut clip.transform;
+                match field {
+                    TransformField::X => {
+                        let changed = tr.x != Some(v);
+                        tr.x = Some(v);
+                        changed
+                    }
+                    TransformField::Y => {
+                        let changed = tr.y != Some(v);
+                        tr.y = Some(v);
+                        changed
+                    }
+                    TransformField::Scale => {
+                        let changed = tr.scale != Some(v);
+                        tr.scale = Some(v);
+                        tr.scale_x = None;
+                        tr.scale_y = None;
+                        changed
+                    }
+                    TransformField::Rotation => {
+                        let changed = tr.rotation != Some(v);
+                        tr.rotation = Some(v);
+                        changed
+                    }
+                    TransformField::Opacity => {
+                        let changed = tr.opacity != Some(v);
+                        tr.opacity = Some(v);
+                        changed
+                    }
+                }
+            }
+            ScrubTarget::Grade { field, .. } => {
+                let mut grade = vicut_core::ColorGrade::from_effects(&clip.effects);
+                Self::set_grade_field_value(&mut grade, field, value as f32);
+                let grade = grade.clamped();
+                if vicut_core::ColorGrade::from_effects(&clip.effects) == grade {
+                    return false;
+                }
+                clip.effects.retain(|effect| {
+                    !matches!(
+                        effect.effect_type,
+                        vicut_core::EffectType::Exposure
+                            | vicut_core::EffectType::Brightness
+                            | vicut_core::EffectType::Contrast
+                            | vicut_core::EffectType::Saturate
+                            | vicut_core::EffectType::Temperature
+                            | vicut_core::EffectType::Highlights
+                            | vicut_core::EffectType::Shadows
+                            | vicut_core::EffectType::Whites
+                            | vicut_core::EffectType::Blacks
+                            | vicut_core::EffectType::Vibrance
+                    ) && !(effect.effect_type == vicut_core::EffectType::Tint
+                        && effect.params.is_none())
+                });
+                clip.effects.extend(grade.to_effects(&clip.id));
+                true
+            }
+            ScrubTarget::Volume { .. } => {
+                let v = (value as f32).clamp(0.0, 2.0);
+                let changed = (clip.volume - v).abs() > f32::EPSILON;
+                clip.volume = v;
+                changed
+            }
+            ScrubTarget::Speed { .. } => {
+                let v = (value as f32).clamp(0.05, 100.0);
+                let changed = (clip.speed - v).abs() > f32::EPSILON;
+                clip.speed = v;
+                changed
+            }
+            ScrubTarget::TransitionDuration { .. } => false,
+        }
+    }
+
+    fn scrub_value(&self, target: &ScrubTarget) -> Option<f64> {
+        match target {
+            ScrubTarget::Transform { track, clip, field } => {
+                let clip = self.clip_ref(track, clip)?;
+                let tr = &clip.transform;
+                Some(match field {
+                    TransformField::X => f64::from(tr.x.unwrap_or(0.0)),
+                    TransformField::Y => f64::from(tr.y.unwrap_or(0.0)),
+                    TransformField::Scale => {
+                        f64::from(tr.scale.unwrap_or(1.0) * tr.scale_x.unwrap_or(1.0))
+                    }
+                    TransformField::Rotation => f64::from(tr.rotation.unwrap_or(0.0)),
+                    TransformField::Opacity => f64::from(tr.opacity.unwrap_or(1.0)),
+                })
+            }
+            ScrubTarget::Grade { track, clip, field } => {
+                let clip = self.clip_ref(track, clip)?;
+                let g = vicut_core::ColorGrade::from_effects(&clip.effects);
+                Some(match *field {
+                    "exposure" => f64::from(g.exposure),
+                    "brightness" => f64::from(g.brightness),
+                    "contrast" => f64::from(g.contrast),
+                    "saturation" => f64::from(g.saturation),
+                    "highlights" => f64::from(g.highlights),
+                    "shadows" => f64::from(g.shadows),
+                    "whites" => f64::from(g.whites),
+                    "blacks" => f64::from(g.blacks),
+                    "vibrance" => f64::from(g.vibrance),
+                    "tint" => f64::from(g.tint),
+                    _ => f64::from(g.temperature),
+                })
+            }
+            ScrubTarget::Volume { track, clip } => {
+                Some(f64::from(self.clip_ref(track, clip)?.volume))
+            }
+            ScrubTarget::Speed { track, clip } => {
+                Some(f64::from(self.clip_ref(track, clip)?.speed))
+            }
+            ScrubTarget::TransitionDuration { track, at_ticks } => self
+                .project
+                .transitions
+                .iter()
+                .find(|t| &t.track_id == track && t.at.as_ticks() == *at_ticks)
+                .map(|t| t.duration.as_ticks() as f64 / 120_000.0),
+        }
+    }
+
+    fn scrub_default(target: &ScrubTarget) -> f64 {
+        match target {
+            ScrubTarget::Transform { field, .. } => match field {
+                TransformField::Scale | TransformField::Opacity => 1.0,
+                _ => 0.0,
+            },
+            ScrubTarget::Grade { field, .. } => match *field {
+                "brightness" | "contrast" | "saturation" => 1.0,
+                _ => 0.0,
+            },
+            ScrubTarget::Volume { .. } | ScrubTarget::Speed { .. } => 1.0,
+            ScrubTarget::TransitionDuration { .. } => 1.0,
+        }
+    }
+
+    fn scrub_clamp(target: &ScrubTarget, value: f64) -> f64 {
+        let (min, max) = match target {
+            ScrubTarget::Transform { field, .. } => match field {
+                TransformField::X | TransformField::Y => (-4096.0, 4096.0),
+                TransformField::Scale => (0.05, 8.0),
+                TransformField::Rotation => (-1080.0, 1080.0),
+                TransformField::Opacity => (0.0, 1.0),
+            },
+            ScrubTarget::Grade { field, .. } => match *field {
+                "exposure" => (-3.0, 3.0),
+                "brightness" | "contrast" | "saturation" => (0.0, 2.0),
+                _ => (-1.0, 1.0),
+            },
+            ScrubTarget::Volume { .. } => (0.0, 2.0),
+            ScrubTarget::Speed { .. } => (0.05, 100.0),
+            ScrubTarget::TransitionDuration { .. } => (0.05, 30.0),
+        };
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            Self::scrub_default(target)
+        }
+    }
+
+    fn scrub_step(target: &ScrubTarget) -> f64 {
+        match target {
+            ScrubTarget::Transform { field, .. } => match field {
+                TransformField::X | TransformField::Y => 1.0,
+                TransformField::Scale => 0.005,
+                TransformField::Rotation => 0.5,
+                TransformField::Opacity => 0.005,
+            },
+            ScrubTarget::Grade { field, .. } => {
+                if *field == "exposure" {
+                    0.01
+                } else {
+                    0.005
+                }
+            }
+            ScrubTarget::Volume { .. } => 0.005,
+            ScrubTarget::Speed { .. } => 0.01,
+            ScrubTarget::TransitionDuration { .. } => 0.02,
+        }
+    }
+
+    fn scrub_apply_live(&mut self, target: &ScrubTarget, value: f64) {
+        let value = Self::scrub_clamp(target, value);
+        let mut trial = self.project.clone();
+        let changed = match target {
+            ScrubTarget::TransitionDuration { track, at_ticks } => match trial
+                .transitions
+                .iter_mut()
+                .find(|t| &t.track_id == track && t.at.as_ticks() == *at_ticks)
+            {
+                Some(tr) => {
+                    let duration = MediaTime::from_ticks((value * 120_000.0).round() as i64);
+                    let changed = tr.duration != duration;
+                    tr.duration = duration;
+                    changed
+                }
+                None => false,
+            },
+            ScrubTarget::Transform { track, clip, .. }
+            | ScrubTarget::Grade { track, clip, .. }
+            | ScrubTarget::Volume { track, clip }
+            | ScrubTarget::Speed { track, clip } => match trial
+                .tracks
+                .find_track_mut(track)
+                .and_then(|t| t.clips.iter_mut().find(|c| &c.id == clip))
+            {
+                Some(c) => Self::scrub_set_on_clip(c, target, value),
+                None => false,
+            },
+        };
+        if !changed {
+            return;
+        }
+        if let Err(err) = trial.validate() {
+            self.status = Self::validation_message(err);
+            return;
+        }
+        self.project = trial;
+        self.bump_rev();
+    }
+
+    /// Journaled final apply (typing commit + right-click reset): one
+    /// undo checkpoint via the normal mutate paths.
+    pub fn apply_scrub_final(&mut self, target: &ScrubTarget, value: f64) -> Result<(), String> {
+        let value = Self::scrub_clamp(target, value);
+        match target {
+            ScrubTarget::TransitionDuration { track, at_ticks } => {
+                let saved_future = self.checkpoint();
+                let found = self
+                    .project
+                    .transitions
+                    .iter_mut()
+                    .find(|t| &t.track_id == track && t.at.as_ticks() == *at_ticks);
+                let Some(tr) = found else {
+                    self.rollback(saved_future);
+                    return Err("transition not found".to_string());
+                };
+                let old_duration = tr.duration;
+                tr.duration = MediaTime::from_ticks((value * 120_000.0).round() as i64);
+                match self.project.validate() {
+                    Ok(()) => {
+                        self.dirty = true;
+                        self.status = "Transition duration updated.".to_string();
+                        self.bump_rev();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        if let Some(tr) = self
+                            .project
+                            .transitions
+                            .iter_mut()
+                            .find(|t| &t.track_id == track && t.at.as_ticks() == *at_ticks)
+                        {
+                            tr.duration = old_duration;
+                        }
+                        self.rollback(saved_future);
+                        Err(Self::validation_message(err))
+                    }
+                }
+            }
+            ScrubTarget::Transform { track, clip, .. }
+            | ScrubTarget::Grade { track, clip, .. }
+            | ScrubTarget::Volume { track, clip }
+            | ScrubTarget::Speed { track, clip } => {
+                let track = track.clone();
+                let clip = clip.clone();
+                let target = target.clone();
+                self.mutate_clip(&track, &clip, "Value updated.".to_string(), move |c| {
+                    Self::scrub_set_on_clip(c, &target, value)
+                })
+            }
+        }
+    }
+
+    pub fn begin_scrub(&mut self, target: ScrubTarget, start_x: f32) {
+        let track_id = match &target {
+            ScrubTarget::Transform { track, .. }
+            | ScrubTarget::Grade { track, .. }
+            | ScrubTarget::Volume { track }
+            | ScrubTarget::Speed { track }
+            | ScrubTarget::TransitionDuration { track, .. } => track.as_str(),
+        };
+        if let Some(track) = self.project.tracks.find_track(track_id)
+            && track.locked
+        {
+            self.status = format!("track '{}' is locked", track.name);
+            return;
+        }
+        let Some(start_value) = self.scrub_value(&target) else {
+            self.status = "clip not found for scrub".to_string();
+            return;
+        };
+        self.begin_drag_transaction();
+        self.active_drag = Some(ActiveDrag::Scrub {
+            target,
+            start_x,
+            start_value,
+        });
+    }
+
+    pub fn scrub_reset_default(&mut self, target: &ScrubTarget) {
+        let default = Self::scrub_default(target);
+        if let Err(message) = self.apply_scrub_final(target, default) {
+            self.status = message;
+        }
+    }
+
+    pub fn open_scrub_typing(
+        &mut self,
+        target: ScrubTarget,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_text_input(&TextSubmitTarget::Scrub(target), window, cx);
+    }
+
+    // -- preview gizmo --------------------------------------------------------
+
+    pub fn begin_gizmo(&mut self, mode: GizmoMode, track: String, clip: String, x: f32, y: f32) {
+        if let Some(track_ref) = self.project.tracks.find_track(&track)
+            && track_ref.locked
+        {
+            self.status = format!("track '{}' is locked", track_ref.name);
+            return;
+        }
+        let Some(c) = self.clip_ref(&track, &clip) else {
+            return;
+        };
+        let tr = &c.transform;
+        let orig_uniform = tr.scale.unwrap_or(1.0);
+        let orig_x = tr.x.unwrap_or(0.0);
+        let orig_y = tr.y.unwrap_or(0.0);
+        let orig_scale_x = orig_uniform * tr.scale_x.unwrap_or(1.0);
+        let orig_scale_y = orig_uniform * tr.scale_y.unwrap_or(1.0);
+        let orig_rotation = tr.rotation.unwrap_or(0.0);
+        self.timeline.select(&clip);
+        self.begin_drag_transaction();
+        let center_x = self.monitor_rect.0 + self.monitor_rect.2 / 2.0;
+        let center_y = self.monitor_rect.1 + self.monitor_rect.3 / 2.0;
+        let start_angle = f64::from(y - center_y).atan2(f64::from(x - center_x));
+        self.active_drag = Some(ActiveDrag::Gizmo {
+            track,
+            clip,
+            mode,
+            start_x: x,
+            start_y: y,
+            orig_x,
+            orig_y,
+            orig_scale_x,
+            orig_scale_y,
+            orig_uniform,
+            orig_rotation,
+            start_angle,
+        });
+    }
+
+    fn gizmo_apply_live(
+        &mut self,
+        track: &str,
+        clip: &str,
+        mode: GizmoMode,
+        x: f32,
+        y: f32,
+        shift: bool,
+    ) {
+        let Some(ActiveDrag::Gizmo {
+            start_x,
+            start_y,
+            orig_x,
+            orig_y,
+            orig_scale_x,
+            orig_scale_y,
+            orig_uniform,
+            orig_rotation,
+            start_angle,
+            ..
+        }) = &self.active_drag
+        else {
+            return;
+        };
+        let (
+            start_x,
+            start_y,
+            orig_x,
+            orig_y,
+            orig_scale_x,
+            orig_scale_y,
+            orig_uniform,
+            orig_rotation,
+            start_angle,
+        ) = (
+            *start_x,
+            *start_y,
+            *orig_x,
+            *orig_y,
+            *orig_scale_x,
+            *orig_scale_y,
+            *orig_uniform,
+            *orig_rotation,
+            *start_angle,
+        );
+        let canvas_w = self.project.width.max(1) as f32;
+        let canvas_h = self.project.height.max(1) as f32;
+        let scale_x_px = if self.monitor_rect.2 > 0.0 {
+            self.monitor_rect.2 / canvas_w
+        } else {
+            1.0
+        };
+        let scale_y_px = if self.monitor_rect.3 > 0.0 {
+            self.monitor_rect.3 / canvas_h
+        } else {
+            1.0
+        };
+        let mut trial = self.project.clone();
+        let Some(c) = trial
+            .tracks
+            .find_track_mut(track)
+            .and_then(|t| t.clips.iter_mut().find(|cc| cc.id == clip))
+        else {
+            return;
+        };
+        match mode {
+            GizmoMode::Move => {
+                c.transform.x = Some(orig_x + (x - start_x) / scale_x_px.max(0.01));
+                c.transform.y = Some(orig_y + (y - start_y) / scale_y_px.max(0.01));
+            }
+            GizmoMode::Scale => {
+                if shift {
+                    let fx = (1.0 + (x - start_x) / self.monitor_rect.2.max(1.0)).clamp(0.05, 8.0);
+                    let fy = (1.0 + (y - start_y) / self.monitor_rect.3.max(1.0)).clamp(0.05, 8.0);
+                    c.transform.scale_x = Some((orig_scale_x * fx / orig_uniform).clamp(0.05, 8.0));
+                    c.transform.scale_y = Some((orig_scale_y * fy / orig_uniform).clamp(0.05, 8.0));
+                } else {
+                    let f = (1.0 + ((x - start_x) + (y - start_y)) / self.monitor_rect.2.max(1.0))
+                        .clamp(0.05, 8.0);
+                    c.transform.scale_x = Some((orig_scale_x * f / orig_uniform).clamp(0.05, 8.0));
+                    c.transform.scale_y = Some((orig_scale_y * f / orig_uniform).clamp(0.05, 8.0));
+                }
+            }
+            GizmoMode::Rotate => {
+                let center_x = self.monitor_rect.0 + self.monitor_rect.2 / 2.0;
+                let center_y = self.monitor_rect.1 + self.monitor_rect.3 / 2.0;
+                let angle = f64::from(y - center_y).atan2(f64::from(x - center_x));
+                let mut rotation = f64::from(orig_rotation) + (angle - start_angle).to_degrees();
+                if shift {
+                    rotation = (rotation / 15.0).round() * 15.0;
+                }
+                c.transform.rotation = Some(rotation.clamp(-1080.0, 1080.0) as f32);
+            }
+        }
+        if let Err(err) = trial.validate() {
+            self.status = Self::validation_message(err);
+            return;
+        }
+        self.project = trial;
+        self.bump_rev();
+    }
+
+    // -- keyframes --------------------------------------------------------------
+
+    fn motion_value_at(&self, clip: &vicut_core::Clip, prop: vicut_core::AnimProp) -> f32 {
+        let m = vicut_core::resolve_motion(
+            clip.start,
+            &clip.keyframes,
+            &clip.transform,
+            MediaTime::from_ticks(self.timeline.playhead_ticks),
+        );
+        match prop {
+            vicut_core::AnimProp::Opacity => m.opacity,
+            vicut_core::AnimProp::Scale => m.scale,
+            vicut_core::AnimProp::ScaleX => m.scale_x,
+            vicut_core::AnimProp::ScaleY => m.scale_y,
+            vicut_core::AnimProp::X => m.x,
+            vicut_core::AnimProp::Y => m.y,
+            vicut_core::AnimProp::Rotation => m.rotation,
+            vicut_core::AnimProp::AnchorX => m.anchor_x,
+            vicut_core::AnimProp::AnchorY => m.anchor_y,
+        }
+    }
+
+    /// Toggle a keyframe for `prop` at the playhead (add with the
+    /// currently resolved value, or delete the existing one). One undo.
+    pub fn toggle_keyframe_at_playhead(
+        &mut self,
+        track: &str,
+        clip: &str,
+        prop: vicut_core::AnimProp,
+    ) -> Result<(), String> {
+        let (rel, _value, existing_id) = {
+            let c = self
+                .clip_ref(track, clip)
+                .ok_or_else(|| "clip not found".to_string())?;
+            let rel = (self.timeline.playhead_ticks - c.start.as_ticks())
+                .clamp(0, c.duration.as_ticks().max(0));
+            let value = self.motion_value_at(c, prop);
+            let existing = c
+                .keyframes
+                .iter()
+                .find(|k| k.prop == prop && k.time.as_ticks() == rel)
+                .map(|k| k.id.clone());
+            (rel, value, existing)
+        };
+        if let Some(id) = existing_id {
+            return self.mutate_clip(track, clip, "Keyframe deleted.".to_string(), move |c| {
+                c.delete_keyframe(&id).is_ok()
+            });
+        }
+        let value = {
+            let c = self
+                .clip_ref(track, clip)
+                .ok_or_else(|| "clip not found".to_string())?;
+            self.motion_value_at(c, prop)
+        };
+        let kf = vicut_core::Keyframe {
+            id: self.next_id("kf"),
+            prop,
+            time: MediaTime::from_ticks(rel),
+            value,
+            easing: vicut_core::Easing::Linear,
+        };
+        {
+            let c = self
+                .clip_ref(track, clip)
+                .ok_or_else(|| "clip not found".to_string())?;
+            let mut trial = c.clone();
+            trial
+                .add_keyframe(kf.clone())
+                .map_err(Self::validation_message)?;
+        }
+        self.mutate_clip(track, clip, "Keyframe added.".to_string(), move |c| {
+            c.add_keyframe(kf).is_ok()
+        })
+    }
+
+    pub fn delete_keyframe_by_id(
+        &mut self,
+        track: &str,
+        clip: &str,
+        keyframe_id: &str,
+    ) -> Result<(), String> {
+        let id = keyframe_id.to_string();
+        self.mutate_clip(track, clip, "Keyframe deleted.".to_string(), move |c| {
+            c.delete_keyframe(&id).is_ok()
+        })
+    }
+
+    fn next_easing(easing: vicut_core::Easing) -> vicut_core::Easing {
+        use vicut_core::Easing;
+        let all = [
+            Easing::Linear,
+            Easing::EaseIn,
+            Easing::EaseOut,
+            Easing::EaseInOut,
+            Easing::Step,
+            Easing::EaseInCubic,
+            Easing::EaseOutCubic,
+            Easing::EaseInOutCubic,
+            Easing::Smooth,
+            Easing::Bezier {
+                x1: 0.42,
+                y1: 0.0,
+                x2: 0.58,
+                y2: 1.0,
+            },
+        ];
+        all.iter()
+            .position(|candidate| *candidate == easing)
+            .map(|index| all[(index + 1) % all.len()])
+            .unwrap_or(Easing::Linear)
+    }
+
+    pub fn cycle_keyframe_easing(
+        &mut self,
+        track: &str,
+        clip: &str,
+        keyframe_id: &str,
+    ) -> Result<(), String> {
+        let current = self
+            .clip_ref(track, clip)
+            .and_then(|c| c.keyframes.iter().find(|k| k.id == keyframe_id))
+            .map(|k| k.easing)
+            .ok_or_else(|| "keyframe not found".to_string())?;
+        let next = Self::next_easing(current);
+        let id = keyframe_id.to_string();
+        self.mutate_clip(
+            track,
+            clip,
+            "Keyframe easing updated.".to_string(),
+            move |c| c.set_keyframe_easing(&id, next).is_ok(),
+        )
+    }
+
+    // -- link groups / trim modes / markers / tracks ---------------------------
+
+    pub fn link_selected_clips(&mut self) -> Result<(), String> {
+        let refs = self.selected_clip_refs();
+        if refs.len() < 2 {
+            return Err("select at least two clips to link".to_string());
+        }
+        let group = self.next_id("link");
+        let saved_future = self.checkpoint();
+        for (track, clip) in &refs {
+            if let Err(err) = self
+                .project
+                .set_clip_link_group(track, clip, Some(group.clone()))
+            {
+                self.rollback(saved_future);
+                return Err(Self::validation_message(err));
+            }
+        }
+        self.dirty = true;
+        self.status = format!("Linked {} clips.", refs.len());
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn unlink_selected_clips(&mut self) -> Result<(), String> {
+        let linked: Vec<(String, String)> = self
+            .selected_clip_refs()
+            .into_iter()
+            .filter(|(track, clip)| {
+                self.clip_ref(track, clip)
+                    .is_some_and(|c| c.link_group_id.is_some())
+            })
+            .collect();
+        if linked.is_empty() {
+            return Err("selection is not linked".to_string());
+        }
+        let saved_future = self.checkpoint();
+        for (track, clip) in &linked {
+            if let Err(err) = self.project.set_clip_link_group(track, clip, None) {
+                self.rollback(saved_future);
+                return Err(Self::validation_message(err));
+            }
+        }
+        self.dirty = true;
+        self.status = format!("Unlinked {} clips.", linked.len());
+        self.bump_rev();
+        Ok(())
+    }
+
+    /// Project-level op with one checkpoint (trim modes, track moves):
+    /// apply on a trial clone first so a refusal never journals.
+    fn mutate_project_op(
+        &mut self,
+        status: &str,
+        apply: impl FnOnce(&mut Project) -> Result<(), vicut_core::ValidationError>,
+    ) -> Result<(), String> {
+        let mut trial = self.project.clone();
+        apply(&mut trial).map_err(Self::validation_message)?;
+        trial.validate().map_err(Self::validation_message)?;
+        let _saved_future = self.checkpoint();
+        self.project = trial;
+        self.dirty = true;
+        self.status = status.to_string();
+        self.bump_rev();
+        Ok(())
+    }
+
+    pub fn ripple_trim_clip_start(
+        &mut self,
+        track: &str,
+        clip: &str,
+        new_start_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_project_op("Ripple trim updated.", |p| {
+            p.ripple_trim_start(track, clip, MediaTime::from_ticks(new_start_ticks))
+        })
+    }
+
+    pub fn ripple_trim_clip_end(
+        &mut self,
+        track: &str,
+        clip: &str,
+        new_end_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_project_op("Ripple trim updated.", |p| {
+            p.ripple_trim_end(track, clip, MediaTime::from_ticks(new_end_ticks))
+        })
+    }
+
+    pub fn roll_edit_at(
+        &mut self,
+        track: &str,
+        left_clip: &str,
+        boundary_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_project_op("Roll edit updated.", |p| {
+            p.roll_edit(track, left_clip, MediaTime::from_ticks(boundary_ticks))
+        })
+    }
+
+    pub fn slip_clip_by(
+        &mut self,
+        track: &str,
+        clip: &str,
+        delta_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_project_op("Slip updated.", |p| p.slip_clip(track, clip, delta_ticks))
+    }
+
+    pub fn slide_clip_by(
+        &mut self,
+        track: &str,
+        clip: &str,
+        delta_ticks: i64,
+    ) -> Result<(), String> {
+        self.mutate_project_op("Slide updated.", |p| p.slide_clip(track, clip, delta_ticks))
+    }
+
+    pub fn ripple_delete_clip(&mut self, track: &str, clip: &str) -> Result<(), String> {
+        self.mutate_project_op("Ripple deleted clip.", |p| p.ripple_delete(track, clip))
+    }
+
+    pub fn move_track_by(&mut self, track: &str, direction: i32) -> Result<(), String> {
+        self.mutate_project_op("Track moved.", |p| p.move_track(track, direction))
+    }
+
+    pub fn go_to_next_marker(&mut self) {
+        match self
+            .project
+            .next_marker(MediaTime::from_ticks(self.timeline.playhead_ticks))
+        {
+            Some(marker) => {
+                let (ticks, name) = (marker.time.as_ticks(), marker.name.clone());
+                self.seek(ticks);
+                self.status = format!("Marker: {name}");
+            }
+            None => self.status = "No later marker.".to_string(),
+        }
+    }
+
+    pub fn go_to_prev_marker(&mut self) {
+        match self
+            .project
+            .prev_marker(MediaTime::from_ticks(self.timeline.playhead_ticks))
+        {
+            Some(marker) => {
+                let (ticks, name) = (marker.time.as_ticks(), marker.name.clone());
+                self.seek(ticks);
+                self.status = format!("Marker: {name}");
+            }
+            None => self.status = "No earlier marker.".to_string(),
+        }
+    }
+
+    // -- crash-recovery journal ---------------------------------------------------
+
+    fn recovery_path(&self) -> PathBuf {
+        AppSettings::settings_path()
+            .parent()
+            .map(|parent| parent.join("recovery.json"))
+            .unwrap_or_else(|| PathBuf::from("recovery.json"))
+    }
+
+    /// Snapshot the dirty document for crash recovery (best-effort
+    /// auxiliary file; failures surface once in the status line).
+    pub fn write_recovery_journal(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let path = self.recovery_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&path, self.to_json()).is_err() {
+            self.status = "Crash-recovery journal could not be written.".to_string();
+        }
+    }
+
+    fn clear_recovery_journal(&self) {
+        // Best-effort: the journal is auxiliary; a failed delete only
+        // means a stale snapshot may be offered next launch, where the
+        // saved file (if any) still wins via explicit open.
+        let _ = std::fs::remove_file(self.recovery_path());
     }
 
     /// Queue a background proxy transcode for a freshly imported video
@@ -1064,12 +2416,19 @@ impl EditorState {
     /// Autosave when an interval is configured, the document is dirty, and
     /// a file path exists. Failures surface on the status line.
     pub fn maybe_autosave(&mut self) {
+        // Recovery journaling runs on a 60s floor even when file
+        // autosave is off, so a crash never loses more than a minute.
         let secs = self.settings.autosave_interval_secs;
-        if secs == 0 || self.last_autosave.elapsed().as_secs() < u64::from(secs) {
+        let interval = if secs == 0 { 60 } else { secs };
+        if self.last_autosave.elapsed().as_secs() < u64::from(interval) {
             return;
         }
         self.last_autosave = Instant::now();
-        if self.dirty
+        if self.dirty {
+            self.write_recovery_journal();
+        }
+        if secs != 0
+            && self.dirty
             && let Some(path) = self.file_path.clone()
         {
             if let Err(message) = self.save_file(&path) {
@@ -1241,6 +2600,8 @@ impl EditorState {
                 adjustment: None,
                 tracking: None,
                 multicam: None,
+                link_group_id: None,
+                color_label: None,
             };
             // add_clip validates (overlap can only happen on corrupt lanes).
             self.project
@@ -1911,6 +3272,8 @@ impl EditorState {
             adjustment: None,
             tracking: None,
             multicam: None,
+            link_group_id: None,
+            color_label: None,
         };
         let saved_future = self.checkpoint();
         match self.project.add_clip(clip) {

@@ -46,7 +46,7 @@ fn with_editor_enabled(cx: &mut App, f: impl FnMut(&mut EditorState)) {
     let editor = cx.global::<ActiveEditor>().0.clone();
     let modal_open = {
         let state = editor.read(cx);
-        state.show_settings || state.show_export_modal
+        state.show_settings || state.show_export_modal || state.text_input_focused
     };
     if modal_open {
         return;
@@ -75,63 +75,20 @@ fn main() {
     }
 
     Application::new().run(|cx: &mut App| {
-        let editor = cx.new(|_| EditorState::with_demo());
+        let editor = cx.new(|cx| EditorState::with_demo(cx));
         cx.set_global(ActiveEditor(editor.clone()));
 
         // Native menus: same actions as the keymap and toolbar buttons.
-        cx.set_menus(vec![
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("Open…", OpenProject),
-                    MenuItem::action("Save", SaveProject),
-                    MenuItem::action("Save As…", SaveProjectAs),
-                    MenuItem::separator(),
-                    MenuItem::action("Import Media…", ImportMedia),
-                    MenuItem::separator(),
-                    MenuItem::action("Export EDL…", ExportEdl),
-                    MenuItem::action("Export Render Plan…", ExportPlanJson),
-                    MenuItem::action("Export MP4…", ExportMp4),
-                    MenuItem::action("Cancel MP4 Export", CancelExport),
-                ],
-            },
-            Menu {
-                name: "Edit".into(),
-                items: vec![
-                    MenuItem::action("Undo", Undo),
-                    MenuItem::action("Redo", Redo),
-                    MenuItem::separator(),
-                    MenuItem::action("Split at Playhead", SplitAtPlayhead),
-                    MenuItem::action("Delete Selection", DeleteSelected),
-                    MenuItem::action("Ripple Delete", RippleDelete),
-                    MenuItem::action("Duplicate Clip", DuplicateClip),
-                ],
-            },
-            Menu {
-                name: "Transport".into(),
-                items: vec![
-                    MenuItem::action("Play/Pause", PlayPause),
-                    MenuItem::action("Stop", Stop),
-                    MenuItem::separator(),
-                    MenuItem::action("Previous Edit", PrevEdit),
-                    MenuItem::action("Next Edit", NextEdit),
-                    MenuItem::action("Go to Start", SeekStart),
-                    MenuItem::action("Go to End", SeekEnd),
-                    MenuItem::action("Add Marker", AddMarker),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Zoom In", ZoomIn),
-                    MenuItem::action("Zoom Out", ZoomOut),
-                    MenuItem::action("Toggle Snap", ToggleSnap),
-                ],
-            },
-        ]);
+        // Rebuilt on locale change from `apply_settings`.
+        let initial_locale = settings::AppSettings::load().locale;
+        cx.set_menus(build_menus(&initial_locale));
 
         // `secondary-` is cmd on macOS and ctrl on Windows/Linux
         // (GPUI keystroke parsing), so shortcuts work on every platform.
+        // Base bindings only: every key that any shortcut preset binds
+        // (play/split/tools/delete/zoom/markers/link/palette…) is added
+        // exclusively by `apply_shortcut_preset`, because GPUI fires ALL
+        // matched bindings — dual-binding a key would double-fire.
         cx.bind_keys([
             KeyBinding::new("secondary-o", OpenProject, None),
             KeyBinding::new("secondary-s", SaveProject, None),
@@ -139,38 +96,42 @@ fn main() {
             KeyBinding::new("secondary-i", ImportMedia, None),
             KeyBinding::new("secondary-e", ExportEdl, None),
             KeyBinding::new("secondary-shift-e", ExportPlanJson, None),
-            KeyBinding::new("space", PlayPause, None),
-            KeyBinding::new("secondary-z", Undo, None),
             KeyBinding::new("secondary-y", Redo, None),
-            KeyBinding::new("secondary-shift-z", Redo, None),
-            KeyBinding::new("s", SplitAtPlayhead, None),
-            KeyBinding::new("b", SplitAtPlayhead, None),
-            KeyBinding::new("secondary-b", SplitAtPlayhead, None),
             KeyBinding::new("j", SeekBackSecond, None),
             KeyBinding::new("k", PausePlayback, None),
             KeyBinding::new("l", PlayOnly, None),
-            KeyBinding::new("delete", DeleteSelected, None),
-            KeyBinding::new("backspace", DeleteSelected, None),
-            KeyBinding::new("shift-delete", RippleDelete, None),
-            KeyBinding::new("shift-backspace", RippleDelete, None),
-            KeyBinding::new("secondary-d", DuplicateClip, None),
             KeyBinding::new("up", PrevEdit, None),
             KeyBinding::new("down", NextEdit, None),
             KeyBinding::new("left", StepBack, None),
             KeyBinding::new("right", StepForward, None),
             KeyBinding::new("shift-left", SeekBackSecond, None),
             KeyBinding::new("shift-right", SeekForwardSecond, None),
-            KeyBinding::new("secondary-=", ZoomIn, None),
-            KeyBinding::new("secondary--", ZoomOut, None),
             KeyBinding::new("=", ZoomIn, None),
             KeyBinding::new("shift-=", ZoomIn, None),
             KeyBinding::new("+", ZoomIn, None),
             KeyBinding::new("-", ZoomOut, None),
             KeyBinding::new("home", SeekStart, None),
             KeyBinding::new("end", SeekEnd, None),
-            KeyBinding::new("m", AddMarker, None),
-            KeyBinding::new("n", ToggleSnap, None),
         ]);
+        // TextInput editing keys, scoped to the TextInput key context.
+        cx.bind_keys([
+            KeyBinding::new("backspace", TextBackspace, Some("TextInput")),
+            KeyBinding::new("delete", TextDelete, Some("TextInput")),
+            KeyBinding::new("left", TextLeft, Some("TextInput")),
+            KeyBinding::new("right", TextRight, Some("TextInput")),
+            KeyBinding::new("shift-left", TextSelectLeft, Some("TextInput")),
+            KeyBinding::new("shift-right", TextSelectRight, Some("TextInput")),
+            KeyBinding::new("secondary-a", TextSelectAll, Some("TextInput")),
+            KeyBinding::new("secondary-v", TextPaste, Some("TextInput")),
+            KeyBinding::new("secondary-c", TextCopy, Some("TextInput")),
+            KeyBinding::new("secondary-x", TextCut, Some("TextInput")),
+            KeyBinding::new("home", TextHome, Some("TextInput")),
+            KeyBinding::new("end", TextEnd, Some("TextInput")),
+            KeyBinding::new("enter", TextCommit, Some("TextInput")),
+            KeyBinding::new("escape", TextCancel, Some("TextInput")),
+        ]);
+        let initial_preset = settings::AppSettings::load().shortcut_preset;
+        apply_shortcut_preset(cx, &initial_preset);
 
         register_action_handlers(cx);
 
@@ -231,6 +192,124 @@ fn main() {
 
         let _ = window_handle;
     });
+}
+
+/// Native menus for a locale code ("en"/"ar"; unknown falls back to
+/// English). Rebuilt live from `apply_settings` on language switch.
+/// Labels without a StrKey yet stay literal English (documented
+/// partial coverage; the palette/inspector/settings chrome is full).
+pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
+    use vicut_text::StrKey;
+    let loc = vicut_text::Locale::from_code(locale);
+    let t = |key: StrKey| vicut_text::translate(key, loc);
+    vec![
+        Menu {
+            name: t(StrKey::File).into(),
+            items: vec![
+                MenuItem::action(t(StrKey::OpenProject), OpenProject),
+                MenuItem::action(t(StrKey::Save), SaveProject),
+                MenuItem::action(t(StrKey::SaveAs), SaveProjectAs),
+                MenuItem::separator(),
+                MenuItem::action(t(StrKey::ImportMedia), ImportMedia),
+                MenuItem::separator(),
+                MenuItem::action("Export EDL…", ExportEdl),
+                MenuItem::action("Export Render Plan…", ExportPlanJson),
+                MenuItem::action("Export MP4…", ExportMp4),
+                MenuItem::action("Cancel MP4 Export", CancelExport),
+            ],
+        },
+        Menu {
+            name: t(StrKey::Edit).into(),
+            items: vec![
+                MenuItem::action(t(StrKey::Undo), Undo),
+                MenuItem::action(t(StrKey::Redo), Redo),
+                MenuItem::separator(),
+                MenuItem::action(t(StrKey::SplitAtPlayhead), SplitAtPlayhead),
+                MenuItem::action(t(StrKey::DeleteSelected), DeleteSelected),
+                MenuItem::action(t(StrKey::RippleDelete), RippleDelete),
+                MenuItem::action(t(StrKey::DuplicateClip), DuplicateClip),
+            ],
+        },
+        Menu {
+            name: "Transport".into(),
+            items: vec![
+                MenuItem::action(t(StrKey::Play), PlayPause),
+                MenuItem::action("Pause", PausePlayback),
+                MenuItem::action("Stop", Stop),
+                MenuItem::separator(),
+                MenuItem::action("Previous Edit", PrevEdit),
+                MenuItem::action("Next Edit", NextEdit),
+                MenuItem::action("Go to Start", SeekStart),
+                MenuItem::action("Go to End", SeekEnd),
+                MenuItem::action(t(StrKey::AddMarker), AddMarker),
+                MenuItem::action(t(StrKey::NextMarker), NextMarker),
+                MenuItem::action(t(StrKey::PrevMarker), PrevMarker),
+            ],
+        },
+        Menu {
+            name: t(StrKey::View).into(),
+            items: vec![
+                MenuItem::action(t(StrKey::ZoomIn), ZoomIn),
+                MenuItem::action(t(StrKey::ZoomOut), ZoomOut),
+                MenuItem::action(t(StrKey::ToggleSnap), ToggleSnap),
+                MenuItem::separator(),
+                MenuItem::action(t(StrKey::ToggleCommandPalette), ToggleCommandPalette),
+            ],
+        },
+    ]
+}
+
+/// (Re)bind every key from the active shortcut preset. GPUI fires ALL
+/// matched bindings, so preset-variable keys live only here; switching
+/// presets shadows the old preset's now-unused keys with `NoAction`
+/// (later bindings win; NoAction breaks the match chain).
+pub(crate) fn apply_shortcut_preset(cx: &mut App, code: &str) {
+    use std::collections::HashSet;
+    let preset = vicut_core::ShortcutPreset::from_code(code);
+    let rows = vicut_core::preset_bindings(preset);
+    let new_keys: HashSet<&'static str> = rows.iter().map(|b| b.keys).collect();
+    let mut shadow: Vec<KeyBinding> = Vec::new();
+    for other in vicut_core::ShortcutPreset::ALL {
+        if other == preset {
+            continue;
+        }
+        for binding in vicut_core::preset_bindings(other) {
+            if !new_keys.contains(binding.keys) {
+                shadow.push(KeyBinding::new(binding.keys, gpui::NoAction, None));
+            }
+        }
+    }
+    if !shadow.is_empty() {
+        cx.bind_keys(shadow);
+    }
+    let bindings: Vec<KeyBinding> = rows
+        .into_iter()
+        .filter_map(|binding| {
+            let keys = binding.keys;
+            Some(match binding.action {
+                "play_pause" => KeyBinding::new(keys, PlayPause, None),
+                "split_at_playhead" => KeyBinding::new(keys, SplitAtPlayhead, None),
+                "tool_select" => KeyBinding::new(keys, ToolSelect, None),
+                "tool_razor" => KeyBinding::new(keys, ToolRazor, None),
+                "delete_selected" => KeyBinding::new(keys, DeleteSelected, None),
+                "ripple_delete" => KeyBinding::new(keys, RippleDelete, None),
+                "duplicate_clip" => KeyBinding::new(keys, DuplicateClip, None),
+                "undo" => KeyBinding::new(keys, Undo, None),
+                "redo" => KeyBinding::new(keys, Redo, None),
+                "command_palette" => KeyBinding::new(keys, ToggleCommandPalette, None),
+                "add_marker" => KeyBinding::new(keys, AddMarker, None),
+                "next_marker" => KeyBinding::new(keys, NextMarker, None),
+                "prev_marker" => KeyBinding::new(keys, PrevMarker, None),
+                "zoom_in" => KeyBinding::new(keys, ZoomIn, None),
+                "zoom_out" => KeyBinding::new(keys, ZoomOut, None),
+                "toggle_snap" => KeyBinding::new(keys, ToggleSnap, None),
+                "link_selection" => KeyBinding::new(keys, LinkSelected, None),
+                "unlink_selection" => KeyBinding::new(keys, UnlinkSelected, None),
+                _ => return None,
+            })
+        })
+        .collect();
+    cx.bind_keys(bindings);
 }
 
 fn register_action_handlers(cx: &mut App) {
@@ -338,5 +417,68 @@ fn register_action_handlers(cx: &mut App) {
     });
     cx.on_action::<ZoomOut>(|_, cx| {
         with_editor_enabled(cx, |e| e.timeline.set_zoom(e.timeline.px_per_second / 1.25));
+    });
+    cx.on_action::<ToggleCommandPalette>(|_, cx| {
+        let editor = cx.global::<ActiveEditor>().0.clone();
+        if editor.read(cx).text_input_focused {
+            return;
+        }
+        editor.update(cx, |e, cx| {
+            e.show_palette = !e.show_palette;
+            if !e.show_palette {
+                e.palette_input_focused = false;
+            }
+            cx.notify();
+        });
+    });
+    cx.on_action::<NextMarker>(|_, cx| {
+        with_editor_enabled(cx, |e| e.go_to_next_marker());
+    });
+    cx.on_action::<PrevMarker>(|_, cx| {
+        with_editor_enabled(cx, |e| e.go_to_prev_marker());
+    });
+    cx.on_action::<ToolSelect>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Select
+        });
+    });
+    cx.on_action::<ToolRazor>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Razor
+        });
+    });
+    cx.on_action::<ToolRipple>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Ripple
+        });
+    });
+    cx.on_action::<ToolRoll>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Roll
+        });
+    });
+    cx.on_action::<ToolSlip>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Slip
+        });
+    });
+    cx.on_action::<ToolSlide>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline.tool = crate::timeline_state::TimelineTool::Slide
+        });
+    });
+    cx.on_action::<LinkSelected>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.link_selected_clips() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<UnlinkSelected>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.unlink_selected_clips() {
+                e.status = message;
+            }
+        });
     });
 }

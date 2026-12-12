@@ -3,8 +3,8 @@
 
 use gpui::{Context, Entity, SharedString, Subscription, Window, div, prelude::*};
 
-use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label};
-use crate::editor::EditorState;
+use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label, scrub_number};
+use crate::editor::{EditorState, ScrubTarget, TransformField};
 use crate::theme::ActiveTheme;
 
 pub(crate) struct Inspector {
@@ -31,7 +31,14 @@ struct SelectedClip {
     volume: f32,
     fade_in: i64,
     fade_out: i64,
+    start: i64,
     duration: i64,
+    transform_x: f32,
+    transform_y: f32,
+    transform_scale: f32,
+    transform_rotation: f32,
+    transform_opacity: f32,
+    keyframes: Vec<vicut_core::Keyframe>,
     compound: bool,
     effects: Vec<String>,
     text: Option<vicut_core::TextStyle>,
@@ -83,6 +90,23 @@ fn set_grade_field(grade: &mut vicut_core::ColorGrade, key: &str, value: f32) {
     }
 }
 
+/// Short label for a keyframe easing (cycles on click in the lane).
+fn easing_short(easing: vicut_core::Easing) -> &'static str {
+    use vicut_core::Easing;
+    match easing {
+        Easing::Linear => "Lin",
+        Easing::EaseIn => "In",
+        Easing::EaseOut => "Out",
+        Easing::EaseInOut => "InOut",
+        Easing::Step => "Step",
+        Easing::EaseInCubic => "InCubic",
+        Easing::EaseOutCubic => "OutCubic",
+        Easing::EaseInOutCubic => "InOutCubic",
+        Easing::Smooth => "Smooth",
+        Easing::Bezier { .. } => "Bez",
+    }
+}
+
 /// One inspector stepper button: runs `apply` on the editor and surfaces any
 /// refusal (locked track, core validation) in the status line.
 fn insp_button(
@@ -126,7 +150,15 @@ impl Render for Inspector {
                         volume: c.volume,
                         fade_in: c.fade_in.as_ticks(),
                         fade_out: c.fade_out.as_ticks(),
+                        start: c.start.as_ticks(),
                         duration: c.duration.as_ticks(),
+                        transform_x: c.transform.x.unwrap_or(0.0),
+                        transform_y: c.transform.y.unwrap_or(0.0),
+                        transform_scale: c.transform.scale.unwrap_or(1.0)
+                            * c.transform.scale_x.unwrap_or(1.0),
+                        transform_rotation: c.transform.rotation.unwrap_or(0.0),
+                        transform_opacity: c.transform.opacity.unwrap_or(1.0),
+                        keyframes: c.keyframes.clone(),
                         compound: c.compound.is_some(),
                         text: c.text.clone(),
                         grade: vicut_core::ColorGrade::from_effects(&c.effects),
@@ -300,8 +332,78 @@ impl Render for Inspector {
                         track_id.clone(),
                         clip_id.clone(),
                         move |e, t, c| e.remove_clip(t, c),
+                    ))
+                    .child(insp_button(
+                        format!("insp-link-{clip_id}"),
+                        "Link",
+                        editor.clone(),
+                        track_id.clone(),
+                        clip_id.clone(),
+                        move |e, _t, _c| e.link_selected_clips(),
+                    ))
+                    .child(insp_button(
+                        format!("insp-unlink-{clip_id}"),
+                        "Unlink",
+                        editor.clone(),
+                        track_id.clone(),
+                        clip_id.clone(),
+                        move |e, _t, _c| e.unlink_selected_clips(),
                     )),
             );
+
+            // Transform scrub rows (Phase 3 direct manipulation):
+            // drag scrubs live + one undo on mouse-up, right-click
+            // resets, double-click types the exact value.
+            clip_controls = clip_controls.child(Label::new("Transform").muted());
+            for (index, (field, label, text)) in [
+                (
+                    TransformField::X,
+                    "Position X",
+                    format!("{:.0}", sel.transform_x),
+                ),
+                (
+                    TransformField::Y,
+                    "Position Y",
+                    format!("{:.0}", sel.transform_y),
+                ),
+                (
+                    TransformField::Scale,
+                    "Scale",
+                    fmt_factor(sel.transform_scale, "×"),
+                ),
+                (
+                    TransformField::Rotation,
+                    "Rotation",
+                    format!("{:.0}°", sel.transform_rotation),
+                ),
+                (
+                    TransformField::Opacity,
+                    "Opacity",
+                    format!("{:.0}%", sel.transform_opacity * 100.0),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                clip_controls = clip_controls.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(Label::new(label).muted())
+                        .child(scrub_number(
+                            ("insp-transform", index),
+                            editor.clone(),
+                            ScrubTarget::Transform {
+                                track: track_id.clone(),
+                                clip: clip_id.clone(),
+                                field,
+                            },
+                            text,
+                        )),
+                );
+            }
 
             let mut speed_row = div()
                 .flex()
@@ -310,6 +412,15 @@ impl Render for Inspector {
                 .items_center()
                 .gap_1()
                 .child(Label::new(format!("Speed {}", fmt_factor(sel.speed, "×"))).muted());
+            speed_row = speed_row.child(scrub_number(
+                ("insp-speed", 0),
+                editor.clone(),
+                ScrubTarget::Speed {
+                    track: track_id.clone(),
+                    clip: clip_id.clone(),
+                },
+                fmt_factor(sel.speed, "×"),
+            ));
             for (suffix, label, value) in [
                 ("m025", "-0.25x", sel.speed - 0.25),
                 ("p05", "0.5x", 0.5f32),
@@ -360,6 +471,15 @@ impl Render for Inspector {
                     move |e, t, c| e.set_clip_volume(t, c, value),
                 ));
             }
+            volume_row = volume_row.child(scrub_number(
+                ("insp-volume", 0),
+                editor.clone(),
+                ScrubTarget::Volume {
+                    track: track_id.clone(),
+                    clip: clip_id.clone(),
+                },
+                fmt_factor(sel.volume * 100.0, "%"),
+            ));
             audio_controls = audio_controls.child(volume_row);
 
             if sel.compound {
@@ -412,6 +532,26 @@ impl Render for Inspector {
                             move |e, t, c| e.cycle_clip_text(t, c),
                         )),
                 );
+                {
+                    // Full text editing via the shared TextInput (Enter
+                    // commits as one undo step, Esc cancels).
+                    let focus_editor = editor.clone();
+                    let focus_target = crate::editor::TextSubmitTarget::TextClip {
+                        track: track_id.clone(),
+                        clip: clip_id.clone(),
+                    };
+                    clip_controls = clip_controls.child(
+                        div()
+                            .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
+                                let target = focus_target.clone();
+                                focus_editor.update(cx, |e, cx| {
+                                    e.focus_text_input(&target, window, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .child(state.text_clip_input()),
+                    );
+                }
                 let size_minus = style.clone();
                 let size_plus = style.clone();
                 clip_controls = clip_controls.child(
@@ -713,7 +853,10 @@ impl Render for Inspector {
                                 let track_id = sel.track_id.clone();
                                 let clip_id = sel.clip_id.clone();
                                 let mut rows = div().flex().flex_col().gap_2();
-                                for (key, label, current, step, min, max, identity) in [
+                                for (
+                                    grade_index,
+                                    (key, label, current, step, min, max, identity),
+                                ) in [
                                     (
                                         "exposure",
                                         "Exposure",
@@ -789,7 +932,10 @@ impl Render for Inspector {
                                         0.0,
                                     ),
                                     ("tint", "Tint", sel.grade.tint, 0.05, -1.0, 1.0, 0.0),
-                                ] {
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
                                     let mut minus_grade = sel.grade.clone();
                                     set_grade_field(
                                         &mut minus_grade,
@@ -814,6 +960,16 @@ impl Render for Inspector {
                                             .child(
                                                 Label::new(format!("{label} {current:.2}")).muted(),
                                             )
+                                            .child(scrub_number(
+                                                ("insp-grade-scrub", grade_index),
+                                                editor.clone(),
+                                                ScrubTarget::Grade {
+                                                    track: track_id.clone(),
+                                                    clip: clip_id.clone(),
+                                                    field: key,
+                                                },
+                                                format!("{current:.2}"),
+                                            ))
                                             .child(insp_button(
                                                 format!("insp-grade-{key}m-{clip_id}"),
                                                 "-",
@@ -858,6 +1014,100 @@ impl Render for Inspector {
                                         ),
                                     ),
                                 );
+                                // Keyframe lane (Phase 3): diamond toggle at
+                                // the playhead per property; chips cycle the
+                                // easing (Linear..Bezier) or delete (×).
+                                rows = rows.child(Label::new("Keyframes").muted());
+                                {
+                                    let rel = (state.timeline.playhead_ticks - sel.start)
+                                        .clamp(0, sel.duration.max(0));
+                                    for (prop_index, prop) in [
+                                        vicut_core::AnimProp::Opacity,
+                                        vicut_core::AnimProp::Scale,
+                                        vicut_core::AnimProp::ScaleX,
+                                        vicut_core::AnimProp::ScaleY,
+                                        vicut_core::AnimProp::X,
+                                        vicut_core::AnimProp::Y,
+                                        vicut_core::AnimProp::Rotation,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        let has_at_playhead = sel
+                                            .keyframes
+                                            .iter()
+                                            .any(|k| k.prop == prop && k.time.as_ticks() == rel);
+                                        let mut row = div()
+                                            .flex()
+                                            .flex_none()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(Label::new(format!("{prop:?}")).muted())
+                                            .child(insp_button(
+                                                format!("insp-kf-toggle-{prop_index}-{clip_id}"),
+                                                if has_at_playhead { "◆" } else { "◇" },
+                                                editor.clone(),
+                                                track_id.clone(),
+                                                clip_id.clone(),
+                                                move |e, t, c| {
+                                                    e.toggle_keyframe_at_playhead(t, c, prop)
+                                                },
+                                            ));
+                                        for kf in sel.keyframes.iter().filter(|k| k.prop == prop) {
+                                            let kf_id = kf.id.clone();
+                                            let ease_id = kf.id.clone();
+                                            row = row
+                                                .child(insp_button(
+                                                    format!("insp-kf-ease-{}-{clip_id}", kf.id),
+                                                    easing_short(kf.easing),
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.cycle_keyframe_easing(t, c, &ease_id)
+                                                    },
+                                                ))
+                                                .child(insp_button(
+                                                    format!("insp-kf-del-{}-{clip_id}", kf.id),
+                                                    "×",
+                                                    editor.clone(),
+                                                    track_id.clone(),
+                                                    clip_id.clone(),
+                                                    move |e, t, c| {
+                                                        e.delete_keyframe_by_id(t, c, &kf_id)
+                                                    },
+                                                ));
+                                        }
+                                        rows = rows.child(row);
+                                    }
+                                }
+                                if let Some(tr) = project.transitions.iter().find(|t| {
+                                    t.track_id == sel.track_id
+                                        && t.at.as_ticks() >= sel.start
+                                        && t.at.as_ticks() <= sel.start + sel.duration.max(0)
+                                }) {
+                                    rows = rows.child(
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(Label::new("Transition").muted())
+                                            .child(scrub_number(
+                                                ("insp-transition", 0),
+                                                editor.clone(),
+                                                ScrubTarget::TransitionDuration {
+                                                    track: sel.track_id.clone(),
+                                                    at_ticks: tr.at.as_ticks(),
+                                                },
+                                                format!(
+                                                    "{:.2}s",
+                                                    tr.duration.as_ticks() as f64 / 120_000.0
+                                                ),
+                                            )),
+                                    );
+                                }
                                 if !sel.effects.is_empty() {
                                     rows = rows.child(
                                         Label::new(format!("Effects: {}", sel.effects.join(", ")))

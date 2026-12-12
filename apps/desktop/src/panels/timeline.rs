@@ -11,8 +11,8 @@
 //!   click-to-seek converts through the scroll handle's bounds + offset.
 
 use gpui::{
-    Context, Entity, MouseButton, MouseMoveEvent, ScrollHandle, SharedString, Subscription, Window,
-    div, prelude::*, px,
+    Context, CursorStyle, Entity, MouseButton, MouseMoveEvent, ObjectFit, ScrollHandle,
+    ScrollWheelEvent, SharedString, Subscription, Window, div, img, prelude::*, px,
 };
 
 use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label};
@@ -60,6 +60,9 @@ pub(crate) struct TimelinePanel {
     /// Ruler drag in progress: mouse-moves scrub the playhead.
     scrubbing: bool,
     scroll_handle: ScrollHandle,
+    /// Rubber-band selection corners in window coords (Shift+drag).
+    rubber_start: Option<(f32, f32)>,
+    rubber_end: Option<(f32, f32)>,
 }
 
 impl TimelinePanel {
@@ -71,6 +74,8 @@ impl TimelinePanel {
             drag: None,
             scrubbing: false,
             scroll_handle: ScrollHandle::new(),
+            rubber_start: None,
+            rubber_end: None,
         }
     }
 
@@ -145,17 +150,59 @@ impl TimelinePanel {
         if !drag.moved() {
             return;
         }
+        // Roll on TrimStart rolls against the left neighbour at drag start.
+        let left_neighbor: Option<String> = {
+            let state = self.editor.read(cx);
+            state
+                .project
+                .tracks
+                .find_track(&drag.track_id)
+                .and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .find(|c| c.id != drag.clip_id && c.end().as_ticks() == drag.orig_start)
+                        .map(|c| c.id.clone())
+                })
+        };
         self.editor.update(cx, |editor, cx| {
-            let result = match drag.kind {
-                DragKind::Move => {
-                    editor.move_clip(&drag.track_id, &drag.clip_id, drag.preview_start)
+            let result = match (editor.timeline.tool, drag.kind) {
+                (TimelineTool::Slip, DragKind::Move) => editor.slip_clip_by(
+                    &drag.track_id,
+                    &drag.clip_id,
+                    drag.preview_start - drag.orig_start,
+                ),
+                (TimelineTool::Slide, DragKind::Move) => editor.slide_clip_by(
+                    &drag.track_id,
+                    &drag.clip_id,
+                    drag.preview_start - drag.orig_start,
+                ),
+                (TimelineTool::Ripple, DragKind::TrimStart) => {
+                    editor.ripple_trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
                 }
-                DragKind::TrimStart => {
-                    editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                (TimelineTool::Ripple, DragKind::TrimEnd) => {
+                    editor.ripple_trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
                 }
-                DragKind::TrimEnd => {
-                    editor.trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
+                (TimelineTool::Roll, DragKind::TrimEnd) => {
+                    editor.roll_edit_at(&drag.track_id, &drag.clip_id, drag.preview_end)
                 }
+                (TimelineTool::Roll, DragKind::TrimStart) => match &left_neighbor {
+                    Some(left) => editor.roll_edit_at(&drag.track_id, left, drag.preview_start),
+                    None => {
+                        editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                },
+                _ => match drag.kind {
+                    DragKind::Move => {
+                        editor.move_clip(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                    DragKind::TrimStart => {
+                        editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                    DragKind::TrimEnd => {
+                        editor.trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
+                    }
+                },
             };
             if let Err(message) = result {
                 editor.status = message;
@@ -181,6 +228,94 @@ impl TimelinePanel {
         timeline_state::px_to_ticks(content_px, self.editor.read(cx).timeline.px_per_second)
     }
 
+    /// Ctrl+wheel zooms around the cursor tick; Shift+wheel pans
+    /// horizontally. Plain wheel keeps GPUI's native offset scrolling.
+    fn on_timeline_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let delta_px: f32 = match event.delta {
+            gpui::ScrollDelta::Pixels(point) => point.y.into(),
+            gpui::ScrollDelta::Lines(point) => point.y * 48.0,
+        };
+        let window_x: f32 = event.position.x.into();
+        if event.modifiers.control {
+            let anchor_ticks = self.ticks_at_window_x(window_x, cx);
+            let factor = if delta_px < 0.0 { 1.25 } else { 1.0 / 1.25 };
+            let state = self.editor.read(cx);
+            let (new_pps, anchor_px) =
+                timeline_state::zoom_at_cursor(state.timeline.px_per_second, anchor_ticks, factor);
+            let bounds = self.scroll_handle.bounds();
+            let origin_x: f32 = if bounds.size.width == px(0.0) {
+                HEADER_W
+            } else {
+                bounds.origin.x.into()
+            };
+            let offset = self.scroll_handle.offset();
+            let new_offset_x = window_x - origin_x - anchor_px as f32;
+            self.scroll_handle
+                .set_offset(gpui::point(px(new_offset_x), offset.y));
+            self.editor.update(cx, |editor, cx| {
+                editor.timeline.set_zoom(new_pps);
+                cx.notify();
+            });
+            cx.notify();
+        } else if event.modifiers.shift {
+            let offset = self.scroll_handle.offset();
+            let offset_x: f32 = offset.x.into();
+            // Offsets go negative as content scrolls left, so a wheel-down
+            // delta (positive) pans rightwards by subtracting.
+            self.scroll_handle
+                .set_offset(gpui::point(px(offset_x - delta_px), offset.y));
+            cx.notify();
+        }
+    }
+
+    /// Finish a rubber-band drag: select every clip overlapping the
+    /// rectangle (lanes by y-band, clips by tick range).
+    fn rubber_select(&mut self, cx: &mut Context<Self>) {
+        let (Some((x0, y0)), Some((x1, y1))) = (self.rubber_start, self.rubber_end) else {
+            self.rubber_start = None;
+            self.rubber_end = None;
+            return;
+        };
+        self.rubber_start = None;
+        self.rubber_end = None;
+        let t0 = self.ticks_at_window_x(x0.min(x1), cx);
+        let t1 = self.ticks_at_window_x(x0.max(x1), cx);
+        let bounds = self.scroll_handle.bounds();
+        let origin_y: f32 = if bounds.size.height == px(0.0) {
+            0.0
+        } else {
+            bounds.origin.y.into()
+        };
+        let offset_y: f32 = self.scroll_handle.offset().y.into();
+        let content_y0 = f64::from(y0.min(y1) - origin_y - offset_y);
+        let content_y1 = f64::from(y0.max(y1) - origin_y - offset_y);
+        let lane0 = ((content_y0 - f64::from(RULER_H)) / f64::from(LANE_H))
+            .floor()
+            .max(0.0) as usize;
+        let lane1 = ((content_y1 - f64::from(RULER_H)) / f64::from(LANE_H))
+            .floor()
+            .max(lane0 as f64) as usize;
+        self.editor.update(cx, |editor, cx| {
+            let mut ids = Vec::new();
+            let tracks: Vec<&vicut_core::Track> = std::iter::once(&editor.project.tracks.main)
+                .chain(editor.project.tracks.overlay.iter())
+                .chain(editor.project.tracks.audio.iter())
+                .collect();
+            for (index, track) in tracks.iter().enumerate() {
+                if index < lane0 || index > lane1 {
+                    continue;
+                }
+                for clip in &track.clips {
+                    if clip.start.as_ticks() < t1 && clip.end().as_ticks() > t0 {
+                        ids.push(clip.id.clone());
+                    }
+                }
+            }
+            editor.timeline.selection = ids;
+            cx.notify();
+        });
+    }
+
     /// Seek from a window-space click x (ruler click/drag, empty lane click).
     fn seek_to_window_x(&self, window_x: f32, cx: &mut Context<Self>) {
         let ticks = self.ticks_at_window_x(window_x, cx);
@@ -192,6 +327,77 @@ impl TimelinePanel {
     }
 }
 
+/// One small track-header toggle button (lock/mute/solo/eye/move);
+/// `apply` errors surface in the status line like other panel edits.
+fn track_head_button(
+    id: String,
+    label: &'static str,
+    active: bool,
+    editor: Entity<EditorState>,
+    track_id: String,
+    apply: fn(&mut EditorState, &str) -> Result<(), String>,
+) -> Button {
+    Button::new(SharedString::from(id), label)
+        .size(ButtonSize::XSmall)
+        .variant(if active {
+            ButtonVariant::Default
+        } else {
+            ButtonVariant::Ghost
+        })
+        .on_click(move |_, _, cx| {
+            editor.update(cx, |e, cx| {
+                if let Err(message) = apply(e, &track_id) {
+                    e.status = message;
+                }
+                cx.notify();
+            });
+        })
+}
+
+fn toggle_track_lock(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    let locked = e
+        .project
+        .tracks
+        .find_track(track_id)
+        .is_some_and(|t| t.locked);
+    e.set_track_flags(track_id, None, Some(!locked), None, None)
+}
+
+fn toggle_track_mute(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    let muted = e
+        .project
+        .tracks
+        .find_track(track_id)
+        .is_some_and(|t| t.muted);
+    e.set_track_flags(track_id, Some(!muted), None, None, None)
+}
+
+fn toggle_track_solo(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    let solo = e
+        .project
+        .tracks
+        .find_track(track_id)
+        .is_some_and(|t| t.solo);
+    e.set_track_flags(track_id, None, None, None, Some(!solo))
+}
+
+fn toggle_track_visible(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    let visible = e
+        .project
+        .tracks
+        .find_track(track_id)
+        .is_some_and(|t| t.visible);
+    e.set_track_flags(track_id, None, None, Some(!visible), None)
+}
+
+fn move_track_up(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    e.move_track_by(track_id, -1)
+}
+
+fn move_track_down(e: &mut EditorState, track_id: &str) -> Result<(), String> {
+    e.move_track_by(track_id, 1)
+}
+
 /// Semantic clip colors (Indigo & Ice-White tokens): video indigo,
 /// overlays/effects cyan, audio emerald, text amber.
 fn clip_color(
@@ -199,6 +405,58 @@ fn clip_color(
     clip: &vicut_core::Clip,
     kind: &vicut_core::TrackKind,
 ) -> gpui::Hsla {
+    if let Some(label) = &clip.color_label {
+        return match label.as_str() {
+            "red" => gpui::Hsla {
+                h: 0.0,
+                s: 0.72,
+                l: 0.55,
+                a: 1.0,
+            },
+            "orange" => gpui::Hsla {
+                h: 0.08,
+                s: 0.85,
+                l: 0.55,
+                a: 1.0,
+            },
+            "yellow" => gpui::Hsla {
+                h: 0.13,
+                s: 0.85,
+                l: 0.52,
+                a: 1.0,
+            },
+            "green" => gpui::Hsla {
+                h: 0.36,
+                s: 0.6,
+                l: 0.45,
+                a: 1.0,
+            },
+            "blue" => gpui::Hsla {
+                h: 0.58,
+                s: 0.75,
+                l: 0.58,
+                a: 1.0,
+            },
+            "purple" => gpui::Hsla {
+                h: 0.75,
+                s: 0.65,
+                l: 0.62,
+                a: 1.0,
+            },
+            "pink" => gpui::Hsla {
+                h: 0.9,
+                s: 0.7,
+                l: 0.65,
+                a: 1.0,
+            },
+            _ => gpui::Hsla {
+                h: 0.6,
+                s: 0.1,
+                l: 0.6,
+                a: 1.0,
+            },
+        };
+    }
     if clip.text.is_some() {
         return colors.chart_3;
     }
@@ -262,29 +520,17 @@ impl Render for TimelinePanel {
                 }
             };
             let muted_style = if track.muted { 0.5 } else { 1.0 };
-            let mut header = div()
-                .flex_none()
-                .h(px(LANE_H))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(colors.border)
-                .bg(colors.muted)
-                .opacity(muted_style)
-                .text_xs()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(format!("{track_tag} · {}", track.name)),
-                );
+            let mut header_row = div().flex().flex_none().items_center().gap_1().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(format!("{track_tag} · {}", track.name)),
+            );
             if track.id != main_id {
                 let remove_editor = self.editor.clone();
                 let remove_id = track.id.clone();
-                header = header.child(
+                header_row = header_row.child(
                     Button::new(("track-remove", track_index), "×")
                         .size(ButtonSize::Small)
                         .variant(ButtonVariant::Ghost)
@@ -299,6 +545,91 @@ impl Render for TimelinePanel {
                         }),
                 );
             }
+            let header_track_id = track.id.clone();
+            let header = div()
+                .flex_none()
+                .h(px(LANE_H))
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_1()
+                .border_b_1()
+                .border_color(colors.border)
+                .bg(colors.muted)
+                .opacity(muted_style)
+                .text_xs()
+                .child(header_row)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .child(track_head_button(
+                            format!("track-lock-{}", track.id),
+                            "L",
+                            track.locked,
+                            self.editor.clone(),
+                            track.id.clone(),
+                            toggle_track_lock,
+                        ))
+                        .child(track_head_button(
+                            format!("track-mute-{}", track.id),
+                            "M",
+                            track.muted,
+                            self.editor.clone(),
+                            track.id.clone(),
+                            toggle_track_mute,
+                        ))
+                        .child(track_head_button(
+                            format!("track-solo-{}", track.id),
+                            "S",
+                            track.solo,
+                            self.editor.clone(),
+                            track.id.clone(),
+                            toggle_track_solo,
+                        ))
+                        .when(track.kind != vicut_core::TrackKind::Audio, |this| {
+                            this.child(track_head_button(
+                                format!("track-vis-{}", track.id),
+                                "E",
+                                track.visible,
+                                self.editor.clone(),
+                                track.id.clone(),
+                                toggle_track_visible,
+                            ))
+                        })
+                        .child(track_head_button(
+                            format!("track-up-{}", track.id),
+                            "↑",
+                            false,
+                            self.editor.clone(),
+                            track.id.clone(),
+                            move_track_up,
+                        ))
+                        .child(track_head_button(
+                            format!("track-down-{}", track.id),
+                            "↓",
+                            false,
+                            self.editor.clone(),
+                            track.id.clone(),
+                            move_track_down,
+                        )),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |panel, _event: &gpui::MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        panel.editor.update(cx, |e, cx| {
+                            e.context_menu = Some(crate::editor::ContextMenu::Track {
+                                track: header_track_id.clone(),
+                            });
+                            cx.notify();
+                        });
+                    }),
+                );
             headers = headers.child(header);
 
             let mut lane = div()
@@ -314,6 +645,18 @@ impl Render for TimelinePanel {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
+                        // Shift+drag on empty lane space: rubber-band
+                        // multi-select instead of seeking.
+                        if panel.editor.read(cx).timeline.tool == TimelineTool::Select
+                            && event.modifiers.shift
+                        {
+                            let x: f32 = event.position.x.into();
+                            let y: f32 = event.position.y.into();
+                            panel.rubber_start = Some((x, y));
+                            panel.rubber_end = Some((x, y));
+                            cx.notify();
+                            return;
+                        }
                         // Click empty lane space: seek the playhead.
                         let x: f32 = event.position.x.into();
                         panel.seek_to_window_x(x, cx);
@@ -345,6 +688,8 @@ impl Render for TimelinePanel {
                 let end_track = track_id.clone();
                 let end_orig_start = start_ticks;
                 let end_orig = end_ticks;
+                let ctx_id = clip_id.clone();
+                let ctx_track = track_id.clone();
 
                 // Waveform bar strip from the clip asset's decoded peaks,
                 // sampled over the clip's source window. Pure divs, count
@@ -410,6 +755,13 @@ impl Render for TimelinePanel {
                         .h(px(LANE_H - 8.0))
                         .w(px(width))
                         .rounded(window.theme().radius)
+                        .cursor(if state.timeline.tool == TimelineTool::Slip {
+                            CursorStyle::Crosshair
+                        } else if state.timeline.tool == TimelineTool::Slide {
+                            CursorStyle::ResizeLeftRight
+                        } else {
+                            CursorStyle::Arrow
+                        })
                         .bg(clip_color(&colors, clip, &track.kind))
                         .border_1()
                         .border_color(if is_selected {
@@ -431,6 +783,25 @@ impl Render for TimelinePanel {
                         .text_color(gpui::rgb(0xffffff))
                         .text_xs()
                         .p_1()
+                        .child(div().absolute().inset_0().when(width >= 72.0, |this| {
+                            match clip
+                                .asset_id
+                                .as_ref()
+                                .and_then(|asset_id| {
+                                    state.assets.iter().find(|a| &a.id == asset_id)
+                                })
+                                .and_then(|asset| asset.thumbnail.as_ref())
+                            {
+                                Some(thumb) => this.child(
+                                    img(thumb.clone())
+                                        .object_fit(ObjectFit::Cover)
+                                        .w_full()
+                                        .h_full()
+                                        .opacity(0.85),
+                                ),
+                                None => this,
+                            }
+                        }))
                         .child(clip.name.clone())
                         .child(wave_strip)
                         .child(
@@ -440,6 +811,7 @@ impl Render for TimelinePanel {
                                 .top(px(0.0))
                                 .bottom(px(0.0))
                                 .w(px(TRIM_HANDLE_W))
+                                .cursor(CursorStyle::ResizeLeftRight)
                                 .bg(handle_bg)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -472,6 +844,7 @@ impl Render for TimelinePanel {
                                 .top(px(0.0))
                                 .bottom(px(0.0))
                                 .w(px(TRIM_HANDLE_W))
+                                .cursor(CursorStyle::ResizeLeftRight)
                                 .bg(handle_bg)
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -535,6 +908,23 @@ impl Render for TimelinePanel {
                                     cx.notify();
                                 });
                             }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(
+                                move |panel, _event: &gpui::MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    panel.editor.update(cx, |editor, cx| {
+                                        editor.timeline.select(&ctx_id);
+                                        editor.context_menu =
+                                            Some(crate::editor::ContextMenu::Clip {
+                                                track: ctx_track.clone(),
+                                                clip: ctx_id.clone(),
+                                            });
+                                        cx.notify();
+                                    });
+                                },
+                            ),
                         ),
                 );
             }
@@ -574,6 +964,10 @@ impl Render for TimelinePanel {
         let snap_editor = self.editor.clone();
         let select_tool_editor = self.editor.clone();
         let razor_tool_editor = self.editor.clone();
+        let ripple_tool_editor = self.editor.clone();
+        let roll_tool_editor = self.editor.clone();
+        let slip_tool_editor = self.editor.clone();
+        let slide_tool_editor = self.editor.clone();
         let zoom_in_editor = self.editor.clone();
         let zoom_out_editor = self.editor.clone();
         let split_editor = self.editor.clone();
@@ -587,7 +981,8 @@ impl Render for TimelinePanel {
         div()
             .flex()
             .flex_col()
-            .h_1_3()
+            .flex_none()
+            .h(px(state.settings.timeline_h))
             .min_h_0()
             .bg(colors.card)
             .text_color(colors.card_foreground)
@@ -596,6 +991,24 @@ impl Render for TimelinePanel {
             .on_drop::<gpui::ExternalPaths>(move |paths, _window, cx| {
                 dialogs::import_dropped_media(drop_editor.clone(), paths.paths().to_vec(), cx);
             })
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(6.0))
+                    .w_full()
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
+                            let x: f32 = event.position.x.into();
+                            let y: f32 = event.position.y.into();
+                            panel.editor.update(cx, |editor, cx| {
+                                editor.begin_pane_resize(crate::editor::PaneKind::Timeline, x, y);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -650,6 +1063,89 @@ impl Render for TimelinePanel {
                                     editor.update(cx, |e, cx| {
                                         e.timeline.tool = TimelineTool::Razor;
                                         e.status = "Razor: click a clip to split it.".to_string();
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-ripple", "Ripple")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Ripple {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = ripple_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Ripple;
+                                        e.status =
+                                            "Ripple: drag an edge to trim and shift downstream."
+                                                .to_string();
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-roll", "Roll")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Roll {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = roll_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Roll;
+                                        e.status = "Roll: drag a shared edge to move the boundary."
+                                            .to_string();
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-slip", "Slip")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Slip {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = slip_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Slip;
+                                        e.status =
+                                            "Slip: drag a clip body to shift its source window."
+                                                .to_string();
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-slide", "Slide")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Slide {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = slide_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Slide;
+                                        e.status =
+                                            "Slide: drag a clip body; neighbours absorb the gap."
+                                                .to_string();
                                         cx.notify();
                                     })
                                 }
@@ -774,7 +1270,143 @@ impl Render for TimelinePanel {
                     .child(
                         Badge::new(format!("{:.0}% zoom", px_per_second / 80.0 * 100.0))
                             .variant(crate::components::BadgeVariant::Secondary),
-                    ),
+                    )
+                    .child(div().when(true, |this| match &self.drag {
+                        Some(drag) if drag.moved() => {
+                            let delta_s = (drag.preview_start - drag.orig_start + drag.preview_end
+                                - drag.orig_end) as f64
+                                / 120_000.0;
+                            this.child(
+                                Badge::new(format!("Δ {delta_s:+.2}s"))
+                                    .variant(crate::components::BadgeVariant::Secondary),
+                            )
+                        }
+                        _ => this,
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .pb_2()
+                    .child(Label::new("Markers").muted())
+                    .child(
+                        Button::new("timeline-prev-marker", "Prev")
+                            .size(ButtonSize::Small)
+                            .on_click({
+                                let editor = self.editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.go_to_prev_marker();
+                                        e.after_playhead_move(cx);
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-next-marker", "Next")
+                            .size(ButtonSize::Small)
+                            .on_click({
+                                let editor = self.editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.go_to_next_marker();
+                                        e.after_playhead_move(cx);
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-add-marker", "+ Marker")
+                            .size(ButtonSize::Small)
+                            .on_click({
+                                let editor = self.editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.add_marker_at_playhead(None);
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .children(
+                        state
+                            .project
+                            .markers
+                            .iter()
+                            .enumerate()
+                            .map(|(index, marker)| {
+                                let seek_editor = self.editor.clone();
+                                let rename_editor = self.editor.clone();
+                                let marker_id = marker.id.clone();
+                                let ticks = marker.time.as_ticks();
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(
+                                            ("timeline-marker", index),
+                                            marker.name.clone(),
+                                        )
+                                        .size(ButtonSize::XSmall)
+                                        .variant(ButtonVariant::Secondary)
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                seek_editor.update(cx, |e, cx| {
+                                                    e.seek(ticks);
+                                                    e.after_playhead_move(cx);
+                                                    cx.notify();
+                                                })
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(("timeline-marker-rename", index), "✎")
+                                            .size(ButtonSize::XSmall)
+                                            .variant(ButtonVariant::Ghost)
+                                            .on_click(move |_, window, cx| {
+                                                let id = marker_id.clone();
+                                                rename_editor.update(cx, |e, cx| {
+                                                    e.editing_marker = Some(id.clone());
+                                                    e.focus_text_input(
+                                                &crate::editor::TextSubmitTarget::MarkerLabel(id),
+                                                window,
+                                                cx,
+                                            );
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .into_any_element()
+                            }),
+                    )
+                    .when(state.editing_marker.is_some(), |this| {
+                        let focus_editor = self.editor.clone();
+                        this.child(
+                            div()
+                                .w(px(180.0))
+                                .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                                    if let Some(id) = focus_editor.read(cx).editing_marker.clone() {
+                                        focus_editor.update(cx, |e, cx| {
+                                            e.focus_text_input(
+                                                &crate::editor::TextSubmitTarget::MarkerLabel(id),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .child(state.marker_label_input()),
+                        )
+                    }),
             )
             .child(
                 div().flex().flex_1().min_h_0().child(headers).child(
@@ -784,21 +1416,41 @@ impl Render for TimelinePanel {
                         .min_w_0()
                         .overflow_scroll()
                         .track_scroll(&self.scroll_handle)
+                        .on_scroll_wheel(cx.listener(
+                            |panel, event: &gpui::ScrollWheelEvent, _window, cx| {
+                                panel.on_timeline_wheel(event, cx);
+                            },
+                        ))
                         .on_mouse_move(cx.listener(
                             |panel, event: &gpui::MouseMoveEvent, _window, cx| {
+                                if panel.rubber_start.is_some() {
+                                    let x: f32 = event.position.x.into();
+                                    let y: f32 = event.position.y.into();
+                                    panel.rubber_end = Some((x, y));
+                                    cx.notify();
+                                    return;
+                                }
                                 panel.update_drag(event, cx);
                             },
                         ))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|panel, _event, _window, cx| {
-                                panel.commit_drag(cx);
+                                if panel.rubber_start.is_some() {
+                                    panel.rubber_select(cx);
+                                } else {
+                                    panel.commit_drag(cx);
+                                }
                             }),
                         )
                         .on_mouse_up_out(
                             MouseButton::Left,
                             cx.listener(|panel, _event, _window, cx| {
-                                panel.commit_drag(cx);
+                                if panel.rubber_start.is_some() {
+                                    panel.rubber_select(cx);
+                                } else {
+                                    panel.commit_drag(cx);
+                                }
                             }),
                         )
                         .child(
@@ -810,6 +1462,44 @@ impl Render for TimelinePanel {
                                 .w(px(track_width as f32))
                                 .child(ruler)
                                 .child(lanes)
+                                .child(div().when(
+                                    self.rubber_start.is_some() && self.rubber_end.is_some(),
+                                    |this| {
+                                        let (x0, y0) = self.rubber_start.unwrap();
+                                        let (x1, y1) = self.rubber_end.unwrap();
+                                        let bounds = self.scroll_handle.bounds();
+                                        let ox: f32 = if bounds.size.width == px(0.0) {
+                                            HEADER_W
+                                        } else {
+                                            bounds.origin.x.into()
+                                        };
+                                        let oy: f32 = if bounds.size.height == px(0.0) {
+                                            0.0
+                                        } else {
+                                            bounds.origin.y.into()
+                                        };
+                                        let offset = self.scroll_handle.offset();
+                                        let off_x: f32 = offset.x.into();
+                                        let off_y: f32 = offset.y.into();
+                                        let cx0 = x0.min(x1) - ox - off_x;
+                                        let cx1 = x0.max(x1) - ox - off_x;
+                                        let cy0 = y0.min(y1) - oy - off_y;
+                                        let cy1 = y0.max(y1) - oy - off_y;
+                                        let mut fill = colors.primary;
+                                        fill.a = 0.22;
+                                        this.child(
+                                            div()
+                                                .absolute()
+                                                .left(px(cx0))
+                                                .top(px(cy0))
+                                                .w(px((cx1 - cx0).max(1.0)))
+                                                .h(px((cy1 - cy0).max(1.0)))
+                                                .border_1()
+                                                .border_color(colors.primary)
+                                                .bg(fill),
+                                        )
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .absolute()

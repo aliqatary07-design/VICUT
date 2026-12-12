@@ -772,6 +772,8 @@ fn parse_clip(
     let fade_in = opt_i64(obj, "fadeInTicks", path)?.unwrap_or(0);
     let fade_out = opt_i64(obj, "fadeOutTicks", path)?.unwrap_or(0);
     let asset_id = opt_str(obj, "assetId", path)?.filter(|s| !s.is_empty());
+    let link_group_id = opt_str(obj, "linkGroup", path)?.filter(|s| !s.is_empty());
+    let color_label = opt_str(obj, "colorLabel", path)?.filter(|s| !s.is_empty());
 
     let track_id = match obj.get("trackId").and_then(Value::as_str) {
         Some(t) if !t.is_empty() => t.to_string(),
@@ -795,7 +797,7 @@ fn parse_clip(
             "id" | "trackId" | "name" | "start" | "duration" | "sourceIn" | "speed" | "volume"
             | "fadeInTicks" | "fadeOutTicks" | "assetId" | "keyframes" | "effects"
             | "transform" | "timeMap" | "text" | "compound" | "adjustment" | "tracking"
-            | "multicam" => {}
+            | "multicam" | "linkGroup" | "colorLabel" => {}
             _ => {
                 extra.insert(k.clone(), v.clone());
             }
@@ -826,6 +828,8 @@ fn parse_clip(
         adjustment,
         tracking,
         multicam,
+        link_group_id,
+        color_label,
     })
 }
 
@@ -1875,6 +1879,12 @@ fn clip_to_json(clip: &Clip) -> Value {
     }
     if let Some(asset_id) = &clip.asset_id {
         obj.insert("assetId".to_string(), Value::String(asset_id.clone()));
+    }
+    if let Some(group) = &clip.link_group_id {
+        obj.insert("linkGroup".to_string(), Value::String(group.clone()));
+    }
+    if let Some(label) = &clip.color_label {
+        obj.insert("colorLabel".to_string(), Value::String(label.clone()));
     }
     let keyframes = keyframes_to_json(&clip.keyframes);
     if !keyframes.is_empty() {

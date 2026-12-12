@@ -53,6 +53,32 @@ pub enum TimelineTool {
     Select,
     /// Click a clip splits it at the clicked tick.
     Razor,
+    /// Edge drags ripple-trim (downstream clips shift to close gaps).
+    Ripple,
+    /// Edge drag moves the shared boundary between neighbours.
+    Roll,
+    /// Body drag slips the source window (timeline position unchanged).
+    Slip,
+    /// Body drag slides the clip, compensating neighbouring gaps.
+    Slide,
+}
+
+/// Cursor-centered zoom math: returns `(new_px_per_second,
+/// anchor_content_px)` so the tick under the cursor stays under the
+/// cursor after the zoom (the panel converts the px back to a scroll
+/// offset). Pure and deterministic.
+#[must_use]
+pub fn zoom_at_cursor(px_per_second: f64, cursor_ticks: i64, factor: f64) -> (f64, f64) {
+    let factor = if factor.is_finite() && factor > 0.0 {
+        factor
+    } else {
+        1.0
+    };
+    let new_px_per_second = clamp_scale(px_per_second * factor);
+    (
+        new_px_per_second,
+        ticks_to_px(cursor_ticks, new_px_per_second),
+    )
 }
 
 /// Timeline view-model: where the playhead is and how the lane is drawn.
@@ -284,6 +310,8 @@ mod tests {
                 adjustment: None,
                 tracking: None,
                 multicam: None,
+                link_group_id: None,
+                color_label: None,
             })
             .expect("clip");
         project

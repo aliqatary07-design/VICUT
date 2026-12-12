@@ -204,6 +204,8 @@ pub fn build_render_plan(project: &Project) -> RenderPlan {
                         adjustment: None,
                         tracking: None,
                         multicam: None,
+                        link_group_id: None,
+                        color_label: None,
                     };
                     segments.push(segment_for(
                         &pseudo,

@@ -293,6 +293,8 @@ fn parse_clip(value: &Value, host_track_id: &str) -> Result<Clip> {
         adjustment,
         tracking,
         multicam,
+        link_group_id: get_string_opt(obj, "linkGroup").filter(|s| !s.is_empty()),
+        color_label: get_string_opt(obj, "colorLabel").filter(|s| !s.is_empty()),
     })
 }
 

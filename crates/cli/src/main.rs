@@ -300,6 +300,8 @@ fn clip_to_json(clip: &Clip) -> serde_json::Value {
         "adjustment": clip.adjustment.as_ref().map(adjustment_to_json),
         "tracking": clip.tracking.as_ref().map(tracking_to_json),
         "multicam": clip.multicam.as_ref().map(multicam_to_json),
+        "linkGroup": clip.link_group_id,
+        "colorLabel": clip.color_label,
     })
 }
 

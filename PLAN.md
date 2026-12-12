@@ -157,10 +157,15 @@ background jobs keyed by a generation token, bounded memory, and no work in
 - [ ] Transitions: crossfade/dissolve/wipe/slide/zoom, duration handles,
       rendered the same way in preview and export (one shared filter graph)
       (Phase 2 shipped the wgpu preview graph: CrossDissolve/Fade/Wipe/
-      Slide/Zoom/Blur via `LayerTransition`; export sharing lands Phase 6)
+      Slide/Zoom/Blur via `LayerTransition`; export sharing lands Phase 6.
+      Phase 3 added timeline trim modes Ripple/Roll/Slip/Slide + inspector
+      transition-duration scrub)
 - [ ] Speed ramps + freeze frames with keyframed time maps (model already
       supports `ClipTimeMap`)
 - [ ] Keyframe editor for effect parameters (linear/bezier easing, copy/paste)
+      (Phase 3 shipped the motion keyframe lane: diamond toggle at playhead,
+      add/move/delete keyframe commands, easing cycle incl. cubic Bezier;
+      effect-parameter lane + copy/paste remain)
 - [ ] Color: exposure/contrast/saturation/temperature/HSL, 3D LUT (.cube)
       import, scopes (histogram + waveform) on the preview
       (Phase 2 shipped: exposure/contrast/highlights/shadows/whites/blacks/

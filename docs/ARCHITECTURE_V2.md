@@ -1,6 +1,6 @@
 # VICUT — Architecture V2 (10-Agent Swarm Blueprint)
 
-Status: **Phases 0–2 implemented** (see §7 for verification metrics).
+Status: **Phases 0–3 implemented** (see §7 for verification metrics).
 Supersedes the crate-topology portions of `PLAN.md` Milestones 7+; the
 product rules in `AGENTS.md` remain binding and win on any conflict.
 
@@ -362,6 +362,87 @@ skip) → incoming-only carrier + placement gating; round 3 **FAIL**
 (narrow: Zoom double-fade + stale dissolve test) → Zoom added to both
 engine-owns checks + test updates; round 4 **PASS** (gates reproduced
 independently).
+
+### Phase 3 verification (appended at the Phase 3 commit)
+
+Shipped: direct manipulation end to end. `crates/text` gained
+`Locale{En,Ar}` + the `StrKey` string table (102 keys, exhaustive
+EN/AR translations, parity-tested). `crates/core` gained clip link
+groups (`link_group_id`) + color labels, keyframe commands
+(add/move/delete/set-easing with easing validation in
+`validate_clip_motion`; the directive's `CubicBezier(f32,f32,f32,f32)`
+maps to the existing `Easing::Bezier` — no rename, serde compat),
+marker next/prev navigation, and `shortcuts.rs` (Vicut/Premiere/
+DaVinci/CapCut preset tables, conflict reporting, palette fuzzy
+scoring). Desktop gained: a reusable `TextInput` (gpui-example
+lineage: focus ring, caret, grapheme arrows/Home/End, selection,
+copy/cut/paste, Unicode/IME incl. Arabic, Enter commit / Esc cancel)
+wired to project rename, marker labels, and text-clip editing;
+`ScrubNumber` (drag = live preview via the editor drag transaction,
+exactly one undo checkpoint on mouse-up; right-click reset;
+double-click exact typing) across Inspector transform/grade/
+volume/speed/transition-duration rows; preview-canvas gizmo
+(select topmost layer, drag move with center/thirds snap guides,
+corner scale with Shift-free aspect, top rotation handle with Shift
+15° snap, 9:16 safe-area toggle); timeline trim-mode toolbar
+(Select/Razor/Ripple/Roll/Slip/Slide onto the existing core ops,
+edge cursors, live delta badge), cursor-centered Ctrl+wheel zoom,
+Shift+wheel pan, rubber-band multi-select, track-header lock/mute/
+solo/eye/reorder, clip color tags, filmstrip from cached asset
+thumbnails (zero decode in `render()`); keyframe lane (diamond
+toggle at playhead + easing-cycle/delete chips); Ctrl+K fuzzy
+command palette with preset shortcut badges; right-click context
+menus (clip/track/preview); resizable split panes persisted in
+settings; bilingual EN/AR live switching (Settings → Interface,
+native menus rebuilt on switch, AR mirrors chrome direction via
+`Locale::direction`); crash-recovery journal (dirty snapshots every
+≥60s beside `settings.json`, restored at launch, cleared on
+save/open).
+
+Phase 3 deviations, recorded honestly:
+
+- **i18n label migration is partial.** The `StrKey` table itself is
+  complete and parity-tested (102 keys × EN/AR, both directions), and
+  live-localized surfaces include the native menus, the command
+  palette, the Settings button, and the Interface settings tab.
+  Remaining panel literals (some transport/timeline/inspector
+  captions) still render English until migrated key by key;
+  `EditorState::t()` is the migration seam.
+- **Gizmo geometry is approximate.** The selection box is
+  axis-aligned (rotation is applied to the clip, not to the box
+  outline), and its rect derives from asset dimensions scaled by
+  the preview-decode cap. Gizmo edits write the clip's base
+  `ClipTransform`; at a playhead where keyframes animate the same
+  property, the keyframed value still wins resolution.
+- **Ctrl+K is the palette in every preset.** GPUI fires *all*
+  matched key bindings, so preset-variable keys are bound only by
+  `apply_shortcut_preset` (stale keys from the previous preset are
+  shadowed with `NoAction`). Premiere's literal Ctrl+K cut key is
+  therefore not used — its split row takes `C` (documented in the
+  core table).
+- **TextInput is single-line** (paste converts newlines to spaces,
+  matching project/marker-name model validation); multi-line text
+  editing remains the inspector style controls.
+- Desktop compile and desktop `#[cfg(test)]` code remain
+  CI-executed only (accepted gap, §8): local evidence is scoped
+  fmt + reading verification against gpui-0.2.2 registry sources.
+
+Verified locally (actual executed runs only):
+
+- Scoped `cargo fmt --check` (9 gated packages): clean.
+- `RUSTFLAGS="-D warnings" cargo test --locked` over the five
+  locally-linkable packages: **115 passed** (core 78, text 7,
+  engine-api 12, audio 12, export 6), exit 0.
+- `cargo check --locked -p vicut-gpu -p vicut-media -p vicut-cli
+  --all-targets`: exit 0.
+- `vicut-gpu` parity/soak, `vicut-media`/`vicut-cli` tests, and the
+  desktop MSVC build **execute in CI** (windows-latest); counts are
+  not claimed until a CI run log is read.
+
+A09 adversarial audit: round 1 **FAIL** (narrow: dead pub surface —
+`TimelineTool::ALL`/`label()` and an unused input getter in private
+desktop modules would fail `-D warnings`) → deleted at root cause;
+round 2 **PASS** (sweep clean, gates reproduced).
 
 ## 8. Risks and open A01 decisions
 

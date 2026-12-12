@@ -17,6 +17,7 @@ pub mod captions;
 pub mod effects;
 pub mod motion;
 pub mod project;
+pub mod shortcuts;
 pub mod text;
 pub mod time;
 pub mod transitions;
@@ -42,8 +43,11 @@ pub use motion::{
     resolve_motion, source_offset_for,
 };
 pub use project::{
-    Background, Clip, Marker, Project, SceneTracks, Track, TrackKind, ValidationError,
-    are_kinds_compatible,
+    Background, COLOR_LABELS, Clip, Marker, Project, SceneTracks, Track, TrackKind,
+    ValidationError, are_kinds_compatible,
+};
+pub use shortcuts::{
+    ShortcutBinding, ShortcutPreset, fuzzy_filter, fuzzy_score, preset_bindings, preset_conflicts,
 };
 pub use text::{
     CaptionPlacement, CaptionStyle, TextAlign, TextBackground, TextPosition, TextShadow,

@@ -91,6 +91,8 @@ fn create_test_project() -> Project {
         adjustment: None,
         tracking: None,
         multicam: None,
+        link_group_id: None,
+        color_label: None,
     };
 
     let clip2 = Clip {
@@ -114,6 +116,8 @@ fn create_test_project() -> Project {
         adjustment: None,
         tracking: None,
         multicam: None,
+        link_group_id: None,
+        color_label: None,
     };
 
     project.add_clip(clip1).unwrap();

@@ -16,7 +16,7 @@ use crate::advanced::{
 };
 use crate::captions::CaptionCue;
 use crate::effects::Effect;
-use crate::motion::{ClipTimeMap, ClipTransform, Keyframe};
+use crate::motion::{AnimProp, ClipTimeMap, ClipTransform, Easing, Keyframe};
 use crate::text::{CaptionStyle, TextStyle, validate_caption_style, validate_text_style};
 use crate::time::{FrameRate, MediaTime};
 use crate::transitions::{
@@ -60,6 +60,8 @@ pub enum ValidationError {
     InvalidAdjustment { reason: String },
     InvalidTracking { reason: String },
     InvalidMulticam { reason: String },
+    InvalidLinkGroup,
+    InvalidColorLabel,
 }
 
 impl core::fmt::Display for ValidationError {
@@ -100,6 +102,8 @@ impl core::fmt::Display for ValidationError {
             Self::InvalidAdjustment { reason } => write!(f, "invalid adjustment layer: {reason}"),
             Self::InvalidTracking { reason } => write!(f, "invalid motion track: {reason}"),
             Self::InvalidMulticam { reason } => write!(f, "invalid multicam clip: {reason}"),
+            Self::InvalidLinkGroup => write!(f, "link group id must not be empty"),
+            Self::InvalidColorLabel => write!(f, "unknown clip color label"),
             Self::InvalidBackground => write!(f, "invalid canvas background"),
             Self::TrackLocked { track_id } => write!(f, "track is locked: {track_id}"),
         }
@@ -145,6 +149,12 @@ fn check_unlocked(track: &Track) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Known editor color-label tags for clips (Phase 3 V2). `None` on a
+/// clip means untagged; the desktop maps these names to theme colors.
+pub const COLOR_LABELS: &[&str] = &[
+    "red", "orange", "yellow", "green", "blue", "purple", "pink", "gray",
+];
+
 /// A single clip on a track.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
@@ -185,12 +195,110 @@ pub struct Clip {
     pub tracking: Option<MotionTrack>,
     /// Mission 25 — multicam angle set (`None` = single source).
     pub multicam: Option<MulticamContent>,
+    /// Phase 3 (V2) — J/L link group id: clips sharing a group trim/move
+    /// together. `None` = unlinked (independent trim, incl. Alt-drag).
+    pub link_group_id: Option<String>,
+    /// Phase 3 (V2) — editor color label tag (one of [`COLOR_LABELS`]).
+    pub color_label: Option<String>,
 }
 
 impl Clip {
     #[must_use]
     pub fn end(&self) -> MediaTime {
         self.start.end(self.duration)
+    }
+
+    /// Validate one candidate keyframe against this clip (unique id,
+    /// time inside the clip, value inside the prop range, easing sane).
+    fn validate_keyframe(&self, key: &Keyframe) -> Result<(), ValidationError> {
+        if key.id.trim().is_empty() || self.keyframes.iter().any(|k| k.id == key.id) {
+            return Err(ValidationError::DuplicateId { id: key.id.clone() });
+        }
+        if key.time.as_ticks() < 0 || key.time.as_ticks() > self.duration.as_ticks() {
+            return Err(ValidationError::InvalidKeyframe);
+        }
+        let (min, max) = key.prop.range();
+        if !key.value.is_finite() || key.value < min || key.value > max {
+            return Err(ValidationError::InvalidKeyframe);
+        }
+        validate_easing(&key.easing)
+    }
+
+    /// Insert a keyframe, keeping the lane sorted by time (stable for
+    /// equal times). One call = one undo step at the editor layer.
+    pub fn add_keyframe(&mut self, key: Keyframe) -> Result<(), ValidationError> {
+        self.validate_keyframe(&key)?;
+        let pos = self
+            .keyframes
+            .partition_point(|k| k.time.as_ticks() <= key.time.as_ticks());
+        self.keyframes.insert(pos, key);
+        Ok(())
+    }
+
+    /// Move/resize one keyframe (drag in the lane). Re-sorts by time.
+    pub fn move_keyframe(
+        &mut self,
+        keyframe_id: &str,
+        new_time: MediaTime,
+        new_value: f32,
+    ) -> Result<(), ValidationError> {
+        let idx = self
+            .keyframes
+            .iter()
+            .position(|k| k.id == keyframe_id)
+            .ok_or(ValidationError::InvalidKeyframe)?;
+        let mut candidate = self.keyframes[idx].clone();
+        candidate.time = new_time;
+        candidate.value = new_value;
+        let (min, max) = candidate.prop.range();
+        if new_time.as_ticks() < 0
+            || new_time.as_ticks() > self.duration.as_ticks()
+            || !new_value.is_finite()
+            || new_value < min
+            || new_value > max
+        {
+            return Err(ValidationError::InvalidKeyframe);
+        }
+        self.keyframes[idx] = candidate;
+        self.keyframes.sort_by_key(|k| k.time.as_ticks());
+        Ok(())
+    }
+
+    /// Delete one keyframe by id.
+    pub fn delete_keyframe(&mut self, keyframe_id: &str) -> Result<(), ValidationError> {
+        let idx = self
+            .keyframes
+            .iter()
+            .position(|k| k.id == keyframe_id)
+            .ok_or(ValidationError::InvalidKeyframe)?;
+        self.keyframes.remove(idx);
+        Ok(())
+    }
+
+    /// Change one keyframe's easing (Linear/EaseIn/EaseOut/EaseInOut or
+    /// a cubic Bezier with x control points in `0..=1`).
+    pub fn set_keyframe_easing(
+        &mut self,
+        keyframe_id: &str,
+        easing: Easing,
+    ) -> Result<(), ValidationError> {
+        validate_easing(&easing)?;
+        let key = self
+            .keyframes
+            .iter_mut()
+            .find(|k| k.id == keyframe_id)
+            .ok_or(ValidationError::InvalidKeyframe)?;
+        key.easing = easing;
+        Ok(())
+    }
+
+    /// Index of the keyframe for `prop` at exactly `time` (diamond
+    /// toggle hit-test), if any.
+    #[must_use]
+    pub fn keyframe_index_at(&self, prop: AnimProp, time: MediaTime) -> Option<usize> {
+        self.keyframes
+            .iter()
+            .position(|k| k.prop == prop && k.time == time)
     }
 
     /// Field checks without overlap (shared by mutations + full validation).
@@ -222,6 +330,16 @@ impl Clip {
         if let Some(asset) = &self.asset_id {
             if asset.trim().is_empty() {
                 return Err(ValidationError::InvalidAssetRef { id: asset.clone() });
+            }
+        }
+        if let Some(group) = &self.link_group_id {
+            if group.trim().is_empty() {
+                return Err(ValidationError::InvalidLinkGroup);
+            }
+        }
+        if let Some(label) = &self.color_label {
+            if !COLOR_LABELS.contains(&label.as_str()) {
+                return Err(ValidationError::InvalidColorLabel);
             }
         }
         validate_clip_motion(self)?;
@@ -499,6 +617,24 @@ fn validate_clip_motion(clip: &Clip) -> Result<(), ValidationError> {
         }
         let (min, max) = key.prop.range();
         if !key.value.is_finite() || key.value < min || key.value > max {
+            return Err(ValidationError::InvalidKeyframe);
+        }
+        validate_easing(&key.easing)?;
+    }
+    Ok(())
+}
+
+/// Easing control points must keep the curve a function of time:
+/// Bezier x-coordinates in `0..=1` (y may overshoot), all finite.
+fn validate_easing(easing: &Easing) -> Result<(), ValidationError> {
+    if let Easing::Bezier { x1, y1, x2, y2 } = easing {
+        let ok = x1.is_finite()
+            && y1.is_finite()
+            && x2.is_finite()
+            && y2.is_finite()
+            && (0.0..=1.0).contains(x1)
+            && (0.0..=1.0).contains(x2);
+        if !ok {
             return Err(ValidationError::InvalidKeyframe);
         }
     }
@@ -941,6 +1077,125 @@ impl Project {
         validate_marker(&candidate)?;
         self.markers[idx] = candidate;
         Ok(())
+    }
+
+    /// First marker strictly after `at` (markers need not be sorted).
+    #[must_use]
+    pub fn next_marker(&self, at: MediaTime) -> Option<&Marker> {
+        self.markers
+            .iter()
+            .filter(|m| m.time.as_ticks() > at.as_ticks())
+            .min_by_key(|m| m.time.as_ticks())
+    }
+
+    /// Last marker strictly before `at` (markers need not be sorted).
+    #[must_use]
+    pub fn prev_marker(&self, at: MediaTime) -> Option<&Marker> {
+        self.markers
+            .iter()
+            .filter(|m| m.time.as_ticks() < at.as_ticks())
+            .max_by_key(|m| m.time.as_ticks())
+    }
+
+    /// All tracks in canonical order: main, overlay, audio.
+    fn all_tracks(&self) -> impl Iterator<Item = &Track> {
+        std::iter::once(&self.tracks.main)
+            .chain(self.tracks.overlay.iter())
+            .chain(self.tracks.audio.iter())
+    }
+
+    /// Link a clip into `group` (J/L selection) or unlink it (`None`).
+    /// Linked clips trim/move together; Alt-style independent edits
+    /// simply call the per-clip ops instead of the linked wrappers.
+    pub fn set_clip_link_group(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        group: Option<String>,
+    ) -> Result<(), ValidationError> {
+        if let Some(g) = &group {
+            if g.trim().is_empty() {
+                return Err(ValidationError::InvalidLinkGroup);
+            }
+        }
+        let (mut clip, _, _) = self.clip_mut(track_id, clip_id)?;
+        clip.link_group_id = group;
+        self.apply_updated(track_id, clip)
+    }
+
+    /// Every `(track_id, clip_id)` sharing the given clip's link group,
+    /// in canonical track order (the clip itself included). Empty when
+    /// the clip is unlinked.
+    #[must_use]
+    pub fn linked_clips(&self, track_id: &str, clip_id: &str) -> Vec<(String, String)> {
+        let Some(track) = self.tracks.find_track(track_id) else {
+            return Vec::new();
+        };
+        let Some(clip) = track.clips.iter().find(|c| c.id == clip_id) else {
+            return Vec::new();
+        };
+        let Some(group) = &clip.link_group_id else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for track in self.all_tracks() {
+            for c in &track.clips {
+                if c.link_group_id.as_ref() == Some(group) {
+                    out.push((track.id.clone(), c.id.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Sync offset of a clip inside its link group, in ticks: its start
+    /// minus the anchor member's start (anchor = earliest start, then
+    /// track/clip id for determinism). `0` for unlinked clips.
+    #[must_use]
+    pub fn link_sync_offset_ticks(&self, track_id: &str, clip_id: &str) -> i64 {
+        let members = self.linked_clips(track_id, clip_id);
+        if members.len() < 2 {
+            return 0;
+        }
+        let mut anchor: Option<(i64, String, String)> = None;
+        let mut own: Option<i64> = None;
+        for (tid, cid) in &members {
+            let Some(track) = self.tracks.find_track(tid) else {
+                continue;
+            };
+            let Some(clip) = track.clips.iter().find(|c| &c.id == cid) else {
+                continue;
+            };
+            let key = (clip.start.as_ticks(), tid.clone(), cid.clone());
+            if anchor.as_ref().is_none_or(|a| key < *a) {
+                anchor = Some(key.clone());
+            }
+            if tid == track_id && cid == clip_id {
+                own = Some(clip.start.as_ticks());
+            }
+        }
+        match (anchor, own) {
+            (Some((a, _, _)), Some(o)) => o - a,
+            _ => 0,
+        }
+    }
+
+    /// Set/clear a clip's editor color label (must be in
+    /// [`COLOR_LABELS`] when present).
+    pub fn set_clip_color_label(
+        &mut self,
+        track_id: &str,
+        clip_id: &str,
+        label: Option<String>,
+    ) -> Result<(), ValidationError> {
+        if let Some(l) = &label {
+            if !COLOR_LABELS.contains(&l.as_str()) {
+                return Err(ValidationError::InvalidColorLabel);
+            }
+        }
+        let (mut clip, _, _) = self.clip_mut(track_id, clip_id)?;
+        clip.color_label = label;
+        self.apply_updated(track_id, clip)
     }
 
     /// Move a clip across tracks, keeping duration/source/speed/volume.
@@ -1956,6 +2211,8 @@ mod tests {
             adjustment: None,
             tracking: None,
             multicam: None,
+            link_group_id: None,
+            color_label: None,
         }
     }
 
@@ -2762,5 +3019,128 @@ mod tests {
             p.tracks.main.add_clip(both).unwrap_err(),
             ValidationError::InvalidCompound { .. }
         ));
+    }
+
+    #[test]
+    fn keyframe_commands_add_move_delete_and_easing() {
+        let mut c = clip("k", "main", 0, 120_000);
+        let key = Keyframe {
+            id: "kf1".to_string(),
+            prop: AnimProp::Opacity,
+            time: MediaTime::from_ticks(60_000),
+            value: 0.5,
+            easing: Easing::Linear,
+        };
+        c.add_keyframe(key.clone()).unwrap();
+        // Duplicate id + out-of-range value are rejected.
+        assert!(c.add_keyframe(key).is_err());
+        let mut bad = Keyframe {
+            id: "kf2".to_string(),
+            prop: AnimProp::Opacity,
+            time: MediaTime::from_ticks(10),
+            value: 2.0,
+            easing: Easing::Linear,
+        };
+        assert!(matches!(
+            c.add_keyframe(bad.clone()),
+            Err(ValidationError::InvalidKeyframe)
+        ));
+        // Bezier x outside 0..=1 rejected; valid Bezier accepted.
+        bad.value = 0.5;
+        bad.easing = Easing::Bezier {
+            x1: 1.5,
+            y1: 0.0,
+            x2: 0.5,
+            y2: 1.0,
+        };
+        assert!(c.add_keyframe(bad).is_err());
+        assert_eq!(
+            c.keyframe_index_at(AnimProp::Opacity, MediaTime::from_ticks(60_000)),
+            Some(0)
+        );
+        c.set_keyframe_easing(
+            "kf1",
+            Easing::Bezier {
+                x1: 0.42,
+                y1: 0.0,
+                x2: 0.58,
+                y2: 1.0,
+            },
+        )
+        .unwrap();
+        c.move_keyframe("kf1", MediaTime::from_ticks(30_000), 0.25)
+            .unwrap();
+        assert_eq!(c.keyframes[0].time.as_ticks(), 30_000);
+        assert!((c.keyframes[0].value - 0.25).abs() < f32::EPSILON);
+        assert!(
+            c.move_keyframe("kf1", MediaTime::from_ticks(999_999), 0.5)
+                .is_err()
+        );
+        c.delete_keyframe("kf1").unwrap();
+        assert!(c.keyframes.is_empty());
+        assert!(c.delete_keyframe("kf1").is_err());
+    }
+
+    #[test]
+    fn link_groups_and_color_labels() {
+        let mut p = test_project();
+        let main_id = p.tracks.main.id.clone();
+        let audio = Track::new("aud", TrackKind::Audio, "Audio 1");
+        let audio_id = audio.id.clone();
+        p.tracks.audio.push(audio);
+        p.tracks
+            .main
+            .add_clip(clip("v1", &main_id, 0, 120_000))
+            .unwrap();
+        p.tracks.audio[0]
+            .add_clip(clip("a1", &audio_id, 60_000, 120_000))
+            .unwrap();
+        // Unlinked by default: no members, zero offset.
+        assert!(p.linked_clips(&main_id, "v1").is_empty());
+        assert_eq!(p.link_sync_offset_ticks(&main_id, "v1"), 0);
+        p.set_clip_link_group(&main_id, "v1", Some("g1".to_string()))
+            .unwrap();
+        p.set_clip_link_group(&audio_id, "a1", Some("g1".to_string()))
+            .unwrap();
+        assert_eq!(p.linked_clips(&main_id, "v1").len(), 2);
+        assert_eq!(p.link_sync_offset_ticks(&audio_id, "a1"), 60_000);
+        assert_eq!(p.link_sync_offset_ticks(&main_id, "v1"), 0);
+        assert!(
+            p.set_clip_link_group(&main_id, "v1", Some(" ".to_string()))
+                .is_err()
+        );
+        p.set_clip_link_group(&main_id, "v1", None).unwrap();
+        assert_eq!(p.linked_clips(&audio_id, "a1").len(), 1);
+        // Color labels: known set only.
+        p.set_clip_color_label(&main_id, "v1", Some("blue".to_string()))
+            .unwrap();
+        assert!(matches!(
+            p.set_clip_color_label(&main_id, "v1", Some("neon".to_string())),
+            Err(ValidationError::InvalidColorLabel)
+        ));
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn marker_next_prev_navigation() {
+        let mut p = test_project();
+        p.add_marker("m2", MediaTime::from_ticks(200_000), Some("B"))
+            .unwrap();
+        p.add_marker("m1", MediaTime::from_ticks(100_000), Some("A"))
+            .unwrap();
+        p.add_marker("m3", MediaTime::from_ticks(300_000), Some("C"))
+            .unwrap();
+        let at = |t: i64| MediaTime::from_ticks(t);
+        assert_eq!(p.next_marker(at(0)).map(|m| m.id.as_str()), Some("m1"));
+        assert_eq!(
+            p.next_marker(at(100_000)).map(|m| m.id.as_str()),
+            Some("m2")
+        );
+        assert!(p.next_marker(at(300_000)).is_none());
+        assert_eq!(
+            p.prev_marker(at(300_000)).map(|m| m.id.as_str()),
+            Some("m2")
+        );
+        assert!(p.prev_marker(at(100_000)).is_none());
     }
 }

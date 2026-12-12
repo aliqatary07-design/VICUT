@@ -6980,11 +6980,13 @@ dependencies = [
  "image",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "vicut-audio",
  "vicut-core",
  "vicut-engine-api",
  "vicut-gpu",
  "vicut-media",
+ "vicut-text",
  "winresource",
 ]
 
