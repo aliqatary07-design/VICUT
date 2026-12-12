@@ -7006,6 +7006,7 @@ dependencies = [
 name = "vicut-gpu"
 version = "0.1.0"
 dependencies = [
+ "naga 26.0.0",
  "vicut-core",
  "vicut-engine-api",
  "wgpu",

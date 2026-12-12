@@ -13,3 +13,8 @@ path = "src/lib.rs"
 vicut-core = { path = "../core" }
 vicut-engine-api = { path = "../engine-api" }
 wgpu = "26"
+
+# Same naga wgpu 26 embeds; used by the shader validation test so a
+# WGSL layout/type regression fails in CI before any device is touched.
+[dev-dependencies]
+naga = { version = "26", features = ["wgsl-in"] }
