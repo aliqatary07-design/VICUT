@@ -63,7 +63,6 @@ pub fn theme_mode() -> ThemeMode {
         .get_or_init(|| std::sync::Mutex::new(ThemeMode::default()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
 }
 
 pub fn set_theme_mode(mode: ThemeMode) {
