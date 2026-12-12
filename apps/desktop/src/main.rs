@@ -39,6 +39,16 @@ fn with_editor(cx: &mut App, mut f: impl FnMut(&mut EditorState)) {
     });
 }
 
+/// Editing/transport shortcuts stand down while the Settings modal owns
+/// the window (native menus still dispatch, matching the web palette rule).
+fn with_editor_enabled(cx: &mut App, f: impl FnMut(&mut EditorState)) {
+    let editor = cx.global::<ActiveEditor>().0.clone();
+    if editor.read(cx).show_settings {
+        return;
+    }
+    with_editor(cx, f);
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     {
@@ -88,6 +98,8 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Split at Playhead", SplitAtPlayhead),
                     MenuItem::action("Delete Selection", DeleteSelected),
+                    MenuItem::action("Ripple Delete", RippleDelete),
+                    MenuItem::action("Duplicate Clip", DuplicateClip),
                 ],
             },
             Menu {
@@ -124,11 +136,19 @@ fn main() {
             KeyBinding::new("secondary-shift-e", ExportPlanJson, None),
             KeyBinding::new("space", PlayPause, None),
             KeyBinding::new("secondary-z", Undo, None),
+            KeyBinding::new("secondary-y", Redo, None),
             KeyBinding::new("secondary-shift-z", Redo, None),
             KeyBinding::new("s", SplitAtPlayhead, None),
+            KeyBinding::new("b", SplitAtPlayhead, None),
             KeyBinding::new("secondary-b", SplitAtPlayhead, None),
+            KeyBinding::new("j", SeekBackSecond, None),
+            KeyBinding::new("k", PausePlayback, None),
+            KeyBinding::new("l", PlayOnly, None),
             KeyBinding::new("delete", DeleteSelected, None),
             KeyBinding::new("backspace", DeleteSelected, None),
+            KeyBinding::new("shift-delete", RippleDelete, None),
+            KeyBinding::new("shift-backspace", RippleDelete, None),
+            KeyBinding::new("secondary-d", DuplicateClip, None),
             KeyBinding::new("up", PrevEdit, None),
             KeyBinding::new("down", NextEdit, None),
             KeyBinding::new("left", StepBack, None),
@@ -137,6 +157,10 @@ fn main() {
             KeyBinding::new("shift-right", SeekForwardSecond, None),
             KeyBinding::new("secondary-=", ZoomIn, None),
             KeyBinding::new("secondary--", ZoomOut, None),
+            KeyBinding::new("=", ZoomIn, None),
+            KeyBinding::new("shift-=", ZoomIn, None),
+            KeyBinding::new("+", ZoomIn, None),
+            KeyBinding::new("-", ZoomOut, None),
             KeyBinding::new("home", SeekStart, None),
             KeyBinding::new("end", SeekEnd, None),
             KeyBinding::new("m", AddMarker, None),
@@ -234,47 +258,80 @@ fn register_action_handlers(cx: &mut App) {
         let editor = cx.global::<ActiveEditor>().0.clone();
         dialogs::export_mp4_dialog(editor, cx);
     });
-    cx.on_action::<CancelExport>(|_, cx| with_editor(cx, |e| e.cancel_export()));
-    cx.on_action::<PlayPause>(|_, cx| with_editor(cx, |e| e.toggle_play()));
-    cx.on_action::<Stop>(|_, cx| with_editor(cx, |e| e.stop()));
+    cx.on_action::<CancelExport>(|_, cx| with_editor_enabled(cx, |e| e.cancel_export()));
+    cx.on_action::<PlayPause>(|_, cx| with_editor_enabled(cx, |e| e.toggle_play()));
+    cx.on_action::<PlayOnly>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if !e.playing {
+                e.toggle_play();
+            }
+        })
+    });
+    cx.on_action::<PausePlayback>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if e.playing {
+                // Pause in place — position and buffered audio survive.
+                e.toggle_play();
+            }
+        })
+    });
+    cx.on_action::<Stop>(|_, cx| with_editor_enabled(cx, |e| e.stop()));
     cx.on_action::<SplitAtPlayhead>(|_, cx| {
-        with_editor(cx, |e| {
+        with_editor_enabled(cx, |e| {
             if let Err(message) = e.split_at_playhead() {
                 e.status = message;
             }
         })
     });
     cx.on_action::<DeleteSelected>(|_, cx| {
-        with_editor(cx, |e| {
+        with_editor_enabled(cx, |e| {
             if let Err(message) = e.remove_selected() {
                 e.status = message;
             }
         })
     });
+    cx.on_action::<RippleDelete>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.remove_selected_ripple() {
+                e.status = message;
+            }
+        })
+    });
+    cx.on_action::<DuplicateClip>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.duplicate_selected() {
+                e.status = message;
+            }
+        })
+    });
     cx.on_action::<Undo>(|_, cx| {
-        with_editor(cx, |e| {
+        with_editor_enabled(cx, |e| {
             e.undo();
         });
     });
     cx.on_action::<Redo>(|_, cx| {
-        with_editor(cx, |e| {
+        with_editor_enabled(cx, |e| {
             e.redo();
         });
     });
-    cx.on_action::<SeekStart>(|_, cx| with_editor(cx, |e| e.seek_to_start()));
-    cx.on_action::<SeekEnd>(|_, cx| with_editor(cx, |e| e.seek_to_end()));
-    cx.on_action::<StepBack>(|_, cx| with_editor(cx, |e| e.step_frames(-1)));
-    cx.on_action::<StepForward>(|_, cx| with_editor(cx, |e| e.step_frames(1)));
-    cx.on_action::<SeekBackSecond>(|_, cx| with_editor(cx, |e| e.seek_by_seconds(-1)));
-    cx.on_action::<SeekForwardSecond>(|_, cx| with_editor(cx, |e| e.seek_by_seconds(1)));
-    cx.on_action::<PrevEdit>(|_, cx| with_editor(cx, |e| e.go_to_prev_edit()));
-    cx.on_action::<NextEdit>(|_, cx| with_editor(cx, |e| e.go_to_next_edit()));
-    cx.on_action::<AddMarker>(|_, cx| with_editor(cx, |e| e.add_marker_at_playhead(None)));
-    cx.on_action::<ToggleSnap>(|_, cx| with_editor(cx, |e| e.timeline.snap = !e.timeline.snap));
+    cx.on_action::<SeekStart>(|_, cx| with_editor_enabled(cx, |e| e.seek_to_start()));
+    cx.on_action::<SeekEnd>(|_, cx| with_editor_enabled(cx, |e| e.seek_to_end()));
+    cx.on_action::<StepBack>(|_, cx| with_editor_enabled(cx, |e| e.step_frames(-1)));
+    cx.on_action::<StepForward>(|_, cx| with_editor_enabled(cx, |e| e.step_frames(1)));
+    cx.on_action::<SeekBackSecond>(|_, cx| with_editor_enabled(cx, |e| e.seek_by_seconds(-1)));
+    cx.on_action::<SeekForwardSecond>(|_, cx| with_editor_enabled(cx, |e| e.seek_by_seconds(1)));
+    cx.on_action::<PrevEdit>(|_, cx| with_editor_enabled(cx, |e| e.go_to_prev_edit()));
+    cx.on_action::<NextEdit>(|_, cx| with_editor_enabled(cx, |e| e.go_to_next_edit()));
+    cx.on_action::<AddMarker>(|_, cx| {
+        with_editor_enabled(cx, |e| e.add_marker_at_playhead(None));
+    });
+    cx.on_action::<ToggleSnap>(|_, cx| {
+        with_editor_enabled(cx, |e| e.timeline.snap = !e.timeline.snap);
+    });
     cx.on_action::<ZoomIn>(|_, cx| {
-        with_editor(cx, |e| e.timeline.set_zoom(e.timeline.px_per_second * 1.25))
+        with_editor_enabled(cx, |e| e.timeline.set_zoom(e.timeline.px_per_second * 1.25));
     });
     cx.on_action::<ZoomOut>(|_, cx| {
-        with_editor(cx, |e| e.timeline.set_zoom(e.timeline.px_per_second / 1.25))
+        with_editor_enabled(cx, |e| e.timeline.set_zoom(e.timeline.px_per_second / 1.25));
     });
 }

@@ -45,6 +45,16 @@ pub fn px_to_ticks(px: f64, px_per_second: f64) -> i64 {
         .max(0.0) as i64
 }
 
+/// Active timeline pointer tool (toolbar toggle, not journaled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimelineTool {
+    /// Click selects a clip; drag moves/trims.
+    #[default]
+    Select,
+    /// Click a clip splits it at the clicked tick.
+    Razor,
+}
+
 /// Timeline view-model: where the playhead is and how the lane is drawn.
 #[derive(Clone, Debug)]
 pub struct TimelineState {
@@ -53,6 +63,8 @@ pub struct TimelineState {
     pub snap: bool,
     /// Selected clip ids (project-wide id space, like the web validator).
     pub selection: Vec<String>,
+    /// Pointer tool selected in the timeline toolbar.
+    pub tool: TimelineTool,
 }
 
 impl Default for TimelineState {
@@ -62,6 +74,7 @@ impl Default for TimelineState {
             px_per_second: DEFAULT_PX_PER_SECOND,
             snap: true,
             selection: Vec::new(),
+            tool: TimelineTool::Select,
         }
     }
 }

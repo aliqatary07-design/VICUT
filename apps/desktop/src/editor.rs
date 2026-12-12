@@ -1059,18 +1059,75 @@ impl EditorState {
         }
     }
 
+    /// Razor at the playhead. A selected clip that crosses the playhead
+    /// wins; otherwise the top clip under it is split (main → overlay →
+    /// audio), so `S`/`B` behave like every NLE. One checkpoint either way.
     pub fn split_at_playhead(&mut self) -> Result<(), String> {
         let at = self.timeline.playhead_ticks;
-        let target = self
-            .find_clip_at_playhead()
-            .map(|(track_id, clip_id)| (track_id, clip_id));
-        match target {
+        if !self.timeline.selection.is_empty() {
+            let mut target = None;
+            for clip_id in self.timeline.selection.clone() {
+                if let Some((track_id, start, end)) = self.clip_location(&clip_id)
+                    && at > start
+                    && at < end
+                {
+                    target = Some((track_id, clip_id));
+                    break;
+                }
+            }
+            let Some((track_id, clip_id)) = target else {
+                return Err("selected clip does not cross the playhead".to_string());
+            };
+            self.split_clip_at(&track_id, &clip_id, at)?;
+            return Ok(());
+        }
+        match self.find_clip_at_playhead() {
             Some((track_id, clip_id)) => {
                 self.split_clip_at(&track_id, &clip_id, at)?;
                 Ok(())
             }
             None => Err("no clip under the playhead".to_string()),
         }
+    }
+
+    /// Host lane plus timeline bounds for a clip id, in deterministic
+    /// paint order (main → overlays → audio lanes).
+    fn clip_location(&self, clip_id: &str) -> Option<(String, i64, i64)> {
+        [&self.project.tracks.main]
+            .into_iter()
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+            .find_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == clip_id)
+                    .map(|clip| {
+                        (
+                            track.id.clone(),
+                            clip.start.as_ticks(),
+                            clip.end().as_ticks(),
+                        )
+                    })
+            })
+    }
+
+    /// Sidecar ids of a compound clip's children, collected before the
+    /// core removes the parent so their payloads can be dropped too.
+    fn nested_compound_children(&self, track_id: &str, clip_id: &str) -> Vec<String> {
+        self.project
+            .tracks
+            .find_track(track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == clip_id))
+            .and_then(|clip| clip.compound.as_ref())
+            .map(|compound| {
+                compound
+                    .clips
+                    .iter()
+                    .map(|child| child.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn find_clip_at_playhead(&self) -> Option<(String, String)> {
@@ -1160,21 +1217,7 @@ impl EditorState {
     }
 
     pub fn remove_clip(&mut self, track_id: &str, clip_id: &str) -> Result<(), String> {
-        // Collect nested sidecar ids before the core drops the clip.
-        let nested: Vec<String> = self
-            .project
-            .tracks
-            .find_track(track_id)
-            .and_then(|t| t.clips.iter().find(|c| c.id == clip_id))
-            .and_then(|c| c.compound.as_ref())
-            .map(|compound| {
-                compound
-                    .clips
-                    .iter()
-                    .map(|child| child.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let nested = self.nested_compound_children(track_id, clip_id);
         let saved_future = self.checkpoint();
         match self.project.remove_clip(track_id, clip_id) {
             Ok(()) => {
@@ -1317,27 +1360,128 @@ impl EditorState {
         )
     }
 
+    /// Delete every selected clip as ONE undo step. Ids are resolved to
+    /// their host lanes up front so the batch never journals half a delete;
+    /// stale selections (clip already gone) are skipped.
     pub fn remove_selected(&mut self) -> Result<usize, String> {
-        let selected = self.timeline.selection.clone();
-        if selected.is_empty() {
-            return Err("nothing selected".to_string());
-        }
-        // Resolve each selected clip to its host lane first (all-or-nothing
-        // would need a batch op; sequential removes report the first error).
+        let targets = self.resolve_selection_targets()?;
+        let saved_future = self.checkpoint();
         let mut removed = 0;
-        for clip_id in selected {
-            let host = [&self.project.tracks.main]
-                .into_iter()
-                .chain(self.project.tracks.overlay.iter())
-                .chain(self.project.tracks.audio.iter())
-                .find(|t| t.clips.iter().any(|c| c.id == clip_id))
-                .map(|t| t.id.clone());
-            if let Some(track_id) = host {
-                self.remove_clip(&track_id, &clip_id)?;
-                removed += 1;
+        for (track_id, clip_id) in &targets {
+            let nested = self.nested_compound_children(track_id, clip_id);
+            match self.project.remove_clip(track_id, clip_id) {
+                Ok(()) => {
+                    self.extras.drop_clip(clip_id);
+                    for child in nested {
+                        self.extras.compound_child_extra.remove(&child);
+                    }
+                    removed += 1;
+                }
+                Err(err) => {
+                    self.rollback(saved_future);
+                    return Err(Self::validation_message(err));
+                }
             }
         }
+        self.timeline.clear_selection();
+        self.dirty = true;
+        self.status = if removed == 1 {
+            "Deleted clip.".to_string()
+        } else {
+            format!("Deleted {removed} clips.")
+        };
         Ok(removed)
+    }
+
+    /// Delete the selection and close the gaps on each clip's own lane
+    /// (`Project::ripple_delete` also shifts following transitions). One
+    /// checkpoint for the whole batch.
+    pub fn remove_selected_ripple(&mut self) -> Result<usize, String> {
+        let targets = self.resolve_selection_targets()?;
+        let saved_future = self.checkpoint();
+        let mut removed = 0;
+        for (track_id, clip_id) in &targets {
+            let nested = self.nested_compound_children(track_id, clip_id);
+            match self.project.ripple_delete(track_id, clip_id) {
+                Ok(()) => {
+                    self.extras.drop_clip(clip_id);
+                    for child in nested {
+                        self.extras.compound_child_extra.remove(&child);
+                    }
+                    removed += 1;
+                }
+                Err(err) => {
+                    self.rollback(saved_future);
+                    return Err(Self::validation_message(err));
+                }
+            }
+        }
+        self.timeline.clear_selection();
+        self.dirty = true;
+        self.status = format!("Ripple-deleted {removed} clip(s).");
+        Ok(removed)
+    }
+
+    /// Duplicate the first selected clip directly after its end on the same
+    /// lane (one checkpoint). Overlaps/locked lanes surface the validator
+    /// message and roll the checkpoint back.
+    pub fn duplicate_selected(&mut self) -> Result<String, String> {
+        let Some(original_id) = self.timeline.selection.first().cloned() else {
+            return Err("nothing selected".to_string());
+        };
+        let Some((track_id, _, _)) = self.clip_location(&original_id) else {
+            return Err("selected clip is no longer on the timeline".to_string());
+        };
+        let Some(original) = self
+            .project
+            .tracks
+            .find_track(&track_id)
+            .and_then(|track| track.clips.iter().find(|clip| clip.id == original_id))
+            .cloned()
+        else {
+            return Err("selected clip is no longer on the timeline".to_string());
+        };
+        let new_id = self.next_id("clip");
+        let start = original.end();
+        let mut copy = original.clone();
+        copy.id = new_id.clone();
+        copy.name = format!("{} copy", original.name);
+        copy.start = start;
+        let saved_future = self.checkpoint();
+        match self.project.add_clip(copy) {
+            Ok(()) => {
+                self.extras.fork_clip(&original_id, &new_id);
+                self.timeline.select(&new_id);
+                self.dirty = true;
+                self.status = "Duplicated clip.".to_string();
+                Ok(new_id)
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Selected clip ids resolved to host lanes (skipping ids that are no
+    /// longer anywhere in the project).
+    fn resolve_selection_targets(&self) -> Result<Vec<(String, String)>, String> {
+        if self.timeline.selection.is_empty() {
+            return Err("nothing selected".to_string());
+        }
+        let targets: Vec<(String, String)> = self
+            .timeline
+            .selection
+            .iter()
+            .filter_map(|clip_id| {
+                self.clip_location(clip_id)
+                    .map(|(track_id, _, _)| (track_id, clip_id.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return Err("nothing selected".to_string());
+        }
+        Ok(targets)
     }
 
     pub fn set_track_flags(

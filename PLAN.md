@@ -47,14 +47,16 @@ pass; 4–6 are the remaining path to v1.0.
       override + Auto-Detect & Test, default export dir, default FPS/res,
       auto-save interval, snap default, Indigo Dark / Ice-White Light themes
 
-## Milestone 4 — Core Editing Polish ⏳
+## Milestone 4 — Core Editing Polish ✅
 
-- [ ] Razor/split tool + ripple delete, undo/redo polish
-- [ ] Drag-and-drop media import from Windows Explorer
-- [ ] Keyboard shortcuts: `Space`, `J/K/L`, `Ctrl+Z/Y`, `S`/`B` split,
+- [x] Razor/split tool + ripple delete, undo/redo polish
+- [x] Drag-and-drop media import from Windows Explorer
+- [x] Keyboard shortcuts: `Space`, `J/K/L`, `Ctrl+Z/Y`, `S`/`B` split,
       `Delete`, `+/-` zoom
-- [ ] Smooth scrubbing, proxy/preview caching
-- [ ] Duplicate clip, slip/slide refinements
+- [x] Smooth scrubbing over the bounded preview LRU cache (proxy
+      transcoding remains a future performance item)
+- [x] Duplicate clip (slip/slide core ops exist; inspector wiring is
+      Milestone 5 polish)
 
 ## Milestone 5 — Creative Tools & Presets ⏳
 

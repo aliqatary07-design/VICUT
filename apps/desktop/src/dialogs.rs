@@ -267,6 +267,27 @@ pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
     .detach();
 }
 
+/// Explorer drop / paste path list: same import + hydration pipeline as the
+/// native picker, so dropped files probe and thumbnail exactly like picked
+/// ones. Empty drops are ignored.
+pub fn import_dropped_media(editor: Entity<EditorState>, paths: Vec<PathBuf>, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    let (assets, _failures) = editor.update(cx, |editor, cx| {
+        let outcome = editor.import_paths(&paths);
+        cx.notify();
+        outcome
+    });
+    if assets.is_empty() {
+        return;
+    }
+    cx.spawn(async move |mut cx| {
+        hydrate_assets(editor.clone(), &mut cx, assets);
+    })
+    .detach();
+}
+
 /// Background enrichment shared by import, project-open hydration, and
 /// asset relink: probe A/V metadata, then decode a bin thumbnail (video
 /// frame / still) and waveform peaks (audio-bearing media) per asset,

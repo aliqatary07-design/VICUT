@@ -16,9 +16,10 @@ use gpui::{
 };
 
 use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label};
+use crate::dialogs;
 use crate::editor::EditorState;
 use crate::theme::ActiveTheme;
-use crate::timeline_state;
+use crate::timeline_state::{self, TimelineTool};
 
 const HEADER_W: f32 = 96.0;
 const RULER_H: f32 = 20.0;
@@ -56,6 +57,8 @@ pub(crate) struct TimelinePanel {
     editor: Entity<EditorState>,
     _subscription: Subscription,
     drag: Option<DragState>,
+    /// Ruler drag in progress: mouse-moves scrub the playhead.
+    scrubbing: bool,
     scroll_handle: ScrollHandle,
 }
 
@@ -66,13 +69,20 @@ impl TimelinePanel {
             editor,
             _subscription: subscription,
             drag: None,
+            scrubbing: false,
             scroll_handle: ScrollHandle::new(),
         }
     }
 
     /// Update the drag preview from a mouse-move (delta-based, snapped).
+    /// While the ruler is held, the same move scrubs the playhead instead.
     fn update_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !event.dragging() {
+            return;
+        }
+        if self.scrubbing {
+            let window_x: f32 = event.position.x.into();
+            self.seek_to_window_x(window_x, cx);
             return;
         }
         let Some(drag) = &mut self.drag else {
@@ -128,6 +138,7 @@ impl TimelinePanel {
     /// Commit the drag as exactly one editor edit (one undo checkpoint).
     /// A drag that never moved commits nothing.
     fn commit_drag(&mut self, cx: &mut Context<Self>) {
+        self.scrubbing = false;
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -153,9 +164,9 @@ impl TimelinePanel {
         });
     }
 
-    /// Seek from a window-space click x, accounting for the scroll
+    /// Timeline tick under a window-space x, accounting for the scroll
     /// container's on-screen bounds and current scroll offset.
-    fn seek_to_window_x(&self, window_x: f32, cx: &mut Context<Self>) {
+    fn ticks_at_window_x(&self, window_x: f32, cx: &Context<Self>) -> i64 {
         let bounds = self.scroll_handle.bounds();
         let origin_x: f32 = bounds.origin.x.into();
         // Before the first paint the handle has no bounds yet; fall back
@@ -167,8 +178,13 @@ impl TimelinePanel {
         };
         let offset_x: f32 = self.scroll_handle.offset().x.into();
         let content_px = (window_x - origin_x - offset_x) as f64;
+        timeline_state::px_to_ticks(content_px, self.editor.read(cx).timeline.px_per_second)
+    }
+
+    /// Seek from a window-space click x (ruler click/drag, empty lane click).
+    fn seek_to_window_x(&self, window_x: f32, cx: &mut Context<Self>) {
+        let ticks = self.ticks_at_window_x(window_x, cx);
         self.editor.update(cx, |editor, cx| {
-            let ticks = timeline_state::px_to_ticks(content_px, editor.timeline.px_per_second);
             editor.seek(ticks);
             editor.after_playhead_move(cx);
             cx.notify();
@@ -483,6 +499,22 @@ impl Render for TimelinePanel {
                                 // seek via the lane handler underneath.
                                 cx.stop_propagation();
                                 let x: f32 = event.position.x.into();
+                                // Razor tool: clicking a clip cuts it at
+                                // the exact tick under the cursor (no drag).
+                                if panel.editor.read(cx).timeline.tool == TimelineTool::Razor {
+                                    let ticks = panel.ticks_at_window_x(x, cx);
+                                    if ticks > body_start && ticks < body_end {
+                                        panel.editor.update(cx, |editor, cx| {
+                                            if let Err(message) =
+                                                editor.split_clip_at(&body_track, &body_id, ticks)
+                                            {
+                                                editor.status = message;
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                    return;
+                                }
                                 panel.drag = Some(DragState {
                                     kind: DragKind::Move,
                                     clip_id: body_id.clone(),
@@ -518,6 +550,7 @@ impl Render for TimelinePanel {
                 MouseButton::Left,
                 cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
                     let x: f32 = event.position.x.into();
+                    panel.scrubbing = true;
                     panel.seek_to_window_x(x, cx);
                 }),
             )
@@ -532,13 +565,19 @@ impl Render for TimelinePanel {
             }));
 
         let snap = state.timeline.snap;
+        let tool = state.timeline.tool;
         let snap_editor = self.editor.clone();
+        let select_tool_editor = self.editor.clone();
+        let razor_tool_editor = self.editor.clone();
         let zoom_in_editor = self.editor.clone();
         let zoom_out_editor = self.editor.clone();
         let split_editor = self.editor.clone();
         let delete_editor = self.editor.clone();
+        let ripple_delete_editor = self.editor.clone();
+        let duplicate_editor = self.editor.clone();
         let add_video_editor = self.editor.clone();
         let add_audio_editor = self.editor.clone();
+        let drop_editor = self.editor.clone();
 
         div()
             .flex()
@@ -549,6 +588,9 @@ impl Render for TimelinePanel {
             .text_color(colors.card_foreground)
             .border_t_1()
             .border_color(colors.border)
+            .on_drop::<gpui::ExternalPaths>(move |paths, _window, cx| {
+                dialogs::import_dropped_media(drop_editor.clone(), paths.paths().to_vec(), cx);
+            })
             .child(
                 div()
                     .flex()
@@ -566,6 +608,43 @@ impl Render for TimelinePanel {
                                 move |_, _, cx| {
                                     editor.update(cx, |e, cx| {
                                         e.timeline.snap = !e.timeline.snap;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-select", "Select")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Select {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = select_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Select;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-tool-razor", "Razor")
+                            .size(ButtonSize::Small)
+                            .variant(if tool == TimelineTool::Razor {
+                                ButtonVariant::Default
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_click({
+                                let editor = razor_tool_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        e.timeline.tool = TimelineTool::Razor;
+                                        e.status = "Razor: click a clip to split it.".to_string();
                                         cx.notify();
                                     })
                                 }
@@ -620,6 +699,36 @@ impl Render for TimelinePanel {
                                 move |_, _, cx| {
                                     editor.update(cx, |e, cx| {
                                         if let Err(message) = e.remove_selected() {
+                                            e.status = message;
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-ripple-delete", "Ripple Delete")
+                            .size(ButtonSize::Small)
+                            .on_click({
+                                let editor = ripple_delete_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        if let Err(message) = e.remove_selected_ripple() {
+                                            e.status = message;
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("timeline-duplicate", "Duplicate")
+                            .size(ButtonSize::Small)
+                            .on_click({
+                                let editor = duplicate_editor.clone();
+                                move |_, _, cx| {
+                                    editor.update(cx, |e, cx| {
+                                        if let Err(message) = e.duplicate_selected() {
                                             e.status = message;
                                         }
                                         cx.notify();

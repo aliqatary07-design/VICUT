@@ -214,6 +214,7 @@ impl Render for Browser {
         }
 
         let import_editor = self.editor.clone();
+        let drop_editor = self.editor.clone();
         div()
             .flex()
             .flex_col()
@@ -224,6 +225,9 @@ impl Render for Browser {
             .border_color(colors.sidebar_border)
             .bg(colors.sidebar)
             .text_color(colors.sidebar_foreground)
+            .on_drop::<gpui::ExternalPaths>(move |paths, _window, cx| {
+                dialogs::import_dropped_media(drop_editor.clone(), paths.paths().to_vec(), cx);
+            })
             .child(
                 div()
                     .flex()
