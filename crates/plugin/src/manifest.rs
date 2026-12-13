@@ -156,9 +156,9 @@ impl Capability {
             | Capability::ProjectValidate
             | Capability::ProjectInspect => CapabilityGroup::Project,
 
-            Capability::TimelineRead
-            | Capability::TimelineWrite
-            | Capability::TimelinePlayback => CapabilityGroup::Timeline,
+            Capability::TimelineRead | Capability::TimelineWrite | Capability::TimelinePlayback => {
+                CapabilityGroup::Timeline
+            }
 
             Capability::MediaRead
             | Capability::MediaWrite
@@ -181,19 +181,15 @@ impl Capability {
             | Capability::FsReadTemp
             | Capability::FsWriteTemp => CapabilityGroup::FileSystem,
 
-            Capability::NetFetch
-            | Capability::NetWebSocket => CapabilityGroup::Network,
+            Capability::NetFetch | Capability::NetWebSocket => CapabilityGroup::Network,
 
             Capability::BackgroundTask => CapabilityGroup::Background,
 
-            Capability::ClipboardRead
-            | Capability::ClipboardWrite => CapabilityGroup::Clipboard,
+            Capability::ClipboardRead | Capability::ClipboardWrite => CapabilityGroup::Clipboard,
 
-            Capability::SettingsRead
-            | Capability::SettingsWrite => CapabilityGroup::Settings,
+            Capability::SettingsRead | Capability::SettingsWrite => CapabilityGroup::Settings,
 
-            Capability::LogWrite
-            | Capability::TelemetryEvent => CapabilityGroup::Telemetry,
+            Capability::LogWrite | Capability::TelemetryEvent => CapabilityGroup::Telemetry,
         }
     }
 }
@@ -441,7 +437,10 @@ fn is_valid_plugin_id(id: &str) -> bool {
             return false;
         }
         // Allow alphanumeric, hyphen, underscore
-        if !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return false;
         }
     }

@@ -6,14 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use vicut_core::{
-    Clip, ClipTransition, ClipTransform, ClipTimeMap, FrameRate, MediaTime, Project,
-    Track, TrackKind, Background, CaptionCue, CaptionStyle, Marker,
-};
 use vicut_core::advanced::{AdjustmentContent, CompoundContent, MotionTrack, MulticamContent};
 use vicut_core::effects::Effect;
 use vicut_core::motion::Keyframe;
 use vicut_core::text::TextStyle;
+use vicut_core::{
+    Background, CaptionCue, CaptionStyle, Clip, ClipTimeMap, ClipTransform, ClipTransition,
+    FrameRate, Marker, MediaTime, Project, Track, TrackKind,
+};
 
 /// API version this surface targets
 pub const API_VERSION: &str = "1.0";
@@ -234,17 +234,56 @@ pub struct ClipUpdateOptions {
 pub trait TimelineApi {
     // Clip operations
     fn add_clip(&self, project: ProjectHandle, options: ClipCreateOptions) -> PluginResult<String>; // returns clip ID
-    fn remove_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str) -> PluginResult<()>;
-    fn update_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, options: ClipUpdateOptions) -> PluginResult<()>;
-    fn move_clip(&self, project: ProjectHandle, clip_id: &str, new_track_id: &str, new_start_ticks: i64) -> PluginResult<()>;
-    fn split_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, at_ticks: i64) -> PluginResult<String>; // returns new clip ID
-    fn duplicate_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, new_start_ticks: i64) -> PluginResult<String>;
+    fn remove_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+    ) -> PluginResult<()>;
+    fn update_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        options: ClipUpdateOptions,
+    ) -> PluginResult<()>;
+    fn move_clip(
+        &self,
+        project: ProjectHandle,
+        clip_id: &str,
+        new_track_id: &str,
+        new_start_ticks: i64,
+    ) -> PluginResult<()>;
+    fn split_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        at_ticks: i64,
+    ) -> PluginResult<String>; // returns new clip ID
+    fn duplicate_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        new_start_ticks: i64,
+    ) -> PluginResult<String>;
 
     // Track operations
-    fn add_track(&self, project: ProjectHandle, kind: TrackKind, name: &str) -> PluginResult<String>;
+    fn add_track(
+        &self,
+        project: ProjectHandle,
+        kind: TrackKind,
+        name: &str,
+    ) -> PluginResult<String>;
     fn remove_track(&self, project: ProjectHandle, track_id: &str) -> PluginResult<()>;
     fn rename_track(&self, project: ProjectHandle, track_id: &str, name: &str) -> PluginResult<()>;
-    fn set_track_flags(&self, project: ProjectHandle, track_id: &str, flags: TrackFlags) -> PluginResult<()>;
+    fn set_track_flags(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        flags: TrackFlags,
+    ) -> PluginResult<()>;
 
     // Undo/redo
     fn undo(&self, project: ProjectHandle) -> PluginResult<()>;
@@ -298,12 +337,26 @@ pub struct ImportOptions {
 }
 
 pub trait MediaApi {
-    fn list_assets(&self, project: ProjectHandle, kind: Option<AssetKind>) -> PluginResult<Vec<AssetInfo>>;
+    fn list_assets(
+        &self,
+        project: ProjectHandle,
+        kind: Option<AssetKind>,
+    ) -> PluginResult<Vec<AssetInfo>>;
     fn get_asset(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<AssetInfo>;
-    fn import_asset(&self, project: ProjectHandle, path: &str, options: ImportOptions) -> PluginResult<AssetHandle>;
+    fn import_asset(
+        &self,
+        project: ProjectHandle,
+        path: &str,
+        options: ImportOptions,
+    ) -> PluginResult<AssetHandle>;
     fn remove_asset(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<()>;
     fn get_asset_path(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<String>;
-    fn generate_proxy(&self, project: ProjectHandle, asset_id: &str, profile: &str) -> PluginResult<TaskHandle>;
+    fn generate_proxy(
+        &self,
+        project: ProjectHandle,
+        asset_id: &str,
+        profile: &str,
+    ) -> PluginResult<TaskHandle>;
 }
 
 // ============================================================================
@@ -349,7 +402,10 @@ pub enum Resolution {
     P1080,
     #[serde(rename = "4k")]
     P4k,
-    Custom { width: u32, height: u32 },
+    Custom {
+        width: u32,
+        height: u32,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,7 +434,11 @@ pub enum RenderJobState {
 
 pub trait RenderApi {
     fn get_render_plan(&self, project: ProjectHandle) -> PluginResult<RenderPlanView>;
-    fn start_render(&self, project: ProjectHandle, options: RenderOptions) -> PluginResult<RenderJobHandle>;
+    fn start_render(
+        &self,
+        project: ProjectHandle,
+        options: RenderOptions,
+    ) -> PluginResult<RenderJobHandle>;
     fn get_render_status(&self, job: RenderJobHandle) -> PluginResult<RenderJobStatus>;
     fn cancel_render(&self, job: RenderJobHandle) -> PluginResult<()>;
     fn export_edl(&self, project: ProjectHandle, path: &str) -> PluginResult<()>;
@@ -485,7 +545,12 @@ pub trait UiApi {
     fn set_panel_content(&self, handle: PanelHandle, html: &str) -> PluginResult<()>;
     fn register_shortcut(&self, shortcut: &str, action_id: &str) -> PluginResult<()>;
     fn unregister_shortcut(&self, action_id: &str) -> PluginResult<()>;
-    fn show_notification(&self, title: &str, body: &str, level: NotificationLevel) -> PluginResult<()>;
+    fn show_notification(
+        &self,
+        title: &str,
+        body: &str,
+        level: NotificationLevel,
+    ) -> PluginResult<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,7 +657,11 @@ pub trait TaskApi {
     fn spawn_task(&self, options: TaskOptions) -> PluginResult<TaskHandle>;
     fn get_task_status(&self, handle: TaskHandle) -> PluginResult<TaskStatus>;
     fn cancel_task(&self, handle: TaskHandle) -> PluginResult<()>;
-    fn await_task(&self, handle: TaskHandle, timeout_sec: Option<u32>) -> PluginResult<serde_json::Value>;
+    fn await_task(
+        &self,
+        handle: TaskHandle,
+        timeout_sec: Option<u32>,
+    ) -> PluginResult<serde_json::Value>;
 }
 
 // ============================================================================
@@ -632,11 +701,17 @@ pub enum LogLevel {
 }
 
 pub trait LogApi {
-    fn log(&self, level: LogLevel, message: &str, fields: Option<HashMap<String, serde_json::Value>>);
+    fn log(
+        &self,
+        level: LogLevel,
+        message: &str,
+        fields: Option<HashMap<String, serde_json::Value>>,
+    );
 }
 
 pub trait TelemetryApi {
-    fn event(&self, name: &str, properties: HashMap<String, serde_json::Value>) -> PluginResult<()>;
+    fn event(&self, name: &str, properties: HashMap<String, serde_json::Value>)
+    -> PluginResult<()>;
 }
 
 // ============================================================================
@@ -644,7 +719,19 @@ pub trait TelemetryApi {
 // ============================================================================
 
 /// Complete plugin API surface — implemented by the host
-pub trait PluginApi: ProjectApi + TimelineApi + MediaApi + RenderApi + FsApi + NetApi + TaskApi + ClipboardApi + SettingsApi + LogApi + TelemetryApi {
+pub trait PluginApi:
+    ProjectApi
+    + TimelineApi
+    + MediaApi
+    + RenderApi
+    + FsApi
+    + NetApi
+    + TaskApi
+    + ClipboardApi
+    + SettingsApi
+    + LogApi
+    + TelemetryApi
+{
     /// Check if the current plugin has a capability
     fn has_capability(&self, capability: &str) -> bool;
 
@@ -677,17 +764,34 @@ pub trait Plugin {
     fn tick(&mut self, delta_ms: f64) -> PluginResult<()>;
 
     /// Handle a custom command from CLI/headless
-    fn handle_command(&mut self, command: &str, args: &[String]) -> PluginResult<serde_json::Value>;
+    fn handle_command(&mut self, command: &str, args: &[String])
+    -> PluginResult<serde_json::Value>;
 }
 
 // Default implementations
 impl Plugin for () {
-    fn init(&mut self, _api: &mut dyn PluginApi) -> PluginResult<()> { Ok(()) }
-    fn shutdown(&mut self) -> PluginResult<()> { Ok(()) }
-    fn on_project_open(&mut self, _project: ProjectHandle) -> PluginResult<()> { Ok(()) }
-    fn on_project_close(&mut self, _project: ProjectHandle) -> PluginResult<()> { Ok(()) }
-    fn tick(&mut self, _delta_ms: f64) -> PluginResult<()> { Ok(()) }
-    fn handle_command(&mut self, _command: &str, _args: &[String]) -> PluginResult<serde_json::Value> {
-        Err(PluginApiError::InvalidArgument { message: "Command not implemented".to_string() })
+    fn init(&mut self, _api: &mut dyn PluginApi) -> PluginResult<()> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> PluginResult<()> {
+        Ok(())
+    }
+    fn on_project_open(&mut self, _project: ProjectHandle) -> PluginResult<()> {
+        Ok(())
+    }
+    fn on_project_close(&mut self, _project: ProjectHandle) -> PluginResult<()> {
+        Ok(())
+    }
+    fn tick(&mut self, _delta_ms: f64) -> PluginResult<()> {
+        Ok(())
+    }
+    fn handle_command(
+        &mut self,
+        _command: &str,
+        _args: &[String],
+    ) -> PluginResult<serde_json::Value> {
+        Err(PluginApiError::InvalidArgument {
+            message: "Command not implemented".to_string(),
+        })
     }
 }

@@ -2,8 +2,9 @@ name: Media dependencies
 
 # Builds the FFmpeg that `media` decodes with, for every platform, from the
 # pinned source in crates/media/setup/ffmpeg.json, and publishes the builds
-# as a release. Then `bun run crates/media/setup/pin.ts <tag>` points
-# ffmpeg.json at them. Run it by hand when the pinned version changes.
+# as a release. After a release is published, update the per-platform
+# download URL/sha256 entries in ffmpeg.json by hand (there is no pin
+# script). Run it by hand when the pinned version changes.
 
 on:
   workflow_dispatch:
@@ -112,4 +113,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --prerelease \
             --title "FFmpeg $version (build ${{ inputs.build }})" \
-            --notes "Shared LGPL builds of FFmpeg $version for VICUT's media crate, built from $source by the Media dependencies workflow. Each archive holds the exact configure flags (BUILD.md) and FFmpeg's licence. Pin them with \`bun run crates/media/setup/pin.ts $tag\`."
+            --notes "Shared LGPL builds of FFmpeg $version for VICUT's media crate, built from $source by the Media dependencies workflow. Each archive holds the exact configure flags (BUILD.md) and FFmpeg's licence. Update the download URLs and sha256 hashes in crates/media/setup/ffmpeg.json to pin them."

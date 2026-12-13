@@ -2,9 +2,9 @@
 // `.cache/media/`, where `build.rs` finds it. Safe to run again: a build
 // already in place is left alone.
 //
-//   moon run media:setup                    # the pinned prebuilt for this machine
-//   moon run media:setup -- --from-source   # build the pinned source here instead
-//   bun run setup/setup.ts --target <platform>   # build for another platform
+//   bun run crates/media/setup/setup.ts                    # pinned prebuilt for this machine
+//   bun run crates/media/setup/setup.ts --from-source      # build the pinned source here instead
+//   bun run crates/media/setup/setup.ts --target <platform> # build for another platform
 //
 // The prebuilts are these same source builds, made for every platform by
 // .github/workflows/media-deps.yml and pinned in ffmpeg.json. Cross builds

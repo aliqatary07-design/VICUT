@@ -1,0 +1,168 @@
+//! Transient clip drag state and its update/commit methods.
+
+use gpui::{Context, MouseMoveEvent};
+
+use crate::timeline_state;
+use crate::timeline_state::TimelineTool;
+
+use super::{TICKS, TimelinePanel};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DragKind {
+    Move,
+    TrimStart,
+    TrimEnd,
+}
+
+/// Transient drag preview state (panel-local; committed on mouse-up).
+pub(crate) struct DragState {
+    pub(crate) kind: DragKind,
+    pub(crate) clip_id: String,
+    pub(crate) track_id: String,
+    /// Window x at drag start; deltas are scroll-independent.
+    pub(crate) anchor_x: f32,
+    pub(crate) orig_start: i64,
+    pub(crate) orig_end: i64,
+    pub(crate) preview_start: i64,
+    pub(crate) preview_end: i64,
+}
+
+impl DragState {
+    pub(crate) fn moved(&self) -> bool {
+        self.preview_start != self.orig_start || self.preview_end != self.orig_end
+    }
+}
+
+impl TimelinePanel {
+    /// Update the drag preview from a mouse-move (delta-based, snapped).
+    /// While the ruler is held, the same move scrubs the playhead instead.
+    pub(crate) fn update_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !event.dragging() {
+            return;
+        }
+        if self.scrubbing {
+            let window_x: f32 = event.position.x.into();
+            self.seek_to_window_x(window_x, cx);
+            return;
+        }
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        let window_x: f32 = event.position.x.into();
+        let delta_px = (window_x - drag.anchor_x) as f64;
+        let state = self.editor.read(cx);
+        let px_per_second = state.timeline.px_per_second;
+        let delta_ticks = ((delta_px / px_per_second) * TICKS).round() as i64;
+
+        let candidates: Vec<i64> = if state.timeline.snap {
+            let mut points = vec![state.timeline.playhead_ticks];
+            if let Some(track) = state.project.tracks.find_track(&drag.track_id) {
+                for clip in &track.clips {
+                    if clip.id != drag.clip_id {
+                        points.push(clip.start.as_ticks());
+                        points.push(clip.end().as_ticks());
+                    }
+                }
+            }
+            points
+        } else {
+            Vec::new()
+        };
+        let snap = |value: i64| {
+            if candidates.is_empty() {
+                value
+            } else {
+                timeline_state::snap_ticks(value, &candidates, px_per_second)
+            }
+        };
+
+        match drag.kind {
+            DragKind::Move => {
+                let new_start = snap((drag.orig_start + delta_ticks).max(0));
+                let shift = new_start - drag.orig_start;
+                drag.preview_start = new_start;
+                drag.preview_end = drag.orig_end + shift;
+            }
+            DragKind::TrimStart => {
+                let target = (drag.orig_start + delta_ticks).clamp(0, drag.orig_end - 1);
+                drag.preview_start = snap(target).clamp(0, drag.orig_end - 1);
+            }
+            DragKind::TrimEnd => {
+                let target = (drag.orig_end + delta_ticks).max(drag.orig_start + 1);
+                drag.preview_end = snap(target).max(drag.orig_start + 1);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Commit the drag as exactly one editor edit (one undo checkpoint).
+    /// A drag that never moved commits nothing.
+    pub(crate) fn commit_drag(&mut self, cx: &mut Context<Self>) {
+        self.scrubbing = false;
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.moved() {
+            return;
+        }
+        // Roll on TrimStart rolls against the left neighbour at drag start.
+        let left_neighbor: Option<String> = {
+            let state = self.editor.read(cx);
+            state
+                .project
+                .tracks
+                .find_track(&drag.track_id)
+                .and_then(|track| {
+                    track
+                        .clips
+                        .iter()
+                        .find(|c| c.id != drag.clip_id && c.end().as_ticks() == drag.orig_start)
+                        .map(|c| c.id.clone())
+                })
+        };
+        self.editor.update(cx, |editor, cx| {
+            let result = match (editor.timeline.tool, drag.kind) {
+                (TimelineTool::Slip, DragKind::Move) => editor.slip_clip_by(
+                    &drag.track_id,
+                    &drag.clip_id,
+                    drag.preview_start - drag.orig_start,
+                ),
+                (TimelineTool::Slide, DragKind::Move) => editor.slide_clip_by(
+                    &drag.track_id,
+                    &drag.clip_id,
+                    drag.preview_start - drag.orig_start,
+                ),
+                (TimelineTool::Ripple, DragKind::TrimStart) => {
+                    editor.ripple_trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                }
+                (TimelineTool::Ripple, DragKind::TrimEnd) => {
+                    editor.ripple_trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
+                }
+                (TimelineTool::Roll, DragKind::TrimEnd) => {
+                    editor.roll_edit_at(&drag.track_id, &drag.clip_id, drag.preview_end)
+                }
+                (TimelineTool::Roll, DragKind::TrimStart) => match &left_neighbor {
+                    Some(left) => editor.roll_edit_at(&drag.track_id, left, drag.preview_start),
+                    None => {
+                        editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                },
+                _ => match drag.kind {
+                    DragKind::Move => {
+                        editor.move_clip(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                    DragKind::TrimStart => {
+                        editor.trim_clip_start(&drag.track_id, &drag.clip_id, drag.preview_start)
+                    }
+                    DragKind::TrimEnd => {
+                        editor.trim_clip_end(&drag.track_id, &drag.clip_id, drag.preview_end)
+                    }
+                },
+            };
+            if let Err(message) = result {
+                editor.status = message;
+            }
+            cx.notify();
+        });
+    }
+}

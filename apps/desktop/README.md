@@ -13,9 +13,9 @@ Built with [GPUI](https://www.gpui.rs).
 Rust is pinned in `.prototools` at the repo root (`proto use` installs it).
 
 ```sh
-moon run desktop:dev     # cargo run
-moon run desktop:check   # cargo check
-moon run desktop:build   # cargo build --release
+cargo run -p vicut-desktop             # dev
+cargo check -p vicut-desktop           # check
+cargo build --release -p vicut-desktop # release
 ```
 
 The desktop crate is `vicut-desktop`. Project compatibility is checked in

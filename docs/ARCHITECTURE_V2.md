@@ -1,6 +1,7 @@
 # VICUT — Architecture V2 (10-Agent Swarm Blueprint)
 
-Status: **Phases 0–3 implemented** (see §7 for verification metrics).
+Status: **Phases 0–3 implemented; Phase 3.5 stabilization applied**
+(see §7 for verification metrics and §9 for crate dispositions).
 Supersedes the crate-topology portions of `PLAN.md` Milestones 7+; the
 product rules in `AGENTS.md` remain binding and win on any conflict.
 
@@ -462,3 +463,34 @@ round 2 **PASS** (sweep clean, gates reproduced).
   `vicut-media` integration tests skip gracefully when ffmpeg is absent
   and the CI Test step does not yet hard-require ffmpeg (the Bundle step
   asserts its presence). Both are Phase 1 gate items, not silent holes.
+  (Phase 3.5 closed the first: a "Compile desktop tests" step now runs
+  `cargo test -p vicut-desktop --no-run` in CI.)
+
+## 9. Crate dispositions and repo hygiene (Phase 3.5)
+
+- **`crates/plugin`** (workspace member, `vicut-plugin`): the plugin-system
+  scaffold. It is **format-gated** now, but its code does not compile yet
+  (pre-existing bit rot found in Phase 3.5: duplicate `PluginResult`
+  re-export, a stale `rename_all = "uppercase"` serde attribute, macro
+  expansion errors). It stays out of the Test step until repaired; it is
+  not an active product crate and no Phase 1–3 code depends on it.
+- **`crates/media-intelligence`** (`vicut-media-intelligence`): the
+  designated **home of the Phase 5 AI features** (captioning, beat/scene
+  detection, object tracking, reframe, background removal, provider
+  registry). It remains a separate workspace (own `[workspace]` key) until
+  Phase 5 adopts it, so Phase 5 must extend THIS crate and never create a
+  duplicate `crates/ai`.
+- **`docs/archive/`**: superseded v0.x audit reports moved out of `docs/`
+  (PROBLEM-AUDIT, UI-UX, UI-CORE-INTEGRATION, E2E-STRESS-TEST,
+  RELEASE-CANDIDATE) so `docs/` reflects V2 only.
+- **Moonrepo removed**: the two leftover `moon.yml` files were deleted
+  (no root moon config exists); README/dev commands are plain `cargo`.
+- **`brand/marks/`**: legacy and `vicut-*` SVGs were hashed and are NOT
+  duplicates (different content), so nothing was deleted; only the
+  `vicut-*` set is referenced by `NOTICE.md`.
+- **`crates/media/setup/`**: `setup.ts` + `ffmpeg.json` are genuinely
+  invoked by `media-deps.yml`; stale comments referencing a non-existent
+  `pin.ts` were corrected (pinning is a manual edit of `ffmpeg.json`).
+- **`.github/copilot-instructions.md`**: trimmed to delegate to
+  `AGENTS.md` and this document; the legacy Ultracite/Biome JS rules were
+  removed (no web frontend exists in the V2 tree).

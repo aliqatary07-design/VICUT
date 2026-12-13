@@ -4,14 +4,14 @@
 //! project/document APIs. Plugins can expose MCP tools/resources through
 //! the capability model.
 
-use std::collections::HashMap;
-use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{manifest::*, api::*, render::*};
+use crate::{api::*, manifest::*, render::*};
 
 /// MCP tool definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,27 +291,13 @@ impl McpServer {
     /// Handle an MCP request
     pub async fn handle_request(&self, request: McpRequest) -> McpResponse {
         match request {
-            McpRequest::Initialize { params } => {
-                self.handle_initialize(params).await
-            }
-            McpRequest::ToolsList => {
-                self.handle_tools_list().await
-            }
-            McpRequest::ToolsCall { params } => {
-                self.handle_tools_call(params).await
-            }
-            McpRequest::ResourcesList => {
-                self.handle_resources_list().await
-            }
-            McpRequest::ResourcesRead { params } => {
-                self.handle_resources_read(params).await
-            }
-            McpRequest::PromptsList => {
-                self.handle_prompts_list().await
-            }
-            McpRequest::PromptsGet { params } => {
-                self.handle_prompts_get(params).await
-            }
+            McpRequest::Initialize { params } => self.handle_initialize(params).await,
+            McpRequest::ToolsList => self.handle_tools_list().await,
+            McpRequest::ToolsCall { params } => self.handle_tools_call(params).await,
+            McpRequest::ResourcesList => self.handle_resources_list().await,
+            McpRequest::ResourcesRead { params } => self.handle_resources_read(params).await,
+            McpRequest::PromptsList => self.handle_prompts_list().await,
+            McpRequest::PromptsGet { params } => self.handle_prompts_get(params).await,
             McpRequest::Ping => McpResponse::Ping,
         }
     }
@@ -321,7 +307,10 @@ impl McpServer {
             protocol_version: "2024-11-05".to_string(),
             capabilities: ServerCapabilities {
                 tools: Some(ToolsCapability { list_changed: true }),
-                resources: Some(ResourcesCapability { subscribe: true, list_changed: true }),
+                resources: Some(ResourcesCapability {
+                    subscribe: true,
+                    list_changed: true,
+                }),
                 prompts: Some(PromptsCapability { list_changed: true }),
                 experimental: None,
             },
@@ -334,16 +323,24 @@ impl McpServer {
 
     async fn handle_tools_list(&self) -> McpResponse {
         // Filter tools by granted capabilities
-        let available_tools: Vec<McpTool> = self.capabilities.tools.iter()
+        let available_tools: Vec<McpTool> = self
+            .capabilities
+            .tools
+            .iter()
             .filter(|tool| self.has_capabilities(&tool.required_capabilities))
             .cloned()
             .collect();
 
-        McpResponse::ToolsList(ToolsListResult { tools: available_tools })
+        McpResponse::ToolsList(ToolsListResult {
+            tools: available_tools,
+        })
     }
 
     async fn handle_tools_call(&self, params: ToolsCallParams) -> McpResponse {
-        let tool = self.capabilities.tools.iter()
+        let tool = self
+            .capabilities
+            .tools
+            .iter()
             .find(|t| t.name == params.name);
 
         let Some(tool) = tool else {
@@ -372,23 +369,33 @@ impl McpServer {
                 is_error: false,
             }),
             Err(e) => McpResponse::ToolsCall(ToolsCallResult {
-                content: vec![McpContent::Text { text: e.to_string() }],
+                content: vec![McpContent::Text {
+                    text: e.to_string(),
+                }],
                 is_error: true,
             }),
         }
     }
 
     async fn handle_resources_list(&self) -> McpResponse {
-        let available_resources: Vec<McpResource> = self.capabilities.resources.iter()
+        let available_resources: Vec<McpResource> = self
+            .capabilities
+            .resources
+            .iter()
             .filter(|r| self.has_capabilities(&r.required_capabilities))
             .cloned()
             .collect();
 
-        McpResponse::ResourcesList(ResourcesListResult { resources: available_resources })
+        McpResponse::ResourcesList(ResourcesListResult {
+            resources: available_resources,
+        })
     }
 
     async fn handle_resources_read(&self, params: ResourcesReadParams) -> McpResponse {
-        let resource = self.capabilities.resources.iter()
+        let resource = self
+            .capabilities
+            .resources
+            .iter()
             .find(|r| r.uri == params.uri);
 
         let Some(resource) = resource else {
@@ -420,16 +427,24 @@ impl McpServer {
     }
 
     async fn handle_prompts_list(&self) -> McpResponse {
-        let available_prompts: Vec<McpPrompt> = self.capabilities.prompts.iter()
+        let available_prompts: Vec<McpPrompt> = self
+            .capabilities
+            .prompts
+            .iter()
             .filter(|p| self.has_capabilities(&p.required_capabilities))
             .cloned()
             .collect();
 
-        McpResponse::PromptsList(PromptsListResult { prompts: available_prompts })
+        McpResponse::PromptsList(PromptsListResult {
+            prompts: available_prompts,
+        })
     }
 
     async fn handle_prompts_get(&self, params: PromptsGetParams) -> McpResponse {
-        let prompt = self.capabilities.prompts.iter()
+        let prompt = self
+            .capabilities
+            .prompts
+            .iter()
             .find(|p| p.name == params.name);
 
         let Some(prompt) = prompt else {
@@ -448,7 +463,9 @@ impl McpServer {
             });
         }
 
-        let result = self.get_prompt(prompt, params.arguments.unwrap_or_default()).await;
+        let result = self
+            .get_prompt(prompt, params.arguments.unwrap_or_default())
+            .await;
 
         match result {
             Ok(messages) => McpResponse::PromptsGet(PromptsGetResult {
@@ -469,7 +486,11 @@ impl McpServer {
         true
     }
 
-    async fn execute_tool(&self, name: &str, arguments: Value) -> Result<Vec<McpContent>, McpError> {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<Vec<McpContent>, McpError> {
         // Dispatch to appropriate API method based on tool name
         // This is a simplified version - real implementation would have a registry
         match name {
@@ -488,13 +509,17 @@ impl McpServer {
     async fn tool_project_inspect(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
         let summary = self.api.get_summary(handle)?;
-        Ok(vec![McpContent::Text { text: serde_json::to_string_pretty(&summary)? }])
+        Ok(vec![McpContent::Text {
+            text: serde_json::to_string_pretty(&summary)?,
+        }])
     }
 
     async fn tool_project_validate(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
         let report = self.api.validate_project(handle)?;
-        Ok(vec![McpContent::Text { text: serde_json::to_string_pretty(&report)? }])
+        Ok(vec![McpContent::Text {
+            text: serde_json::to_string_pretty(&report)?,
+        }])
     }
 
     async fn tool_timeline_add_clip(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
@@ -506,44 +531,69 @@ impl McpServer {
 
     async fn tool_timeline_remove_clip(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
-        let track_id = args.get("track_id").and_then(|v| v.as_str()).ok_or(McpError::InvalidArgs("track_id required".to_string()))?;
-        let clip_id = args.get("clip_id").and_then(|v| v.as_str()).ok_or(McpError::InvalidArgs("clip_id required".to_string()))?;
+        let track_id = args
+            .get("track_id")
+            .and_then(|v| v.as_str())
+            .ok_or(McpError::InvalidArgs("track_id required".to_string()))?;
+        let clip_id = args
+            .get("clip_id")
+            .and_then(|v| v.as_str())
+            .ok_or(McpError::InvalidArgs("clip_id required".to_string()))?;
         self.api.remove_clip(handle, track_id, clip_id)?;
-        Ok(vec![McpContent::Text { text: "ok".to_string() }])
+        Ok(vec![McpContent::Text {
+            text: "ok".to_string(),
+        }])
     }
 
     async fn tool_media_list(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
         let kind = args.get("kind").and_then(|v| v.as_str());
-        let assets = self.api.list_assets(handle, kind.map(|k| match k {
-            "video" => crate::api::AssetKind::Video,
-            "audio" => crate::api::AssetKind::Audio,
-            "image" => crate::api::AssetKind::Image,
-            _ => crate::api::AssetKind::Other,
-        }))?;
-        Ok(vec![McpContent::Text { text: serde_json::to_string_pretty(&assets)? }])
+        let assets = self.api.list_assets(
+            handle,
+            kind.map(|k| match k {
+                "video" => crate::api::AssetKind::Video,
+                "audio" => crate::api::AssetKind::Audio,
+                "image" => crate::api::AssetKind::Image,
+                _ => crate::api::AssetKind::Other,
+            }),
+        )?;
+        Ok(vec![McpContent::Text {
+            text: serde_json::to_string_pretty(&assets)?,
+        }])
     }
 
     async fn tool_render_start(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
         let options: crate::api::RenderOptions = serde_json::from_value(args)?;
         let job = self.api.start_render(handle, options)?;
-        Ok(vec![McpContent::Text { text: format!("{:?}", job) }])
+        Ok(vec![McpContent::Text {
+            text: format!("{:?}", job),
+        }])
     }
 
     async fn tool_render_status(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
-        let job_id = args.get("job_id").and_then(|v| v.as_str()).ok_or(McpError::InvalidArgs("job_id required".to_string()))?;
+        let job_id = args
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .ok_or(McpError::InvalidArgs("job_id required".to_string()))?;
         // Parse job handle from string (simplified)
         let job = RenderJobHandle(job_id.parse().unwrap_or(0));
         let status = self.api.get_render_status(job)?;
-        Ok(vec![McpContent::Text { text: serde_json::to_string_pretty(&status)? }])
+        Ok(vec![McpContent::Text {
+            text: serde_json::to_string_pretty(&status)?,
+        }])
     }
 
     async fn tool_export_edl(&self, args: Value) -> Result<Vec<McpContent>, McpError> {
         let handle = self.get_project_handle(&args)?;
-        let path = args.get("path").and_then(|v| v.as_str()).ok_or(McpError::InvalidArgs("path required".to_string()))?;
+        let path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or(McpError::InvalidArgs("path required".to_string()))?;
         self.api.export_edl(handle, path)?;
-        Ok(vec![McpContent::Text { text: "ok".to_string() }])
+        Ok(vec![McpContent::Text {
+            text: "ok".to_string(),
+        }])
     }
 
     async fn read_resource(&self, uri: &str) -> Result<Vec<McpResourceContent>, McpError> {
@@ -573,11 +623,17 @@ impl McpServer {
         Err(McpError::ResourceNotFound(uri.to_string()))
     }
 
-    async fn get_prompt(&self, prompt: &McpPrompt, arguments: HashMap<String, Value>) -> Result<Vec<McpPromptMessage>, McpError> {
+    async fn get_prompt(
+        &self,
+        prompt: &McpPrompt,
+        arguments: HashMap<String, Value>,
+    ) -> Result<Vec<McpPromptMessage>, McpError> {
         // Execute prompt template
         Ok(vec![McpPromptMessage {
             role: "user".to_string(),
-            content: McpContent::Text { text: prompt.description.clone() },
+            content: McpContent::Text {
+                text: prompt.description.clone(),
+            },
         }])
     }
 

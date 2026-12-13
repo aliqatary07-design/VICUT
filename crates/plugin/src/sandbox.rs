@@ -3,17 +3,17 @@
 //! This module provides the runtime for executing plugins in isolated workers
 //! with timeout, cancellation, and capability enforcement.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use std::thread;
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use uuid::Uuid;
 
-use crate::{manifest::*, api::*, render::*};
+use crate::{api::*, manifest::*, render::*};
 
 /// Maximum execution time for a single plugin call (default: 30 seconds)
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,22 +40,13 @@ pub enum HostToPlugin {
     /// Shutdown plugin
     Shutdown,
     /// Project opened notification
-    ProjectOpen {
-        handle: ProjectHandle,
-    },
+    ProjectOpen { handle: ProjectHandle },
     /// Project closed notification
-    ProjectClose {
-        handle: ProjectHandle,
-    },
+    ProjectClose { handle: ProjectHandle },
     /// Tick notification
-    Tick {
-        delta_ms: f64,
-    },
+    Tick { delta_ms: f64 },
     /// Handle CLI command
-    Command {
-        command: String,
-        args: Vec<String>,
-    },
+    Command { command: String, args: Vec<String> },
 }
 
 /// Message sent from plugin worker to host
@@ -138,7 +129,9 @@ impl PluginWorker {
                     last_heartbeat,
                 );
             })
-            .map_err(|e| PluginApiError::Internal { message: format!("Failed to spawn worker: {}", e) })?;
+            .map_err(|e| PluginApiError::Internal {
+                message: format!("Failed to spawn worker: {}", e),
+            })?;
 
         Ok(Self {
             id: worker_id,
@@ -169,11 +162,15 @@ impl PluginWorker {
             pending.insert(call_id, tx);
         }
 
-        self.sender.send(HostToPlugin::Call {
-            call_id,
-            method: method.to_string(),
-            args,
-        }).map_err(|_| PluginApiError::Internal { message: "Worker channel closed".to_string() })?;
+        self.sender
+            .send(HostToPlugin::Call {
+                call_id,
+                method: method.to_string(),
+                args,
+            })
+            .map_err(|_| PluginApiError::Internal {
+                message: "Worker channel closed".to_string(),
+            })?;
 
         // Wait for response with timeout
         match rx.recv_timeout(timeout) {
@@ -189,25 +186,38 @@ impl PluginWorker {
 
     /// Notify plugin of project open
     pub fn notify_project_open(&self, handle: ProjectHandle) -> PluginResult<()> {
-        self.sender.send(HostToPlugin::ProjectOpen { handle })
-            .map_err(|_| PluginApiError::Internal { message: "Worker channel closed".to_string() })
+        self.sender
+            .send(HostToPlugin::ProjectOpen { handle })
+            .map_err(|_| PluginApiError::Internal {
+                message: "Worker channel closed".to_string(),
+            })
     }
 
     /// Notify plugin of project close
     pub fn notify_project_close(&self, handle: ProjectHandle) -> PluginResult<()> {
-        self.sender.send(HostToPlugin::ProjectClose { handle })
-            .map_err(|_| PluginApiError::Internal { message: "Worker channel closed".to_string() })
+        self.sender
+            .send(HostToPlugin::ProjectClose { handle })
+            .map_err(|_| PluginApiError::Internal {
+                message: "Worker channel closed".to_string(),
+            })
     }
 
     /// Send tick notification
     pub fn tick(&self, delta_ms: f64) -> PluginResult<()> {
-        self.sender.send(HostToPlugin::Tick { delta_ms })
-            .map_err(|_| PluginApiError::Internal { message: "Worker channel closed".to_string() })
+        self.sender
+            .send(HostToPlugin::Tick { delta_ms })
+            .map_err(|_| PluginApiError::Internal {
+                message: "Worker channel closed".to_string(),
+            })
     }
 
     /// Send CLI command
     pub fn command(&self, command: &str, args: Vec<String>) -> PluginResult<Value> {
-        self.call("handleCommand", serde_json::json!({ "command": command, "args": args }), DEFAULT_CALL_TIMEOUT)
+        self.call(
+            "handleCommand",
+            serde_json::json!({ "command": command, "args": args }),
+            DEFAULT_CALL_TIMEOUT,
+        )
     }
 
     /// Check if worker is still running
@@ -303,7 +313,11 @@ fn run_plugin_worker(
         match host_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(msg) => {
                 match msg {
-                    HostToPlugin::Call { call_id, method, args } => {
+                    HostToPlugin::Call {
+                        call_id,
+                        method,
+                        args,
+                    } => {
                         let result = dispatch_call(&mut plugin, &mut *api_impl, &method, args);
                         let _ = plugin_tx.send(PluginToHost::Response { call_id, result });
                     }
@@ -322,10 +336,7 @@ fn run_plugin_worker(
                     }
                     HostToPlugin::Command { command, args } => {
                         let result = plugin.handle_command(&command, &args);
-                        let _ = plugin_tx.send(PluginToHost::Response {
-                            call_id: 0,
-                            result,
-                        });
+                        let _ = plugin_tx.send(PluginToHost::Response { call_id: 0, result });
                     }
                     HostToPlugin::Init { .. } => {
                         // Already initialized
@@ -358,16 +369,26 @@ fn dispatch_call(
     match method {
         "handleCommand" => {
             let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let args_arr = args.get("args").and_then(|v| v.as_array()).map(|a| {
-                a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>()
-            }).unwrap_or_default();
-            plugin.handle_command(command, &args_arr).map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+            let args_arr = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            plugin
+                .handle_command(command, &args_arr)
+                .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
         }
         _ => {
             // Otherwise it's an API call - the plugin would call through the API trait
             // This is a simplified version; in reality the plugin holds a reference to the API
             // and makes calls through it. Here we just return not implemented.
-            Err(PluginApiError::InvalidArgument { message: format!("Unknown method: {}", method) })
+            Err(PluginApiError::InvalidArgument {
+                message: format!("Unknown method: {}", method),
+            })
         }
     }
 }
@@ -441,12 +462,20 @@ impl PluginHost {
     }
 
     /// Call a method on a plugin
-    pub fn call(&self, id: Uuid, method: &str, args: Value, timeout: Duration) -> PluginResult<Value> {
+    pub fn call(
+        &self,
+        id: Uuid,
+        method: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> PluginResult<Value> {
         let workers = self.workers.lock().unwrap();
         if let Some(worker) = workers.get(&id) {
             worker.call(method, args, timeout)
         } else {
-            Err(PluginApiError::NotFound { resource: format!("Plugin worker {}", id) })
+            Err(PluginApiError::NotFound {
+                resource: format!("Plugin worker {}", id),
+            })
         }
     }
 
@@ -468,7 +497,10 @@ pub struct CapabilityEnforcer<A: PluginApi> {
 
 impl<A: PluginApi> CapabilityEnforcer<A> {
     pub fn new(inner: A, capabilities: Vec<Capability>) -> Self {
-        Self { inner, capabilities }
+        Self {
+            inner,
+            capabilities,
+        }
     }
 
     fn check(&self, capability: Capability) -> PluginResult<()> {
@@ -492,7 +524,9 @@ macro_rules! enforce_capability {
 
 impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     fn has_capability(&self, capability: &str) -> bool {
-        self.capabilities.iter().any(|c| format!("{:?}", c) == capability)
+        self.capabilities
+            .iter()
+            .any(|c| format!("{:?}", c) == capability)
     }
 
     fn plugin_id(&self) -> &str {
@@ -504,12 +538,27 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     // Project API
-    fn create_project(&self, options: crate::api::ProjectCreateOptions) -> PluginResult<ProjectHandle> {
-        enforce_capability!(self, Capability::ProjectWrite, self.inner.create_project(options))
+    fn create_project(
+        &self,
+        options: crate::api::ProjectCreateOptions,
+    ) -> PluginResult<ProjectHandle> {
+        enforce_capability!(
+            self,
+            Capability::ProjectWrite,
+            self.inner.create_project(options)
+        )
     }
 
-    fn open_project(&self, path: &str, options: crate::api::ProjectOpenOptions) -> PluginResult<ProjectHandle> {
-        enforce_capability!(self, Capability::ProjectRead, self.inner.open_project(path, options))
+    fn open_project(
+        &self,
+        path: &str,
+        options: crate::api::ProjectOpenOptions,
+    ) -> PluginResult<ProjectHandle> {
+        enforce_capability!(
+            self,
+            Capability::ProjectRead,
+            self.inner.open_project(path, options)
+        )
     }
 
     fn close_project(&self, handle: ProjectHandle) -> PluginResult<()> {
@@ -517,19 +566,38 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     fn get_summary(&self, handle: ProjectHandle) -> PluginResult<crate::api::ProjectSummary> {
-        enforce_capability!(self, Capability::ProjectRead, self.inner.get_summary(handle))
+        enforce_capability!(
+            self,
+            Capability::ProjectRead,
+            self.inner.get_summary(handle)
+        )
     }
 
     fn get_project(&self, handle: ProjectHandle) -> PluginResult<crate::api::ProjectView> {
-        enforce_capability!(self, Capability::ProjectRead, self.inner.get_project(handle))
+        enforce_capability!(
+            self,
+            Capability::ProjectRead,
+            self.inner.get_project(handle)
+        )
     }
 
     fn save_project(&self, handle: ProjectHandle, path: Option<&str>) -> PluginResult<()> {
-        enforce_capability!(self, Capability::ProjectWrite, self.inner.save_project(handle, path))
+        enforce_capability!(
+            self,
+            Capability::ProjectWrite,
+            self.inner.save_project(handle, path)
+        )
     }
 
-    fn validate_project(&self, handle: ProjectHandle) -> PluginResult<crate::api::ValidationReport> {
-        enforce_capability!(self, Capability::ProjectValidate, self.inner.validate_project(handle))
+    fn validate_project(
+        &self,
+        handle: ProjectHandle,
+    ) -> PluginResult<crate::api::ValidationReport> {
+        enforce_capability!(
+            self,
+            Capability::ProjectValidate,
+            self.inner.validate_project(handle)
+        )
     }
 
     fn to_json(&self, handle: ProjectHandle) -> PluginResult<Value> {
@@ -537,44 +605,129 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     // Timeline API
-    fn add_clip(&self, project: ProjectHandle, options: crate::api::ClipCreateOptions) -> PluginResult<String> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.add_clip(project, options))
+    fn add_clip(
+        &self,
+        project: ProjectHandle,
+        options: crate::api::ClipCreateOptions,
+    ) -> PluginResult<String> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.add_clip(project, options)
+        )
     }
 
-    fn remove_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.remove_clip(project, track_id, clip_id))
+    fn remove_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+    ) -> PluginResult<()> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.remove_clip(project, track_id, clip_id)
+        )
     }
 
-    fn update_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, options: crate::api::ClipUpdateOptions) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.update_clip(project, track_id, clip_id, options))
+    fn update_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        options: crate::api::ClipUpdateOptions,
+    ) -> PluginResult<()> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.update_clip(project, track_id, clip_id, options)
+        )
     }
 
-    fn move_clip(&self, project: ProjectHandle, clip_id: &str, new_track_id: &str, new_start_ticks: i64) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.move_clip(project, clip_id, new_track_id, new_start_ticks))
+    fn move_clip(
+        &self,
+        project: ProjectHandle,
+        clip_id: &str,
+        new_track_id: &str,
+        new_start_ticks: i64,
+    ) -> PluginResult<()> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner
+                .move_clip(project, clip_id, new_track_id, new_start_ticks)
+        )
     }
 
-    fn split_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, at_ticks: i64) -> PluginResult<String> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.split_clip(project, track_id, clip_id, at_ticks))
+    fn split_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        at_ticks: i64,
+    ) -> PluginResult<String> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.split_clip(project, track_id, clip_id, at_ticks)
+        )
     }
 
-    fn duplicate_clip(&self, project: ProjectHandle, track_id: &str, clip_id: &str, new_start_ticks: i64) -> PluginResult<String> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.duplicate_clip(project, track_id, clip_id, new_start_ticks))
+    fn duplicate_clip(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        clip_id: &str,
+        new_start_ticks: i64,
+    ) -> PluginResult<String> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner
+                .duplicate_clip(project, track_id, clip_id, new_start_ticks)
+        )
     }
 
-    fn add_track(&self, project: ProjectHandle, kind: TrackKind, name: &str) -> PluginResult<String> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.add_track(project, kind, name))
+    fn add_track(
+        &self,
+        project: ProjectHandle,
+        kind: TrackKind,
+        name: &str,
+    ) -> PluginResult<String> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.add_track(project, kind, name)
+        )
     }
 
     fn remove_track(&self, project: ProjectHandle, track_id: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.remove_track(project, track_id))
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.remove_track(project, track_id)
+        )
     }
 
     fn rename_track(&self, project: ProjectHandle, track_id: &str, name: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.rename_track(project, track_id, name))
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.rename_track(project, track_id, name)
+        )
     }
 
-    fn set_track_flags(&self, project: ProjectHandle, track_id: &str, flags: crate::api::TrackFlags) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TimelineWrite, self.inner.set_track_flags(project, track_id, flags))
+    fn set_track_flags(
+        &self,
+        project: ProjectHandle,
+        track_id: &str,
+        flags: crate::api::TrackFlags,
+    ) -> PluginResult<()> {
+        enforce_capability!(
+            self,
+            Capability::TimelineWrite,
+            self.inner.set_track_flags(project, track_id, flags)
+        )
     }
 
     fn undo(&self, project: ProjectHandle) -> PluginResult<()> {
@@ -594,70 +747,160 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     // Media API
-    fn list_assets(&self, project: ProjectHandle, kind: Option<crate::api::AssetKind>) -> PluginResult<Vec<crate::api::AssetInfo>> {
-        enforce_capability!(self, Capability::MediaRead, self.inner.list_assets(project, kind))
+    fn list_assets(
+        &self,
+        project: ProjectHandle,
+        kind: Option<crate::api::AssetKind>,
+    ) -> PluginResult<Vec<crate::api::AssetInfo>> {
+        enforce_capability!(
+            self,
+            Capability::MediaRead,
+            self.inner.list_assets(project, kind)
+        )
     }
 
-    fn get_asset(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<crate::api::AssetInfo> {
-        enforce_capability!(self, Capability::MediaRead, self.inner.get_asset(project, asset_id))
+    fn get_asset(
+        &self,
+        project: ProjectHandle,
+        asset_id: &str,
+    ) -> PluginResult<crate::api::AssetInfo> {
+        enforce_capability!(
+            self,
+            Capability::MediaRead,
+            self.inner.get_asset(project, asset_id)
+        )
     }
 
-    fn import_asset(&self, project: ProjectHandle, path: &str, options: crate::api::ImportOptions) -> PluginResult<AssetHandle> {
-        enforce_capability!(self, Capability::MediaImport, self.inner.import_asset(project, path, options))
+    fn import_asset(
+        &self,
+        project: ProjectHandle,
+        path: &str,
+        options: crate::api::ImportOptions,
+    ) -> PluginResult<AssetHandle> {
+        enforce_capability!(
+            self,
+            Capability::MediaImport,
+            self.inner.import_asset(project, path, options)
+        )
     }
 
     fn remove_asset(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::MediaWrite, self.inner.remove_asset(project, asset_id))
+        enforce_capability!(
+            self,
+            Capability::MediaWrite,
+            self.inner.remove_asset(project, asset_id)
+        )
     }
 
     fn get_asset_path(&self, project: ProjectHandle, asset_id: &str) -> PluginResult<String> {
-        enforce_capability!(self, Capability::MediaRead, self.inner.get_asset_path(project, asset_id))
+        enforce_capability!(
+            self,
+            Capability::MediaRead,
+            self.inner.get_asset_path(project, asset_id)
+        )
     }
 
-    fn generate_proxy(&self, project: ProjectHandle, asset_id: &str, profile: &str) -> PluginResult<TaskHandle> {
-        enforce_capability!(self, Capability::MediaProxy, self.inner.generate_proxy(project, asset_id, profile))
+    fn generate_proxy(
+        &self,
+        project: ProjectHandle,
+        asset_id: &str,
+        profile: &str,
+    ) -> PluginResult<TaskHandle> {
+        enforce_capability!(
+            self,
+            Capability::MediaProxy,
+            self.inner.generate_proxy(project, asset_id, profile)
+        )
     }
 
     // Render API
     fn get_render_plan(&self, project: ProjectHandle) -> PluginResult<crate::api::RenderPlanView> {
-        enforce_capability!(self, Capability::RenderPlanRead, self.inner.get_render_plan(project))
+        enforce_capability!(
+            self,
+            Capability::RenderPlanRead,
+            self.inner.get_render_plan(project)
+        )
     }
 
-    fn start_render(&self, project: ProjectHandle, options: crate::api::RenderOptions) -> PluginResult<RenderJobHandle> {
-        enforce_capability!(self, Capability::RenderExecute, self.inner.start_render(project, options))
+    fn start_render(
+        &self,
+        project: ProjectHandle,
+        options: crate::api::RenderOptions,
+    ) -> PluginResult<RenderJobHandle> {
+        enforce_capability!(
+            self,
+            Capability::RenderExecute,
+            self.inner.start_render(project, options)
+        )
     }
 
     fn get_render_status(&self, job: RenderJobHandle) -> PluginResult<crate::api::RenderJobStatus> {
-        enforce_capability!(self, Capability::RenderPlanRead, self.inner.get_render_status(job))
+        enforce_capability!(
+            self,
+            Capability::RenderPlanRead,
+            self.inner.get_render_status(job)
+        )
     }
 
     fn cancel_render(&self, job: RenderJobHandle) -> PluginResult<()> {
-        enforce_capability!(self, Capability::RenderExecute, self.inner.cancel_render(job))
+        enforce_capability!(
+            self,
+            Capability::RenderExecute,
+            self.inner.cancel_render(job)
+        )
     }
 
     fn export_edl(&self, project: ProjectHandle, path: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::ExportEdl, self.inner.export_edl(project, path))
+        enforce_capability!(
+            self,
+            Capability::ExportEdl,
+            self.inner.export_edl(project, path)
+        )
     }
 
     // Fs API
     fn read_file(&self, project: ProjectHandle, path: &str) -> PluginResult<Vec<u8>> {
-        enforce_capability!(self, Capability::FsReadProject, self.inner.read_file(project, path))
+        enforce_capability!(
+            self,
+            Capability::FsReadProject,
+            self.inner.read_file(project, path)
+        )
     }
 
     fn write_file(&self, project: ProjectHandle, path: &str, data: &[u8]) -> PluginResult<()> {
-        enforce_capability!(self, Capability::FsWriteProject, self.inner.write_file(project, path, data))
+        enforce_capability!(
+            self,
+            Capability::FsWriteProject,
+            self.inner.write_file(project, path, data)
+        )
     }
 
-    fn list_dir(&self, project: ProjectHandle, path: &str) -> PluginResult<Vec<crate::api::FileInfo>> {
-        enforce_capability!(self, Capability::FsReadProject, self.inner.list_dir(project, path))
+    fn list_dir(
+        &self,
+        project: ProjectHandle,
+        path: &str,
+    ) -> PluginResult<Vec<crate::api::FileInfo>> {
+        enforce_capability!(
+            self,
+            Capability::FsReadProject,
+            self.inner.list_dir(project, path)
+        )
     }
 
     fn create_dir(&self, project: ProjectHandle, path: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::FsWriteProject, self.inner.create_dir(project, path))
+        enforce_capability!(
+            self,
+            Capability::FsWriteProject,
+            self.inner.create_dir(project, path)
+        )
     }
 
     fn remove_file(&self, project: ProjectHandle, path: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::FsWriteProject, self.inner.remove_file(project, path))
+        enforce_capability!(
+            self,
+            Capability::FsWriteProject,
+            self.inner.remove_file(project, path)
+        )
     }
 
     fn get_temp_dir(&self) -> PluginResult<String> {
@@ -665,13 +908,21 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     // Net API
-    fn fetch(&self, url: &str, options: crate::api::FetchOptions) -> PluginResult<crate::api::FetchResponse> {
+    fn fetch(
+        &self,
+        url: &str,
+        options: crate::api::FetchOptions,
+    ) -> PluginResult<crate::api::FetchResponse> {
         enforce_capability!(self, Capability::NetFetch, self.inner.fetch(url, options))
     }
 
     // Task API
     fn spawn_task(&self, options: crate::api::TaskOptions) -> PluginResult<TaskHandle> {
-        enforce_capability!(self, Capability::BackgroundTask, self.inner.spawn_task(options))
+        enforce_capability!(
+            self,
+            Capability::BackgroundTask,
+            self.inner.spawn_task(options)
+        )
     }
 
     fn get_task_status(&self, handle: TaskHandle) -> PluginResult<crate::api::TaskStatus> {
@@ -679,11 +930,19 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     fn cancel_task(&self, handle: TaskHandle) -> PluginResult<()> {
-        enforce_capability!(self, Capability::BackgroundTask, self.inner.cancel_task(handle))
+        enforce_capability!(
+            self,
+            Capability::BackgroundTask,
+            self.inner.cancel_task(handle)
+        )
     }
 
     fn await_task(&self, handle: TaskHandle, timeout_sec: Option<u32>) -> PluginResult<Value> {
-        enforce_capability!(self, Capability::BackgroundTask, self.inner.await_task(handle, timeout_sec))
+        enforce_capability!(
+            self,
+            Capability::BackgroundTask,
+            self.inner.await_task(handle, timeout_sec)
+        )
     }
 
     // Clipboard API
@@ -692,7 +951,11 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     fn write_text(&self, text: &str) -> PluginResult<()> {
-        enforce_capability!(self, Capability::ClipboardWrite, self.inner.write_text(text))
+        enforce_capability!(
+            self,
+            Capability::ClipboardWrite,
+            self.inner.write_text(text)
+        )
     }
 
     fn read_image(&self) -> PluginResult<Vec<u8>> {
@@ -700,7 +963,11 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     fn write_image(&self, png_data: &[u8]) -> PluginResult<()> {
-        enforce_capability!(self, Capability::ClipboardWrite, self.inner.write_image(png_data))
+        enforce_capability!(
+            self,
+            Capability::ClipboardWrite,
+            self.inner.write_image(png_data)
+        )
     }
 
     // Settings API
@@ -721,15 +988,25 @@ impl<A: PluginApi + Send + Sync> PluginApi for CapabilityEnforcer<A> {
     }
 
     // Log API
-    fn log(&self, level: crate::api::LogLevel, message: &str, fields: Option<HashMap<String, Value>>) {
+    fn log(
+        &self,
+        level: crate::api::LogLevel,
+        message: &str,
+        fields: Option<HashMap<String, Value>>,
+    ) {
         enforce_capability!(self, Capability::LogWrite, {
             self.inner.log(level, message, fields);
             Ok(())
-        }).unwrap_or_else(|_| {});
+        })
+        .unwrap_or_else(|_| {});
     }
 
     // Telemetry API
     fn event(&self, name: &str, properties: HashMap<String, Value>) -> PluginResult<()> {
-        enforce_capability!(self, Capability::TelemetryEvent, self.inner.event(name, properties))
+        enforce_capability!(
+            self,
+            Capability::TelemetryEvent,
+            self.inner.event(name, properties)
+        )
     }
 }

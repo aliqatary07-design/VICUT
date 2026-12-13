@@ -1,16 +1,16 @@
 //! Plugin lifecycle management — install, enable, disable, uninstall, update.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::fs;
-use sha2::{Sha256, Digest};
-use uuid::Uuid;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
+use uuid::Uuid;
 
-use crate::{manifest::*, sandbox::*, api::*};
+use crate::{api::*, manifest::*, sandbox::*};
 
 /// Plugin registry — manages installed plugins and their state
 pub struct PluginRegistry {
@@ -47,11 +47,11 @@ impl PluginRegistry {
     pub fn install(&self, source_path: &Path) -> PluginResult<InstalledPlugin> {
         // Read and validate manifest
         let manifest_path = source_path.join("manifest.json");
-        let manifest_json = fs::read_to_string(&manifest_path)
-            .map_err(|e| PluginError::Io(e))?;
+        let manifest_json = fs::read_to_string(&manifest_path).map_err(|e| PluginError::Io(e))?;
         let manifest: PluginManifest = serde_json::from_str(&manifest_json)
             .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
-        manifest.validate()
+        manifest
+            .validate()
             .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
 
         // Check if already installed
@@ -95,7 +95,8 @@ impl PluginRegistry {
     /// Uninstall a plugin
     pub fn uninstall(&self, plugin_id: &str) -> PluginResult<()> {
         let mut installed = self.installed.write().unwrap();
-        let plugin = installed.get(plugin_id)
+        let plugin = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
 
         // Unload if loaded
@@ -120,7 +121,8 @@ impl PluginRegistry {
     /// Enable a plugin (load into worker)
     pub fn enable(&self, plugin_id: &str) -> PluginResult<()> {
         let installed = self.installed.read().unwrap();
-        let plugin = installed.get(plugin_id)
+        let plugin = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
 
         if plugin.enabled {
@@ -166,7 +168,8 @@ impl PluginRegistry {
     /// Disable a plugin (unload worker)
     pub fn disable(&self, plugin_id: &str) -> PluginResult<()> {
         let installed = self.installed.read().unwrap();
-        let plugin = installed.get(plugin_id)
+        let plugin = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
 
         if !plugin.enabled {
@@ -208,7 +211,8 @@ impl PluginRegistry {
 
         // Check version is newer
         let installed = self.installed.read().unwrap();
-        let current = installed.get(plugin_id)
+        let current = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
         let current_version = semver::Version::parse(&current.manifest.version)?;
         let new_version = semver::Version::parse(&new_manifest.version)?;
@@ -223,7 +227,10 @@ impl PluginRegistry {
         }
 
         // Install new version alongside
-        let install_dir = self.root_dir.join(&new_manifest.id).join(&new_manifest.version);
+        let install_dir = self
+            .root_dir
+            .join(&new_manifest.id)
+            .join(&new_manifest.version);
         fs::create_dir_all(&install_dir)?;
         copy_dir_all(source_path, &install_dir)?;
 
@@ -259,7 +266,9 @@ impl PluginRegistry {
 
     /// List enabled plugins
     pub fn list_enabled(&self) -> Vec<InstalledPlugin> {
-        self.installed.read().unwrap()
+        self.installed
+            .read()
+            .unwrap()
             .values()
             .filter(|p| p.enabled)
             .cloned()
@@ -288,7 +297,9 @@ impl PluginRegistry {
 
     /// Get granted capabilities for a plugin
     pub fn get_grants(&self, plugin_id: &str) -> Vec<Capability> {
-        self.capability_grants.read().unwrap()
+        self.capability_grants
+            .read()
+            .unwrap()
             .get(plugin_id)
             .cloned()
             .unwrap_or_default()
@@ -300,7 +311,10 @@ impl PluginRegistry {
         let plugin = installed.get(plugin_id);
         if let Some(plugin) = plugin {
             let grants = self.get_grants(plugin_id);
-            plugin.manifest.capabilities.iter()
+            plugin
+                .manifest
+                .capabilities
+                .iter()
                 .filter(|c| !grants.contains(c))
                 .cloned()
                 .collect()
@@ -312,7 +326,8 @@ impl PluginRegistry {
     /// Load a plugin worker (for enabled plugins)
     pub fn load_worker(&self, plugin_id: &str) -> PluginResult<PluginWorker> {
         let installed = self.installed.read().unwrap();
-        let plugin = installed.get(plugin_id)
+        let plugin = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
 
         if !plugin.enabled {
@@ -353,7 +368,8 @@ impl PluginRegistry {
     /// Verify plugin integrity (checksum)
     pub fn verify_integrity(&self, plugin_id: &str) -> PluginResult<bool> {
         let installed = self.installed.read().unwrap();
-        let plugin = installed.get(plugin_id)
+        let plugin = installed
+            .get(plugin_id)
             .ok_or(PluginError::NotInstalled(plugin_id.to_string()))?;
         let current_checksum = compute_checksum(Path::new(&plugin.install_path))?;
         Ok(current_checksum == plugin.checksum)
@@ -482,7 +498,11 @@ pub enum PluginError {
     #[error("Missing dependency: {0}")]
     MissingDependency(String),
     #[error("Dependency version mismatch: {plugin} requires {required}, found {found}")]
-    DependencyVersionMismatch { plugin: String, required: String, found: String },
+    DependencyVersionMismatch {
+        plugin: String,
+        required: String,
+        found: String,
+    },
     #[error("Invalid dependency version: {0}")]
     InvalidDependencyVersion(String),
     #[error("API error: {0}")]

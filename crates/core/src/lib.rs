@@ -7,9 +7,13 @@
 //! - [`effects`] — Phase 3 filter stack.
 //! - [`captions`] — Phase 3 subtitles + Mission 21 SRT/VTT.
 //! - [`text`] — Mission 21 text layers + caption styling.
+//! - [`project_io`] — the shared `.vicut` project JSON parser/serializer.
+//! - [`render_plan`] — the canonical render plan + timeline snapshot shared
+//!   by the desktop app, the CLI and the plugin bridge.
 //!
-//! No external dependencies on purpose: this crate must compile for
-//! desktop (native), web (wasm) and headless/CLI from the same source.
+//! The only external dependency is `serde_json` (project file I/O): this
+//! crate must still compile for desktop (native), web (wasm) and
+//! headless/CLI from the same source.
 
 pub mod advanced;
 pub mod aspect;
@@ -17,6 +21,8 @@ pub mod captions;
 pub mod effects;
 pub mod motion;
 pub mod project;
+pub mod project_io;
+pub mod render_plan;
 pub mod shortcuts;
 pub mod text;
 pub mod time;
@@ -45,6 +51,11 @@ pub use motion::{
 pub use project::{
     Background, COLOR_LABELS, Clip, Marker, Project, SceneTracks, Track, TrackKind,
     ValidationError, are_kinds_compatible,
+};
+pub use render_plan::{
+    RENDER_PLAN_VERSION, RenderAdjustment, RenderJson, RenderMulticam, RenderPlan, RenderSegment,
+    RenderTrackState, build_render_plan, hash_render_plan, render_plan_to_edl, render_plan_to_json,
+    render_track_order, ticks_to_seconds,
 };
 pub use shortcuts::{
     ShortcutBinding, ShortcutPreset, fuzzy_filter, fuzzy_score, preset_bindings, preset_conflicts,
