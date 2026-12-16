@@ -1,22 +1,67 @@
-//! Track header buttons and their lock/mute/solo/visibility/move actions,
-//! plus semantic clip colors.
+//! Track header controls and their flag actions, plus semantic clip colors.
 
-use gpui::{Entity, SharedString};
+use gpui::{ElementId, Entity, Hsla, IntoElement, div, prelude::*};
 
-use crate::components::{Button, ButtonSize, ButtonVariant};
+use crate::components::{Button, ButtonSize, ButtonVariant, IconButton, IconName, tooltip};
 use crate::editor::EditorState;
+use crate::theme::SemanticColors;
+use vicut_core::TrackKind;
 
-/// One small track-header toggle button (lock/mute/solo/eye/move);
-/// `apply` errors surface in the status line like other panel edits.
-pub(crate) fn track_head_button(
-    id: String,
+/// Icon for a track kind in the header column.
+pub(crate) fn track_kind_icon(kind: TrackKind) -> IconName {
+    match kind {
+        TrackKind::Audio => IconName::Audio,
+        TrackKind::Main | TrackKind::Overlay => IconName::Media,
+    }
+}
+
+/// Media-type tint for the track-kind icon.
+pub(crate) fn track_kind_color(colors: &SemanticColors, kind: TrackKind) -> Hsla {
+    match kind {
+        TrackKind::Audio => colors.clip_audio,
+        TrackKind::Main | TrackKind::Overlay => colors.clip_video,
+    }
+}
+
+/// One track flag toggle (lock/mute/visibility) as a tooltipped icon
+/// button; `apply` errors surface in the status line like other edits.
+pub(crate) fn track_flag_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
     label: &'static str,
     active: bool,
     editor: Entity<EditorState>,
     track_id: String,
     apply: fn(&mut EditorState, &str) -> Result<(), String>,
+) -> impl IntoElement {
+    let id: ElementId = id.into();
+    div()
+        .id(id.clone())
+        .flex_none()
+        .tooltip(tooltip(label))
+        .child(
+            IconButton::new(id, icon, label)
+                .size(13.0)
+                .active(active)
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |e, cx| {
+                        if let Err(message) = apply(e, &track_id) {
+                            e.status = message;
+                        }
+                        cx.notify();
+                    });
+                }),
+        )
+}
+
+/// Solo is a compact text chip (the icon set has no solo glyph yet).
+pub(crate) fn track_solo_button(
+    id: impl Into<ElementId>,
+    active: bool,
+    editor: Entity<EditorState>,
+    track_id: String,
 ) -> Button {
-    Button::new(SharedString::from(id), label)
+    Button::new(id, "S")
         .size(ButtonSize::XSmall)
         .variant(if active {
             ButtonVariant::Default
@@ -25,7 +70,7 @@ pub(crate) fn track_head_button(
         })
         .on_click(move |_, _, cx| {
             editor.update(cx, |e, cx| {
-                if let Err(message) = apply(e, &track_id) {
+                if let Err(message) = toggle_track_solo(e, &track_id) {
                     e.status = message;
                 }
                 cx.notify();
@@ -69,82 +114,38 @@ pub(crate) fn toggle_track_visible(e: &mut EditorState, track_id: &str) -> Resul
     e.set_track_flags(track_id, None, None, Some(!visible), None)
 }
 
-pub(crate) fn move_track_up(e: &mut EditorState, track_id: &str) -> Result<(), String> {
-    e.move_track_by(track_id, -1)
-}
-
-pub(crate) fn move_track_down(e: &mut EditorState, track_id: &str) -> Result<(), String> {
-    e.move_track_by(track_id, 1)
-}
-
-/// Semantic clip colors (Indigo & Ice-White tokens): video indigo,
-/// overlays/effects cyan, audio emerald, text amber.
+/// Semantic clip fill by media kind, from the theme's media-type tokens
+/// (video indigo, audio emerald, text amber, effects cyan, transitions
+/// violet, captions orange). Explicit clip color labels map onto the same
+/// semantic set instead of hardcoded hues.
 pub(crate) fn clip_color(
-    colors: &crate::theme::SemanticColors,
+    colors: &SemanticColors,
     clip: &vicut_core::Clip,
-    kind: &vicut_core::TrackKind,
-) -> gpui::Hsla {
+    kind: &TrackKind,
+) -> Hsla {
     if let Some(label) = &clip.color_label {
         return match label.as_str() {
-            "red" => gpui::Hsla {
-                h: 0.0,
-                s: 0.72,
-                l: 0.55,
-                a: 1.0,
-            },
-            "orange" => gpui::Hsla {
-                h: 0.08,
-                s: 0.85,
-                l: 0.55,
-                a: 1.0,
-            },
-            "yellow" => gpui::Hsla {
-                h: 0.13,
-                s: 0.85,
-                l: 0.52,
-                a: 1.0,
-            },
-            "green" => gpui::Hsla {
-                h: 0.36,
-                s: 0.6,
-                l: 0.45,
-                a: 1.0,
-            },
-            "blue" => gpui::Hsla {
-                h: 0.58,
-                s: 0.75,
-                l: 0.58,
-                a: 1.0,
-            },
-            "purple" => gpui::Hsla {
-                h: 0.75,
-                s: 0.65,
-                l: 0.62,
-                a: 1.0,
-            },
-            "pink" => gpui::Hsla {
-                h: 0.9,
-                s: 0.7,
-                l: 0.65,
-                a: 1.0,
-            },
-            _ => gpui::Hsla {
-                h: 0.6,
-                s: 0.1,
-                l: 0.6,
-                a: 1.0,
-            },
+            "red" => colors.destructive,
+            "orange" => colors.warning,
+            "yellow" => colors.clip_text,
+            "green" => colors.success,
+            "blue" => colors.info,
+            "purple" => colors.clip_transition,
+            "pink" => colors.playhead,
+            _ => colors.muted_foreground,
         };
     }
     if clip.text.is_some() {
-        return colors.chart_3;
+        return colors.clip_text;
     }
     if clip.adjustment.is_some() {
-        return colors.chart_4;
+        return colors.clip_effect;
+    }
+    if clip.compound.is_some() {
+        return colors.clip_transition;
     }
     match kind {
-        vicut_core::TrackKind::Audio => colors.chart_2,
-        vicut_core::TrackKind::Overlay => colors.chart_4,
-        vicut_core::TrackKind::Main => colors.primary,
+        TrackKind::Audio => colors.clip_audio,
+        TrackKind::Main | TrackKind::Overlay => colors.clip_video,
     }
 }

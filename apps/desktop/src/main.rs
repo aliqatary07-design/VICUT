@@ -4,6 +4,7 @@ use gpui::{
 };
 
 mod actions;
+mod assets;
 mod audio;
 mod components;
 mod dialogs;
@@ -21,6 +22,14 @@ mod timeline_state;
 use actions::*;
 use editor::EditorState;
 use shell::Shell;
+
+// Shell-chrome actions. The `Shell` root dispatches these (it owns the
+// timeline-collapse state and has the editor entity), so they are
+// declared here rather than in `actions.rs`.
+gpui::actions!(
+    vicut_shell,
+    [ToggleInspectorPanel, ToggleTimelineDock, OpenSettings]
+);
 
 /// Shared handle so global action handlers (menus + keymap) reach the same
 /// editor entity the panels render from.
@@ -74,7 +83,8 @@ fn main() {
         }
     }
 
-    Application::new().run(|cx: &mut App| {
+    let application = Application::new().with_assets(assets::VicutAssets);
+    application.run(|cx: &mut App| {
         let editor = cx.new(|cx| EditorState::with_demo(cx));
         cx.set_global(ActiveEditor(editor.clone()));
 
@@ -112,6 +122,9 @@ fn main() {
             KeyBinding::new("-", ZoomOut, None),
             KeyBinding::new("home", SeekStart, None),
             KeyBinding::new("end", SeekEnd, None),
+            KeyBinding::new("secondary-shift-i", ToggleInspectorPanel, None),
+            KeyBinding::new("secondary-t", ToggleTimelineDock, None),
+            KeyBinding::new("secondary-,", OpenSettings, None),
         ]);
         // TextInput editing keys, scoped to the TextInput key context.
         cx.bind_keys([
@@ -254,6 +267,10 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
                 MenuItem::action(t(StrKey::ToggleSnap), ToggleSnap),
                 MenuItem::separator(),
                 MenuItem::action(t(StrKey::ToggleCommandPalette), ToggleCommandPalette),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Inspector", ToggleInspectorPanel),
+                MenuItem::action("Toggle Timeline", ToggleTimelineDock),
+                MenuItem::action("Settings…", OpenSettings),
             ],
         },
     ]

@@ -1,10 +1,36 @@
 //! Timeline pointer math, wheel zoom/pan, rubber-band selection, and seek.
 
-use gpui::{Context, ScrollWheelEvent, px};
+use gpui::{Context, Pixels, Point, ScrollHandle, ScrollWheelEvent, px};
 
 use crate::timeline_state;
 
-use super::{HEADER_W, LANE_H, RULER_H, TimelinePanel};
+use super::{HEADER_W, RULER_H, TimelinePanel, track_height};
+
+/// New scroll offset that keeps `playhead_px` inside the visible window,
+/// or `None` when it is already comfortably visible.
+///
+/// Used while playback runs and Settings → follow_playhead is on. The
+/// playhead parks a quarter into the viewport instead of snapping to an
+/// edge, so following is calm rather than jittery. Offsets are negative
+/// (content moves left), matching GPUI's scroll convention.
+pub(crate) fn follow_offset(scroll: &ScrollHandle, playhead_px: f32) -> Option<Point<Pixels>> {
+    let bounds = scroll.bounds();
+    let viewport_w: f32 = bounds.size.width.into();
+    if viewport_w <= 1.0 {
+        return None;
+    }
+    let offset = scroll.offset();
+    let offset_x: f32 = offset.x.into();
+    let max_x: f32 = scroll.max_offset().width.into();
+    let left = -offset_x;
+    let right = left + viewport_w;
+    let margin = (viewport_w * 0.1).clamp(16.0, 64.0);
+    if playhead_px >= left + margin && playhead_px <= right - margin {
+        return None;
+    }
+    let target = (playhead_px - viewport_w * 0.25).clamp(0.0, max_x.max(0.0));
+    Some(gpui::point(px(-target), offset.y))
+}
 
 impl TimelinePanel {
     /// Timeline tick under a window-space x, accounting for the scroll
@@ -26,6 +52,8 @@ impl TimelinePanel {
 
     /// Ctrl+wheel zooms around the cursor tick; Shift+wheel pans
     /// horizontally. Plain wheel keeps GPUI's native offset scrolling.
+    /// Any manual scroll during playback suspends follow-playhead until the
+    /// transport stops, so auto-follow never fights the user.
     pub(crate) fn on_timeline_wheel(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta_px: f32 = match event.delta {
             gpui::ScrollDelta::Pixels(point) => point.y.into(),
@@ -54,6 +82,9 @@ impl TimelinePanel {
             });
             cx.notify();
         } else if event.modifiers.shift {
+            if self.editor.read(cx).playing {
+                self.follow_suspended = true;
+            }
             let offset = self.scroll_handle.offset();
             let offset_x: f32 = offset.x.into();
             // Offsets go negative as content scrolls left, so a wheel-down
@@ -61,6 +92,9 @@ impl TimelinePanel {
             self.scroll_handle
                 .set_offset(gpui::point(px(offset_x - delta_px), offset.y));
             cx.notify();
+        } else if self.editor.read(cx).playing {
+            // Plain wheel is GPUI's native scroll; just stop following.
+            self.follow_suspended = true;
         }
     }
 
@@ -85,10 +119,9 @@ impl TimelinePanel {
         let offset_y: f32 = self.scroll_handle.offset().y.into();
         let content_y0 = f64::from(y0.min(y1) - origin_y - offset_y);
         let content_y1 = f64::from(y0.max(y1) - origin_y - offset_y);
-        let lane0 = ((content_y0 - f64::from(RULER_H)) / f64::from(LANE_H))
-            .floor()
-            .max(0.0) as usize;
-        let lane1 = ((content_y1 - f64::from(RULER_H)) / f64::from(LANE_H))
+        let row_h = f64::from(track_height(&self.editor.read(cx).settings));
+        let lane0 = ((content_y0 - f64::from(RULER_H)) / row_h).floor().max(0.0) as usize;
+        let lane1 = ((content_y1 - f64::from(RULER_H)) / row_h)
             .floor()
             .max(lane0 as f64) as usize;
         self.editor.update(cx, |editor, cx| {

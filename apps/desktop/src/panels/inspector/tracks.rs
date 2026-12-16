@@ -1,171 +1,233 @@
-//! Track lanes, document markers, and project tab content.
+//! Track lanes and the project tab.
 
-use gpui::{Div, Entity, SharedString, div, prelude::*};
+use gpui::{AnyElement, Div, SharedString, div, prelude::*, px};
 
-use crate::components::{Badge, Button, ButtonSize, ButtonVariant, Label};
-use crate::editor::EditorState;
-use vicut_core::Project;
+use crate::components::{Badge, BadgeVariant, Icon, IconName, Label, Segmented};
 
-pub(crate) fn lane_rows(editor: Entity<EditorState>, project: &Project) -> Div {
+use super::helpers::{SectionHost, insp_icon, insp_row, kind_icon};
+
+pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Div {
+    let theme = host.theme;
+    let colors = theme.colors;
     let mut lanes = div().flex().flex_col().gap_1();
+
     for track in [&project.tracks.main]
         .into_iter()
         .chain(project.tracks.overlay.iter())
         .chain(project.tracks.audio.iter())
     {
         let track_id = track.id.clone();
-        let editor = editor.clone();
+        let kind = track.kind;
+        let name = track.name.clone();
         let muted = track.muted;
         let locked = track.locked;
         let visible = track.visible;
-        lanes = lanes.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .child(Label::new(format!("{} ({:?})", track.name, track.kind)))
-                .child(
-                    Button::new(
-                        SharedString::from(format!("track-mute-{}", track_id)),
-                        if muted { "Unmute" } else { "Mute" },
-                    )
-                    .size(ButtonSize::XSmall)
-                    .on_click({
-                        let editor = editor.clone();
-                        let track_id = track_id.clone();
-                        move |_, _, cx| {
-                            editor.update(cx, |editor, cx| {
-                                if let Err(message) = editor.set_track_flags(
-                                    &track_id,
-                                    Some(!muted),
-                                    None,
-                                    None,
-                                    None,
-                                ) {
-                                    editor.status = message;
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }),
-                )
-                .child(
-                    Button::new(
-                        SharedString::from(format!("track-lock-{}", track_id)),
-                        if locked { "Unlock" } else { "Lock" },
-                    )
-                    .size(ButtonSize::XSmall)
-                    .on_click({
-                        let editor = editor.clone();
-                        let track_id = track_id.clone();
-                        move |_, _, cx| {
-                            editor.update(cx, |editor, cx| {
-                                if let Err(message) = editor.set_track_flags(
-                                    &track_id,
-                                    None,
-                                    Some(!locked),
-                                    None,
-                                    None,
-                                ) {
-                                    editor.status = message;
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }),
-                )
-                .when(track.kind != vicut_core::TrackKind::Audio, |this| {
-                    this.child(
-                        Button::new(
-                            SharedString::from(format!("track-vis-{}", track_id)),
-                            if visible { "Hide" } else { "Show" },
-                        )
-                        .size(ButtonSize::XSmall)
-                        .on_click({
-                            let editor = editor.clone();
-                            let track_id = track_id.clone();
-                            move |_, _, cx| {
-                                editor.update(cx, |editor, cx| {
-                                    if let Err(message) = editor.set_track_flags(
-                                        &track_id,
-                                        None,
-                                        None,
-                                        Some(!visible),
-                                        None,
-                                    ) {
-                                        editor.status = message;
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }),
-                    )
-                }),
-        );
+        let editor = host.editor.clone();
+
+        let mut row = insp_row(&theme)
+            .child(
+                Icon::new(kind_icon(kind))
+                    .size(14.0)
+                    .color(colors.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .child(name),
+            )
+            .child(insp_icon(
+                format!("track-mute-{track_id}"),
+                IconName::Volume,
+                "Mute track",
+                muted,
+                editor.clone(),
+                {
+                    let track_id = track_id.clone();
+                    move |e| e.set_track_flags(&track_id, Some(!muted), None, None, None)
+                },
+            ))
+            .child(insp_icon(
+                format!("track-lock-{track_id}"),
+                IconName::Lock,
+                "Lock track",
+                locked,
+                editor.clone(),
+                {
+                    let track_id = track_id.clone();
+                    move |e| e.set_track_flags(&track_id, None, Some(!locked), None, None)
+                },
+            ));
+
+        if kind != vicut_core::TrackKind::Audio {
+            row = row.child(insp_icon(
+                format!("track-vis-{track_id}"),
+                if visible {
+                    IconName::Eye
+                } else {
+                    IconName::EyeOff
+                },
+                "Toggle track visibility",
+                !visible,
+                editor,
+                move |e| e.set_track_flags(&track_id, None, None, Some(!visible), None),
+            ));
+        }
+
+        lanes = lanes.child(row);
     }
+
     lanes
 }
 
-pub(crate) fn project_tab(this: Div, project: &Project, editor: Entity<EditorState>) -> Div {
-    let markers: Vec<String> = project
-        .markers
-        .iter()
-        .map(|m| format!("{} @ {:.3}s", m.name, m.time.as_ticks() as f64 / 120_000.0))
-        .collect();
-    this.child(
-        div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(Label::new("Canvas").muted())
-            .children(vicut_core::AspectPreset::all().into_iter().map(|preset| {
+fn info_row(
+    theme: &crate::theme::Theme,
+    label: &'static str,
+    value: impl Into<SharedString>,
+) -> Div {
+    insp_row(theme)
+        .child(div().flex_1().min_w_0().child(Label::new(label).muted()))
+        .child(Badge::new(value).variant(BadgeVariant::Secondary))
+}
+
+fn fmt_seconds(ticks: i64) -> String {
+    format!("{:.2}s", ticks as f64 / 120_000.0)
+}
+
+pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> AnyElement {
+    let theme = host.theme;
+    let editor = host.editor.clone();
+
+    // Segmented canvas presets: the active index is the detected preset,
+    // or none (usize::MAX) for a custom canvas.
+    let active = vicut_core::AspectPreset::detect(project.width, project.height)
+        .and_then(|preset| {
+            vicut_core::AspectPreset::all()
+                .iter()
+                .position(|candidate| *candidate == preset)
+        })
+        .unwrap_or(usize::MAX);
+    let canvas = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            Segmented::new("inspector-aspect", ["16:9", "9:16", "1:1"], active).on_select({
                 let editor = editor.clone();
-                let active =
-                    vicut_core::AspectPreset::detect(project.width, project.height) == Some(preset);
-                Button::new(
-                    SharedString::from(format!("aspect-{}", preset.label())),
-                    preset.label(),
-                )
-                .size(ButtonSize::XSmall)
-                .variant(if active {
-                    ButtonVariant::Default
-                } else {
-                    ButtonVariant::Secondary
-                })
-                .on_click(move |_, _, cx| {
-                    editor.update(cx, |e, cx| {
-                        if let Err(message) = e.set_aspect_preset(preset) {
-                            e.status = message;
+                move |index: usize, _: &mut gpui::Window, cx: &mut gpui::App| {
+                    let Some(preset) = vicut_core::AspectPreset::all().get(index).copied() else {
+                        return;
+                    };
+                    editor.update(cx, |editor, cx| {
+                        if let Err(message) = editor.set_aspect_preset(preset) {
+                            editor.status = message;
                         }
                         cx.notify();
                     });
-                })
-                .into_any_element()
-            })),
-    )
-    .child(Label::new(format!(
-        "{} — {}x{} @ {}/{}",
-        project.name, project.width, project.height, project.fps.numerator, project.fps.denominator
-    )))
-    .child(Badge::new(format!("{} marker(s)", project.markers.len())))
-    .when(!markers.is_empty(), |this| {
-        this.child(
+                }
+            }),
+        )
+        .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .children(markers.into_iter().map(Label::new)),
+                .items_center()
+                .gap_2()
+                .child(Label::new(format!("{} × {}", project.width, project.height)).muted())
+                .child(
+                    Badge::new(format!(
+                        "{}/{} fps",
+                        project.fps.numerator, project.fps.denominator
+                    ))
+                    .variant(BadgeVariant::Secondary),
+                ),
         )
-    })
-    .child(
-        Label::new(format!(
-            "{} caption(s) · {} transition(s)",
-            project.captions.len(),
-            project.transitions.len()
+        .child(
+            Label::new(match &project.background {
+                Some(vicut_core::Background::Color(color)) => {
+                    format!("Background: {color}")
+                }
+                Some(vicut_core::Background::Gradient { from, to, angle }) => {
+                    format!("Gradient {from} → {to} ({angle:.0}°)")
+                }
+                None => "Background: default".to_string(),
+            })
+            .muted(),
+        );
+
+    let info = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(info_row(&theme, "Name", project.name.clone()))
+        .child(info_row(
+            &theme,
+            "Tracks",
+            format!(
+                "{} video · {} overlay · {} audio",
+                project.tracks.main.clips.len(),
+                project.tracks.overlay.len(),
+                project.tracks.audio.len()
+            ),
         ))
-        .muted(),
-    )
+        .child(info_row(
+            &theme,
+            "Captions",
+            project.captions.len().to_string(),
+        ))
+        .child(info_row(
+            &theme,
+            "Transitions",
+            project.transitions.len().to_string(),
+        ));
+
+    let mut markers = div().flex().flex_col().gap_1();
+    markers = markers.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Label::new(format!("{} marker(s)", project.markers.len())).muted())
+            .child(insp_icon(
+                "inspector-marker-add".to_string(),
+                IconName::Plus,
+                "Add marker at playhead",
+                false,
+                editor,
+                |e| {
+                    e.add_marker_at_playhead(None);
+                    Ok(())
+                },
+            )),
+    );
+    for marker in &project.markers {
+        markers = markers.child(
+            insp_row(&theme)
+                .child(
+                    Badge::new(fmt_seconds(marker.time.as_ticks()))
+                        .variant(BadgeVariant::Secondary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .child(marker.name.clone()),
+                ),
+        );
+    }
+    if project.markers.is_empty() {
+        markers = markers.child(Label::new("No markers yet.").muted());
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(host.section("project-canvas", "Canvas", canvas))
+        .child(host.section("project-info", "Project", info))
+        .child(host.section("project-markers", "Markers", markers))
+        .into_any_element()
 }

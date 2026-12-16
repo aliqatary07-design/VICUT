@@ -41,11 +41,62 @@ pub struct SemanticColors {
     pub sidebar_accent_foreground: Hsla,
     pub sidebar_border: Hsla,
     pub sidebar_ring: Hsla,
+    // Editor surfaces, interaction states and media-type tokens
+    // (CapCut-parity design system, Phase 0).
+    pub accent_hover: Hsla,
+    pub accent_pressed: Hsla,
+    pub accent_tint: Hsla,
+    pub selection: Hsla,
+    pub focus_ring: Hsla,
+    pub window: Hsla,
+    pub panel: Hsla,
+    pub panel_elevated: Hsla,
+    pub overlay_scrim: Hsla,
+    pub monitor: Hsla,
+    pub timeline: Hsla,
+    pub track_header: Hsla,
+    pub ruler: Hsla,
+    pub lane_alt: Hsla,
+    pub playhead: Hsla,
+    pub snap_indicator: Hsla,
+    pub clip_video: Hsla,
+    pub clip_audio: Hsla,
+    pub clip_text: Hsla,
+    pub clip_effect: Hsla,
+    pub clip_transition: Hsla,
+    pub clip_caption: Hsla,
+    pub success: Hsla,
+    pub warning: Hsla,
+    pub info: Hsla,
+}
+
+/// Corner-radius scale in rems (compact, sharp-crisp geometry).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radii {
+    pub xs: Rems,
+    pub sm: Rems,
+    pub md: Rems,
+    pub lg: Rems,
+    pub xl: Rems,
+}
+
+impl Default for Radii {
+    fn default() -> Self {
+        Self {
+            xs: rems(0.25),
+            sm: rems(0.375),
+            md: rems(0.5),
+            lg: rems(0.625),
+            xl: rems(0.75),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub colors: SemanticColors,
+    pub radii: Radii,
+    /// Legacy single radius, kept in sync with `radii.md`.
     pub radius: Rems,
 }
 
@@ -82,6 +133,13 @@ fn hex(code: u32) -> Hsla {
     Hsla::from(gpui::rgb(code))
 }
 
+/// Hex RGB plus an explicit alpha channel (0.0..=1.0).
+fn rgba_hex(code: u32, alpha: f32) -> Hsla {
+    let mut color = gpui::rgb(code);
+    color.a = alpha;
+    Hsla::from(color)
+}
+
 impl Theme {
     pub fn for_appearance(appearance: WindowAppearance) -> &'static Self {
         match theme_mode() {
@@ -100,6 +158,7 @@ impl Theme {
 
     fn light() -> Self {
         // Ice White Light: bright ice surfaces, indigo accent, slate text.
+        let radii = Radii::default();
         Self {
             colors: SemanticColors {
                 background: hex(0xEEF2F9),
@@ -114,8 +173,8 @@ impl Theme {
                 secondary_foreground: hex(0x111827),
                 muted: hex(0xF8FAFC),
                 muted_foreground: hex(0x64748B),
-                accent: hex(0xEEF2FF),
-                accent_foreground: hex(0x111827),
+                accent: hex(0x4F46E5),
+                accent_foreground: hex(0xFFFFFF),
                 destructive: hex(0xE11D48),
                 border: hex(0xD8E0F0),
                 input: hex(0xD8E0F0),
@@ -133,33 +192,60 @@ impl Theme {
                 sidebar_accent_foreground: hex(0x111827),
                 sidebar_border: hex(0xD8E0F0),
                 sidebar_ring: hex(0x4F46E5),
+                accent_hover: hex(0x6366F1),
+                accent_pressed: hex(0x4338CA),
+                accent_tint: rgba_hex(0x4F46E5, 0.12),
+                selection: hex(0x4F46E5),
+                focus_ring: hex(0x6366F1),
+                window: hex(0xEEF2F9),
+                panel: hex(0xF8FAFC),
+                panel_elevated: hex(0xFFFFFF),
+                overlay_scrim: rgba_hex(0x0F172A, 0.35),
+                monitor: hex(0x000000),
+                timeline: hex(0xF1F4F9),
+                track_header: hex(0xF8FAFC),
+                ruler: hex(0xEDF1F7),
+                lane_alt: hex(0xF5F7FB),
+                playhead: hex(0xE11D48),
+                snap_indicator: hex(0xD97706),
+                clip_video: hex(0x4F46E5),
+                clip_audio: hex(0x059669),
+                clip_text: hex(0xD97706),
+                clip_effect: hex(0x0891B2),
+                clip_transition: hex(0x7C3AED),
+                clip_caption: hex(0xEA580C),
+                success: hex(0x16A34A),
+                warning: hex(0xD97706),
+                info: hex(0x0891B2),
             },
-            radius: rems(0.5),
+            radii,
+            radius: radii.md,
         }
     }
 
     fn dark() -> Self {
-        // Indigo Studio Dark (default): deep indigo-tinted slate surfaces —
-        // never dead black — ice-white text, indigo accent.
+        // Indigo Studio Dark (default): CapCut-like neutral graphite surface
+        // ladder with the VICUT Indigo accent kept for primary actions.
+        let radii = Radii::default();
         Self {
             colors: SemanticColors {
-                background: hex(0x0B0E18),
-                foreground: hex(0xF4F7FB),
-                card: hex(0x1A2136),
+                background: hex(0x0C0D12),
+                foreground: hex(0xF2F4F7),
+                card: hex(0x1A1D24),
                 card_foreground: hex(0xF4F7FB),
-                popover: hex(0x1A2136),
+                popover: hex(0x1E2129),
                 popover_foreground: hex(0xF4F7FB),
                 primary: hex(0x4F46E5),
                 primary_foreground: hex(0xFFFFFF),
                 secondary: hex(0x1D243B),
                 secondary_foreground: hex(0xF4F7FB),
                 muted: hex(0x121726),
-                muted_foreground: hex(0x8E9BBF),
-                accent: hex(0x1A2136),
-                accent_foreground: hex(0xF4F7FB),
+                muted_foreground: hex(0x8A93A3),
+                accent: hex(0x4F46E5),
+                accent_foreground: hex(0xFFFFFF),
                 destructive: hex(0xF43F5E),
-                border: hex(0x263152),
-                input: hex(0x263152),
+                border: hex(0x262A33),
+                input: hex(0x262A33),
                 ring: hex(0x4F46E5),
                 chart_1: hex(0x6366F1),
                 chart_2: hex(0x10B981),
@@ -174,8 +260,34 @@ impl Theme {
                 sidebar_accent_foreground: hex(0xF4F7FB),
                 sidebar_border: hex(0x263152),
                 sidebar_ring: hex(0x4F46E5),
+                accent_hover: hex(0x6366F1),
+                accent_pressed: hex(0x4338CA),
+                accent_tint: rgba_hex(0x6366F1, 0.16),
+                selection: hex(0x6366F1),
+                focus_ring: hex(0x818CF8),
+                window: hex(0x0C0D12),
+                panel: hex(0x13151B),
+                panel_elevated: hex(0x1A1D24),
+                overlay_scrim: rgba_hex(0x000000, 0.55),
+                monitor: hex(0x000000),
+                timeline: hex(0x101218),
+                track_header: hex(0x161920),
+                ruler: hex(0x0D0F14),
+                lane_alt: hex(0x14161D),
+                playhead: hex(0xF43F5E),
+                snap_indicator: hex(0xF59E0B),
+                clip_video: hex(0x4F46E5),
+                clip_audio: hex(0x10B981),
+                clip_text: hex(0xF59E0B),
+                clip_effect: hex(0x06B6D4),
+                clip_transition: hex(0x8B5CF6),
+                clip_caption: hex(0xF97316),
+                success: hex(0x22C55E),
+                warning: hex(0xF59E0B),
+                info: hex(0x06B6D4),
             },
-            radius: rems(0.5),
+            radii,
+            radius: radii.md,
         }
     }
 }
@@ -251,12 +363,36 @@ mod tests {
     }
 
     #[test]
-    fn dark_theme_uses_indigo_studio_palette() {
+    fn dark_theme_uses_graphite_ladder_with_indigo_accent() {
         let dark = Theme::dark();
-        assert_eq!(dark.colors.background, hex(0x0B0E18));
-        assert_eq!(dark.colors.border, hex(0x263152));
+        assert_eq!(dark.colors.background, hex(0x0C0D12));
+        assert_eq!(dark.colors.border, hex(0x262A33));
         assert_eq!(dark.colors.primary, hex(0x4F46E5));
+        assert_eq!(dark.colors.window, hex(0x0C0D12));
+        assert_eq!(dark.colors.panel, hex(0x13151B));
+        assert_eq!(dark.colors.panel_elevated, hex(0x1A1D24));
+        assert_eq!(dark.colors.timeline, hex(0x101218));
+        assert_eq!(dark.colors.playhead, hex(0xF43F5E));
+        assert_eq!(dark.colors.clip_audio, hex(0x10B981));
         assert_ne!(dark.colors.background, oklch(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn radii_ladder_matches_legacy_radius() {
+        let dark = Theme::dark();
+        assert_eq!(dark.radii, Radii::default());
+        assert_eq!(dark.radius, dark.radii.md);
+        assert_eq!(dark.radii.xs, rems(0.25));
+        assert_eq!(dark.radii.xl, rems(0.75));
+        let light = Theme::light();
+        assert_eq!(light.radius, light.radii.md);
+    }
+
+    #[test]
+    fn translucent_tokens_keep_their_alpha() {
+        let dark = Theme::dark();
+        assert!((dark.colors.accent_tint.a - 0.16).abs() < 1e-6);
+        assert!((dark.colors.overlay_scrim.a - 0.55).abs() < 1e-6);
     }
 
     #[test]

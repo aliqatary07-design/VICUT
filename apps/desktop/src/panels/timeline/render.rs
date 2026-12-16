@@ -1,20 +1,23 @@
 //! Timeline panel rendering: ruler, scroll surface, playhead, and shell.
 
 use gpui::{Context, CursorStyle, MouseButton, Window, div, prelude::*, px};
+use vicut_core::MediaTime;
 
+use crate::components::{EmptyState, Icon, IconName};
 use crate::dialogs;
 use crate::theme::ActiveTheme;
 use crate::timeline_state;
 
-use super::{HEADER_W, RULER_H, TICKS, TimelinePanel, lanes, toolbar};
+use super::{HEADER_W, RULER_H, TICKS, TimelinePanel, interactions, lanes, toolbar};
 
 pub(crate) fn render_panel(
     panel: &mut TimelinePanel,
     window: &mut Window,
     cx: &mut Context<TimelinePanel>,
 ) -> impl IntoElement {
-    let colors = window.theme().colors;
-    let radius = window.theme().radius;
+    let theme = window.theme();
+    let colors = theme.colors;
+    let radii = theme.radii;
     let state = panel.editor.read(cx);
     let duration = state.duration_ticks().max(1);
     let px_per_second = state.timeline.px_per_second;
@@ -22,23 +25,41 @@ pub(crate) fn render_panel(
     let playhead_px =
         timeline_state::ticks_to_px(state.timeline.playhead_ticks, px_per_second).max(0.0) as f32;
     let selected: Vec<String> = state.timeline.selection.clone();
-    let handle_bg = gpui::Hsla {
-        h: 0.0,
-        s: 0.0,
-        l: 1.0,
-        a: 0.28,
-    };
 
-    let (headers, lanes) = lanes::track_columns(
-        panel,
-        state,
-        colors,
-        radius,
-        px_per_second,
-        &selected,
-        handle_bg,
-        cx,
-    );
+    // Follow the playhead during playback (Settings > follow_playhead):
+    // scroll only when it leaves the viewport, and let a manual scroll
+    // during playback suspend following until the transport stops.
+    if state.playing && state.settings.follow_playhead && !panel.follow_suspended {
+        if let Some(target) = interactions::follow_offset(&panel.scroll_handle, playhead_px) {
+            panel.scroll_handle.set_offset(target);
+        }
+    } else if !state.playing {
+        panel.follow_suspended = false;
+    }
+
+    let (headers, lanes) =
+        lanes::track_columns(panel, state, colors, radii, px_per_second, &selected, cx);
+    // Lanes scroll vertically under the fixed header column; shift the
+    // headers by the same offset (clipped) so rows stay aligned.
+    let scroll_y: f32 = panel.scroll_handle.offset().y.into();
+    let headers = div()
+        .flex_none()
+        .overflow_hidden()
+        .child(headers.relative().top(px(scroll_y)));
+
+    let has_clips = timeline_state::all_tracks(&state.project)
+        .iter()
+        .any(|track| !track.clips.is_empty());
+    let scrubbing = panel.scrubbing;
+    let snap_line = panel.drag.as_ref().and_then(|drag| drag.snap_line);
+    let playhead_timecode = state
+        .project
+        .fps
+        .timecode(MediaTime::from_ticks(state.timeline.playhead_ticks));
+    let rubber = match (panel.rubber_start, panel.rubber_end) {
+        (Some(start), Some(end)) => Some((start, end)),
+        _ => None,
+    };
 
     let marks =
         timeline_state::ruler_marks(duration, timeline_state::auto_ruler_step(px_per_second));
@@ -49,7 +70,7 @@ pub(crate) fn render_panel(
         .w_full()
         .border_b_1()
         .border_color(colors.border)
-        .bg(colors.muted)
+        .bg(colors.ruler)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
@@ -58,14 +79,22 @@ pub(crate) fn render_panel(
                 panel.seek_to_window_x(x, cx);
             }),
         )
-        .children(marks.into_iter().map(|t| {
+        .children(marks.into_iter().map(move |t| {
             div()
                 .absolute()
+                .top(px(0.0))
                 .left(px(timeline_state::ticks_to_px(t, px_per_second) as f32))
-                .px_1()
-                .text_xs()
-                .text_color(colors.muted_foreground)
-                .child(timeline_state::format_ruler_label(t))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(div().w(px(1.0)).h(px(7.0)).bg(colors.muted_foreground))
+                .child(
+                    div()
+                        .pl(px(3.0))
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(timeline_state::format_ruler_label(t)),
+                )
         }));
 
     let drop_editor = panel.editor.clone();
@@ -76,7 +105,7 @@ pub(crate) fn render_panel(
         .flex_none()
         .h(px(state.settings.timeline_h))
         .min_h_0()
-        .bg(colors.card)
+        .bg(colors.panel)
         .text_color(colors.card_foreground)
         .border_t_1()
         .border_color(colors.border)
@@ -101,7 +130,7 @@ pub(crate) fn render_panel(
                     }),
                 ),
         )
-        .child(toolbar::toolbar_row(panel, state, px_per_second))
+        .child(toolbar::toolbar_row(panel, state, px_per_second, colors))
         .child(toolbar::markers_row(panel, state))
         .child(
             div().flex().flex_1().min_h_0().child(headers).child(
@@ -109,6 +138,7 @@ pub(crate) fn render_panel(
                     .id("timeline-scroll")
                     .flex_1()
                     .min_w_0()
+                    .bg(colors.timeline)
                     .overflow_scroll()
                     .track_scroll(&panel.scroll_handle)
                     .on_scroll_wheel(cx.listener(
@@ -157,44 +187,58 @@ pub(crate) fn render_panel(
                             .w(px(track_width as f32))
                             .child(ruler)
                             .child(lanes)
-                            .child(div().when(
-                                panel.rubber_start.is_some() && panel.rubber_end.is_some(),
-                                |this| {
-                                    let (x0, y0) = panel.rubber_start.unwrap();
-                                    let (x1, y1) = panel.rubber_end.unwrap();
-                                    let bounds = panel.scroll_handle.bounds();
-                                    let ox: f32 = if bounds.size.width == px(0.0) {
-                                        HEADER_W
-                                    } else {
-                                        bounds.origin.x.into()
-                                    };
-                                    let oy: f32 = if bounds.size.height == px(0.0) {
-                                        0.0
-                                    } else {
-                                        bounds.origin.y.into()
-                                    };
-                                    let offset = panel.scroll_handle.offset();
-                                    let off_x: f32 = offset.x.into();
-                                    let off_y: f32 = offset.y.into();
-                                    let cx0 = x0.min(x1) - ox - off_x;
-                                    let cx1 = x0.max(x1) - ox - off_x;
-                                    let cy0 = y0.min(y1) - oy - off_y;
-                                    let cy1 = y0.max(y1) - oy - off_y;
-                                    let mut fill = colors.primary;
-                                    fill.a = 0.22;
-                                    this.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(cx0))
-                                            .top(px(cy0))
-                                            .w(px((cx1 - cx0).max(1.0)))
-                                            .h(px((cy1 - cy0).max(1.0)))
-                                            .border_1()
-                                            .border_color(colors.primary)
-                                            .bg(fill),
-                                    )
-                                },
-                            ))
+                            .when(!has_clips, |this| {
+                                this.child(
+                                    EmptyState::new("Timeline is empty").icon(
+                                        Icon::new(IconName::Media).size(24.0),
+                                    ).description(
+                                        "Import media from the Browser, or drop files here, then place them on a track.",
+                                    ),
+                                )
+                            })
+                            .when_some(snap_line, |this, tick| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .bottom(px(0.0))
+                                        .left(px(timeline_state::ticks_to_px(tick, px_per_second)
+                                            as f32))
+                                        .w(px(1.0))
+                                        .bg(colors.snap_indicator),
+                                )
+                            })
+                            .when_some(rubber, |this, ((x0, y0), (x1, y1))| {
+                                let bounds = panel.scroll_handle.bounds();
+                                let origin_x: f32 = if bounds.size.width == px(0.0) {
+                                    HEADER_W
+                                } else {
+                                    bounds.origin.x.into()
+                                };
+                                let origin_y: f32 = if bounds.size.height == px(0.0) {
+                                    0.0
+                                } else {
+                                    bounds.origin.y.into()
+                                };
+                                let offset = panel.scroll_handle.offset();
+                                let offset_x: f32 = offset.x.into();
+                                let offset_y: f32 = offset.y.into();
+                                let left = x0.min(x1) - origin_x - offset_x;
+                                let right = x0.max(x1) - origin_x - offset_x;
+                                let top = y0.min(y1) - origin_y - offset_y;
+                                let bottom = y0.max(y1) - origin_y - offset_y;
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(left))
+                                        .top(px(top))
+                                        .w(px((right - left).max(1.0)))
+                                        .h(px((bottom - top).max(1.0)))
+                                        .border_1()
+                                        .border_color(colors.focus_ring)
+                                        .bg(colors.accent_tint),
+                                )
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -202,18 +246,35 @@ pub(crate) fn render_panel(
                                     .bottom(px(0.0))
                                     .left(px(playhead_px))
                                     .w(px(2.0))
-                                    .bg(colors.destructive),
+                                    .bg(colors.playhead),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .top(px(0.0))
                                     .left(px(playhead_px - 5.0))
-                                    .w(px(10.0))
-                                    .h(px(7.0))
-                                    .rounded(px(2.0))
-                                    .bg(colors.destructive),
-                            ),
+                                    .w(px(12.0))
+                                    .h(px(9.0))
+                                    .rounded_b(radii.xs)
+                                    .bg(colors.playhead),
+                            )
+                            .when(scrubbing, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(playhead_px + 8.0))
+                                        .h(px(18.0))
+                                        .px(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(radii.xs)
+                                        .bg(colors.playhead)
+                                        .text_color(colors.primary_foreground)
+                                        .text_xs()
+                                        .child(playhead_timecode),
+                                )
+                            }),
                     ),
             ),
         )

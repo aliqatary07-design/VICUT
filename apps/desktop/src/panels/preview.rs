@@ -1,22 +1,78 @@
-//! Preview panel: transport + what plays at the playhead.
+//! Preview panel: monitor stage, transport, and what plays at the playhead.
 //!
 //! Layers, timecode, captions, and grades come from the real composition
 //! ([`crate::preview_model::compose_preview`]); every ready layer is
 //! decoded in the background by `vicut-media` and composited (opacity +
 //! fade envelopes, z-order) into the monitor's GPUI `RenderImage`.
+//!
+//! The stage is a framed black monitor with overlay controls and a
+//! centered transport cluster. Zoom is local view state: it scales the
+//! painted stage only (never the decode path), and the playhead/decode
+//! generation keys are untouched.
 
 use gpui::{
     Context, CursorStyle, Entity, MouseButton, ObjectFit, Subscription, Window, canvas, div, img,
     prelude::*, px, relative,
 };
 
-use crate::components::{Badge, BadgeVariant, Button, ButtonSize, Label};
+use crate::components::{
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconButton, IconName,
+    Label, Segmented, tooltip,
+};
 use crate::editor::{EditorState, GizmoMode};
 use crate::preview_model::{LayerStatus, PreviewLayer};
-use crate::theme::ActiveTheme;
+use crate::theme::{ActiveTheme, SemanticColors};
+
+/// Monitor zoom presets. Percentages are relative to the decoded frame's
+/// native size (100% = one decoded pixel per logical pixel); `Fit` fills
+/// the stage and letterboxes the frame with `ObjectFit::Contain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MonitorZoom {
+    #[default]
+    Fit,
+    Half,
+    Actual,
+    Double,
+}
+
+impl MonitorZoom {
+    const ALL: [Self; 4] = [Self::Fit, Self::Half, Self::Actual, Self::Double];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Half => "50%",
+            Self::Actual => "100%",
+            Self::Double => "200%",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|preset| *preset == self)
+            .unwrap_or(0)
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or_default()
+    }
+
+    /// Frame scale for non-fit presets (`None` = fill the stage).
+    fn factor(self) -> Option<f32> {
+        match self {
+            Self::Fit => None,
+            Self::Half => Some(0.5),
+            Self::Actual => Some(1.0),
+            Self::Double => Some(2.0),
+        }
+    }
+}
 
 pub(crate) struct Preview {
     editor: Entity<EditorState>,
+    /// Local monitor zoom preset (view-only; never affects decoding).
+    zoom: MonitorZoom,
     _subscription: Subscription,
 }
 
@@ -25,6 +81,7 @@ impl Preview {
         let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
         Self {
             editor,
+            zoom: MonitorZoom::default(),
             _subscription: subscription,
         }
     }
@@ -117,12 +174,13 @@ fn gizmo_handle(
     clip: String,
     mode: GizmoMode,
     cursor: CursorStyle,
+    color: gpui::Hsla,
 ) -> impl IntoElement {
     div()
         .w(px(10.0))
         .h(px(10.0))
         .rounded_full()
-        .bg(gpui::rgb(0x4F46E5))
+        .bg(color)
         .cursor(cursor)
         .on_mouse_down(
             MouseButton::Left,
@@ -139,22 +197,114 @@ fn gizmo_handle(
         )
 }
 
+/// Icon transport control: runs `action`, then refreshes the preview decode
+/// and the audio sync for the moved playhead (the same post-move sequence
+/// the timeline transport uses).
+fn transport_button(
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    editor: Entity<EditorState>,
+    action: fn(&mut EditorState),
+) -> impl IntoElement {
+    div().id((id, 0_usize)).tooltip(tooltip(label)).child(
+        IconButton::new((id, 1_usize), icon, label)
+            .active(active)
+            .on_click(move |_, _, cx| {
+                editor.update(cx, |editor, cx| {
+                    action(editor);
+                    editor.request_preview_decode(cx);
+                    editor.after_playhead_move(cx);
+                    cx.notify();
+                });
+            }),
+    )
+}
+
+/// Large circular play/pause control — the transport's primary action.
+fn play_button(
+    editor: Entity<EditorState>,
+    playing: bool,
+    colors: SemanticColors,
+) -> impl IntoElement {
+    div()
+        .id("preview-play")
+        .tooltip(tooltip(if playing { "Pause" } else { "Play" }))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(40.0))
+        .h(px(40.0))
+        .rounded_full()
+        .bg(colors.primary)
+        .cursor_pointer()
+        .hover(move |style| style.bg(colors.accent_hover))
+        .active(move |style| style.bg(colors.accent_pressed))
+        .on_click(move |_, _, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.toggle_play();
+                editor.request_preview_decode(cx);
+                editor.after_playhead_move(cx);
+                cx.notify();
+            });
+        })
+        .child(
+            Icon::new(if playing {
+                IconName::Pause
+            } else {
+                IconName::Play
+            })
+            .size(18.0)
+            .color(colors.primary_foreground),
+        )
+}
+
 impl Render for Preview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
-        let radius = window.theme().radius;
+        let radii = window.theme().radii;
         let state = self.editor.read(cx);
         let frame = state.preview_frame();
-        let duration = state.duration_ticks().max(1);
-        let progress = (frame.at_ticks as f64 / duration as f64).clamp(0.0, 1.0);
+        let duration = state.duration_ticks();
+        let progress = (frame.at_ticks as f64 / duration.max(1) as f64).clamp(0.0, 1.0);
         let playing = state.playing;
+        let total_timecode = state
+            .project
+            .fps
+            .timecode(vicut_core::MediaTime::from_ticks(duration.max(0)));
+        let fps = state.project.fps.as_f64();
+        let fps_text = if (fps - fps.round()).abs() < 0.005 {
+            format!("{fps:.0} fps")
+        } else {
+            format!("{fps:.2} fps")
+        };
+        let (canvas_w, canvas_h) =
+            if state.preview_canvas_size.0 == 0 || state.preview_canvas_size.1 == 0 {
+                (state.project.width.max(1), state.project.height.max(1))
+            } else {
+                state.preview_canvas_size
+            };
+        let decode_error: Option<&str> = match &state.preview_error {
+            Some((err_tick, err_rev, message))
+                if *err_tick == state.timeline.playhead_ticks && *err_rev == state.rev =>
+            {
+                Some(message.as_str())
+            }
+            _ => None,
+        };
         // Text overlays paint over the monitor at their styled canvas
         // position (export renders the same style via drawtext). The
         // anchor shift is estimated from font size + copy length because
         // GPUI has no %-translate; left-anchored styles (lower thirds)
         // land exactly, centered ones approximately.
         let mut text_overlays: Vec<gpui::AnyElement> = Vec::new();
-        let monitor_scale = 260.0 / state.project.height.max(1) as f32;
+        let monitor_scale = if state.monitor_rect.3 > 0.0 {
+            state.monitor_rect.3 / state.project.height.max(1) as f32
+        } else {
+            260.0 / state.project.height.max(1) as f32
+        };
         for text in &frame.texts {
             let style = &text.style;
             let font_px = (style.font_size_px * monitor_scale).clamp(9.0, 64.0);
@@ -218,6 +368,31 @@ impl Render for Preview {
             });
         }
 
+        // Gizmo hit-test data (recomputed per render from the composed
+        // frame; monitor rect comes from last paint).
+        let hit_layers: Vec<(String, String, (f32, f32, f32, f32))> = frame
+            .layers
+            .iter()
+            .filter(|layer| layer.status == LayerStatus::Ready)
+            .filter_map(|layer| {
+                let track = track_of_clip(state, &layer.clip_id)?;
+                let rect = layer_screen_rect(state, layer)?;
+                Some((track, layer.clip_id.clone(), rect))
+            })
+            .collect();
+        let hit_layers_right = hit_layers.clone();
+        let selected_rect = state.timeline.selection.last().and_then(|clip_id| {
+            frame
+                .layers
+                .iter()
+                .find(|layer| &layer.clip_id == clip_id)
+                .and_then(|layer| layer_screen_rect(state, layer))
+        });
+        let selected_track_clip: Option<(String, String)> =
+            state.timeline.selection.last().and_then(|clip_id| {
+                track_of_clip(state, clip_id).map(|track| (track, clip_id.clone()))
+            });
+
         let mut layers = div()
             .id("preview-layers-scroll")
             .flex()
@@ -227,13 +402,13 @@ impl Render for Preview {
         if frame.layers.is_empty() {
             layers = layers.child(
                 div()
-                    .p_3()
+                    .p_2()
                     .text_sm()
                     .text_color(colors.muted_foreground)
                     .child("Nothing under the playhead — place media from the Browser, then press Space."),
             );
         }
-        for (index, layer) in frame.layers.iter().enumerate() {
+        for layer in &frame.layers {
             layers = layers.child(
                 div()
                     .flex()
@@ -242,7 +417,7 @@ impl Render for Preview {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded(radius)
+                    .rounded(radii.md)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.card)
@@ -265,22 +440,492 @@ impl Render for Preview {
                     .child(status_badge(layer.status))
                     .into_any_element(),
             );
-            let _ = index;
         }
 
-        let transport = |id: &'static str, label: &'static str, action: fn(&mut EditorState)| {
-            let editor = editor.clone();
-            Button::new(id, label)
-                .size(ButtonSize::Small)
-                .on_click(move |_, _, cx| {
-                    editor.update(cx, |editor, cx| {
-                        action(editor);
-                        editor.request_preview_decode(cx);
-                        editor.after_playhead_move(cx);
-                        cx.notify();
-                    });
-                })
+        // Monitor placeholder card (panel surface so it stays readable on
+        // the black stage in both themes).
+        let empty_card = |title: &'static str, description: &'static str, icon: IconName| {
+            div()
+                .w_full()
+                .max_w(px(320.0))
+                .rounded(radii.md)
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.panel)
+                .child(
+                    EmptyState::new(title)
+                        .icon(Icon::new(icon).size(20.0))
+                        .description(description),
+                )
         };
+        let media: gpui::AnyElement = match &state.preview_image {
+            Some((_, _, image)) => img(image.clone())
+                .object_fit(ObjectFit::Contain)
+                .w_full()
+                .h_full()
+                .into_any_element(),
+            None => {
+                let waiting = state.preview_decode_pending
+                    || frame
+                        .layers
+                        .iter()
+                        .any(|layer| layer.status == LayerStatus::Ready);
+                if waiting {
+                    empty_card(
+                        "Rendering preview",
+                        "Decoding the frame at the playhead.",
+                        IconName::Effects,
+                    )
+                    .into_any_element()
+                } else {
+                    empty_card(
+                        "Nothing at the playhead",
+                        "Place media on the timeline, then press Play.",
+                        IconName::Media,
+                    )
+                    .into_any_element()
+                }
+            }
+        };
+
+        // Zoom scales the painted viewport only: percentages are relative
+        // to the decoded frame's native size, `Fit` fills the stage.
+        let viewport_size: Option<(f32, f32)> = match (self.zoom.factor(), &state.preview_image) {
+            (Some(factor), Some(_)) => Some((canvas_w as f32 * factor, canvas_h as f32 * factor)),
+            _ => None,
+        };
+        let mut viewport = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden();
+        viewport = match viewport_size {
+            Some((width, height)) => viewport.w(px(width)).h(px(height)),
+            None => viewport.w_full().h_full(),
+        };
+        viewport = viewport.child(media).children(text_overlays);
+
+        let stage = div()
+            .flex_none()
+            .relative()
+            .h(px(260.0))
+            .mx_3()
+            .mt_2()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.monitor)
+            .child(
+                viewport.child(
+                    // Stage overlay: bounds capture, gizmo handles, snapping
+                    // guides, safe-area guides. Absolute inset-0 over the
+                    // viewport so monitor fractions and interaction hitboxes
+                    // share one coordinate space at every zoom.
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |panel, event: &gpui::MouseDownEvent, _window, cx| {
+                                let (x, y): (f32, f32) =
+                                    (event.position.x.into(), event.position.y.into());
+                                let rect = panel.editor.read(cx).monitor_rect;
+                                if rect.2 <= 0.0 || rect.3 <= 0.0 {
+                                    return;
+                                }
+                                let (fx, fy) = ((x - rect.0) / rect.2, (y - rect.1) / rect.3);
+                                let hit = hit_layers
+                                    .iter()
+                                    .rev()
+                                    .find(|(_, _, (l, t, w, h))| {
+                                        fx >= *l && fx <= *l + *w && fy >= *t && fy <= *t + *h
+                                    })
+                                    .cloned();
+                                panel.editor.update(cx, |editor, cx| {
+                                    editor.text_input_focused = false;
+                                    match hit {
+                                        Some((track, clip, _)) => {
+                                            editor.timeline.select(&clip);
+                                            editor.begin_gizmo(GizmoMode::Move, track, clip, x, y);
+                                        }
+                                        None => editor.timeline.clear_selection(),
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |panel, event: &gpui::MouseDownEvent, _window, cx| {
+                                let (x, y): (f32, f32) =
+                                    (event.position.x.into(), event.position.y.into());
+                                let rect = panel.editor.read(cx).monitor_rect;
+                                let hit = if rect.2 > 0.0 && rect.3 > 0.0 {
+                                    let (fx, fy) = ((x - rect.0) / rect.2, (y - rect.1) / rect.3);
+                                    hit_layers_right
+                                        .iter()
+                                        .rev()
+                                        .find(|(_, _, (l, t, w, h))| {
+                                            fx >= *l && fx <= *l + *w && fy >= *t && fy <= *t + *h
+                                        })
+                                        .cloned()
+                                } else {
+                                    None
+                                };
+                                panel.editor.update(cx, |editor, cx| {
+                                    editor.context_menu = Some(match hit {
+                                        Some((track, clip, _)) => {
+                                            crate::editor::ContextMenu::Clip { track, clip }
+                                        }
+                                        None => crate::editor::ContextMenu::Preview,
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            // Bounds capture for gizmo math (paint-phase update,
+                            // same precedent as TextElement's last_bounds).
+                            div().absolute().inset_0().child(canvas(
+                                {
+                                    let bounds_editor = editor.clone();
+                                    move |bounds, _window, cx| {
+                                        let captured: (f32, f32, f32, f32) = (
+                                            bounds.origin.x.into(),
+                                            bounds.origin.y.into(),
+                                            bounds.size.width.into(),
+                                            bounds.size.height.into(),
+                                        );
+                                        bounds_editor.update(cx, |e, _cx| {
+                                            e.monitor_rect = captured;
+                                        });
+                                        bounds
+                                    }
+                                },
+                                |_bounds, _state, _window, _cx| {},
+                            )),
+                        )
+                        .child(div().when(true, |this| {
+                            match (selected_rect, &selected_track_clip) {
+                                (Some((l, t, w, h)), Some((track, clip))) => {
+                                    let track = track.clone();
+                                    let clip = clip.clone();
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .left(relative(l))
+                                            .top(relative(t))
+                                            .w(relative(w))
+                                            .h(relative(h))
+                                            .border_1()
+                                            .border_color(colors.primary)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(0.0))
+                                                    .top(relative(0.0))
+                                                    .ml(px(-5.0))
+                                                    .mt(px(-5.0))
+                                                    .child(gizmo_handle(
+                                                        editor.clone(),
+                                                        track.clone(),
+                                                        clip.clone(),
+                                                        GizmoMode::Scale,
+                                                        CursorStyle::ResizeLeftRight,
+                                                        colors.primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(1.0))
+                                                    .top(relative(0.0))
+                                                    .ml(px(-5.0))
+                                                    .mt(px(-5.0))
+                                                    .child(gizmo_handle(
+                                                        editor.clone(),
+                                                        track.clone(),
+                                                        clip.clone(),
+                                                        GizmoMode::Scale,
+                                                        CursorStyle::ResizeLeftRight,
+                                                        colors.primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(0.0))
+                                                    .top(relative(1.0))
+                                                    .ml(px(-5.0))
+                                                    .mt(px(-5.0))
+                                                    .child(gizmo_handle(
+                                                        editor.clone(),
+                                                        track.clone(),
+                                                        clip.clone(),
+                                                        GizmoMode::Scale,
+                                                        CursorStyle::ResizeLeftRight,
+                                                        colors.primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(1.0))
+                                                    .top(relative(1.0))
+                                                    .ml(px(-5.0))
+                                                    .mt(px(-5.0))
+                                                    .child(gizmo_handle(
+                                                        editor.clone(),
+                                                        track.clone(),
+                                                        clip.clone(),
+                                                        GizmoMode::Scale,
+                                                        CursorStyle::ResizeLeftRight,
+                                                        colors.primary,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(0.5))
+                                                    .top(px(-12.0))
+                                                    .w(px(1.0))
+                                                    .h(px(12.0))
+                                                    .bg(colors.primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(relative(0.5))
+                                                    .top(px(-24.0))
+                                                    .ml(px(-7.0))
+                                                    .child(gizmo_handle(
+                                                        editor.clone(),
+                                                        track.clone(),
+                                                        clip.clone(),
+                                                        GizmoMode::Rotate,
+                                                        CursorStyle::Crosshair,
+                                                        colors.primary,
+                                                    )),
+                                            ),
+                                    )
+                                }
+                                _ => this,
+                            }
+                        }))
+                        .child(div().when(state.is_gizmo_move_dragging(), |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(1.0 / 3.0))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(1.0 / 2.0))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(2.0 / 3.0))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(relative(1.0 / 3.0))
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(relative(1.0 / 2.0))
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(relative(2.0 / 3.0))
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(1.0))
+                                    .bg(colors.primary)
+                                    .opacity(0.6),
+                            )
+                        }))
+                        .child(div().when(state.settings.safe_area, |this| {
+                            let rect = state.monitor_rect;
+                            if rect.2 > 0.0 && rect.3 > 0.0 {
+                                let aspect = rect.2 / rect.3;
+                                let inset = (0.5 - 0.5 * (9.0 / 16.0) / aspect).clamp(0.0, 0.45);
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(inset))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(1.0))
+                                        .bg(colors.primary)
+                                        .opacity(0.8),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(1.0 - inset))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(1.0))
+                                        .bg(colors.primary)
+                                        .opacity(0.8),
+                                )
+                            } else {
+                                this
+                            }
+                        })),
+                ),
+            )
+            .child(
+                // Resolution / fps caption over the top-left of the stage.
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(radii.sm)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.panel)
+                    .text_size(px(10.0))
+                    .text_color(colors.muted_foreground)
+                    .child(format!(
+                        "{canvas_w}x{canvas_h} · {fps_text} · {}",
+                        state.settings.preview_resolution
+                    )),
+            )
+            .when_some(decode_error, |this, message| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(8.0))
+                        .max_w(px(260.0))
+                        .px_2()
+                        .py_1()
+                        .rounded(radii.sm)
+                        .border_1()
+                        .border_color(colors.destructive)
+                        .bg(colors.panel)
+                        .text_size(px(10.0))
+                        .text_color(colors.destructive)
+                        .child(format!("Decode failed: {message}")),
+                )
+            })
+            .child(
+                // Overlay controls: safe-area toggle, zoom presets,
+                // fullscreen. The strip swallows mouse-down so it never
+                // reaches the stage's selection/gizmo handler.
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(8.0))
+                    .right(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(radii.md)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.panel)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("preview-safe-tip")
+                            .tooltip(tooltip("Safe-area guides"))
+                            .child(
+                                IconButton::new("preview-safe", IconName::Grid, "Safe area")
+                                    .active(state.settings.safe_area)
+                                    .on_click({
+                                        let editor = editor.clone();
+                                        move |_, _, cx| {
+                                            editor.update(cx, |editor, cx| {
+                                                editor.settings.safe_area =
+                                                    !editor.settings.safe_area;
+                                                editor.status = format!(
+                                                    "Safe-area guide {}.",
+                                                    if editor.settings.safe_area {
+                                                        "on"
+                                                    } else {
+                                                        "off"
+                                                    }
+                                                );
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Segmented::new(
+                            "preview-zoom",
+                            MonitorZoom::ALL.iter().map(|preset| preset.label()),
+                            self.zoom.index(),
+                        )
+                        .on_select({
+                            let preview = cx.entity();
+                            move |index, _, cx| {
+                                preview.update(cx, |preview, cx| {
+                                    preview.zoom = MonitorZoom::from_index(index);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("preview-fullscreen-tip")
+                            .tooltip(tooltip("Toggle fullscreen"))
+                            .child(
+                                IconButton::new(
+                                    "preview-fullscreen",
+                                    IconName::Fullscreen,
+                                    "Fullscreen",
+                                )
+                                .on_click(|_, window, _| window.toggle_fullscreen()),
+                            ),
+                    ),
+            );
 
         div()
             .flex()
@@ -299,132 +944,133 @@ impl Render for Preview {
                     .py_2()
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(Label::new(format!("Preview · {}", frame.timecode)))
+                    .child(Label::new("Preview"))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(if playing {
-                                Badge::new("playing")
+                        Button::new(
+                            "preview-scopes",
+                            if state.settings.scopes_enabled {
+                                "Scopes: On"
                             } else {
-                                Badge::new("paused").variant(BadgeVariant::Secondary)
-                            })
-                            .child({
-                                let editor = editor.clone();
-                                let on = state.settings.scopes_enabled;
-                                Button::new(
-                                    "preview-scopes",
-                                    if on { "Scopes: On" } else { "Scopes: Off" },
-                                )
-                                .size(ButtonSize::Small)
-                                .variant(if on {
-                                    crate::components::ButtonVariant::Default
-                                } else {
-                                    crate::components::ButtonVariant::Secondary
-                                })
-                                .on_click(move |_, _, cx| {
-                                    editor.update(cx, |editor, cx| {
-                                        editor.settings.scopes_enabled =
-                                            !editor.settings.scopes_enabled;
-                                        editor.status = format!(
-                                            "Scopes panel {}.",
-                                            if editor.settings.scopes_enabled {
-                                                "on"
-                                            } else {
-                                                "off"
-                                            }
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_2()
-                    .child(transport("preview-start", "|◀", EditorState::seek_to_start))
-                    .child(transport("preview-back", "−1f", |ed| ed.step_frames(-1)))
-                    .child({
-                        let editor = editor.clone();
-                        Button::new("preview-play", if playing { "Pause" } else { "Play" })
-                            .size(ButtonSize::Small)
-                            .on_click(move |_, _, cx| {
+                                "Scopes: Off"
+                            },
+                        )
+                        .size(ButtonSize::Small)
+                        .variant(if state.settings.scopes_enabled {
+                            ButtonVariant::Default
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .on_click({
+                            let editor = editor.clone();
+                            move |_, _, cx| {
                                 editor.update(cx, |editor, cx| {
-                                    editor.toggle_play();
-                                    editor.request_preview_decode(cx);
-                                    editor.after_playhead_move(cx);
+                                    editor.settings.scopes_enabled =
+                                        !editor.settings.scopes_enabled;
+                                    editor.status = format!(
+                                        "Scopes panel {}.",
+                                        if editor.settings.scopes_enabled {
+                                            "on"
+                                        } else {
+                                            "off"
+                                        }
+                                    );
                                     cx.notify();
                                 });
-                            })
-                    })
-                    .child({
-                        let editor = editor.clone();
-                        let looping = state.loop_playback;
-                        Button::new(
-                            "preview-loop",
-                            if looping { "Loop: On" } else { "Loop: Off" },
-                        )
-                        .size(ButtonSize::Small)
-                        .variant(if looping {
-                            crate::components::ButtonVariant::Default
+                            }
+                        }),
+                    ),
+            )
+            .child(stage)
+            .child(
+                // Transport cluster: skip / step / play / step / skip / loop.
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .pt_2()
+                    .child(transport_button(
+                        "preview-start",
+                        IconName::SkipStart,
+                        "Go to start",
+                        false,
+                        editor.clone(),
+                        EditorState::seek_to_start,
+                    ))
+                    .child(transport_button(
+                        "preview-back",
+                        IconName::StepBack,
+                        "Previous frame",
+                        false,
+                        editor.clone(),
+                        |ed| ed.step_frames(-1),
+                    ))
+                    .child(play_button(editor.clone(), playing, colors))
+                    .child(transport_button(
+                        "preview-fwd",
+                        IconName::StepForward,
+                        "Next frame",
+                        false,
+                        editor.clone(),
+                        |ed| ed.step_frames(1),
+                    ))
+                    .child(transport_button(
+                        "preview-end",
+                        IconName::SkipEnd,
+                        "Go to end",
+                        false,
+                        editor.clone(),
+                        EditorState::seek_to_end,
+                    ))
+                    .child(transport_button(
+                        "preview-loop",
+                        IconName::Loop,
+                        if state.loop_playback {
+                            "Loop on"
                         } else {
-                            crate::components::ButtonVariant::Secondary
-                        })
-                        .on_click(move |_, _, cx| {
-                            editor.update(cx, |editor, cx| {
-                                editor.loop_playback = !editor.loop_playback;
-                                editor.status = format!(
-                                    "Loop playback {}.",
-                                    if editor.loop_playback { "on" } else { "off" }
-                                );
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .child({
-                        let editor = editor.clone();
-                        let on = state.settings.safe_area;
-                        Button::new(
-                            "preview-safe-area",
-                            if on { "Safe: On" } else { "Safe: Off" },
-                        )
-                        .size(ButtonSize::Small)
-                        .variant(if on {
-                            crate::components::ButtonVariant::Default
-                        } else {
-                            crate::components::ButtonVariant::Secondary
-                        })
-                        .on_click(move |_, _, cx| {
-                            editor.update(cx, |editor, cx| {
-                                editor.settings.safe_area = !editor.settings.safe_area;
-                                editor.status = format!(
-                                    "Safe-area guide {}.",
-                                    if editor.settings.safe_area {
-                                        "on"
-                                    } else {
-                                        "off"
-                                    }
-                                );
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .child(transport("preview-stop", "■", EditorState::stop))
-                    .child(transport("preview-fwd", "+1f", |ed| ed.step_frames(1)))
-                    .child(transport("preview-end", "▶|", EditorState::seek_to_end)),
+                            "Loop off"
+                        },
+                        state.loop_playback,
+                        editor.clone(),
+                        |ed| {
+                            ed.loop_playback = !ed.loop_playback;
+                            ed.status = format!(
+                                "Loop playback {}.",
+                                if ed.loop_playback { "on" } else { "off" }
+                            );
+                        },
+                    )),
+            )
+            .child(
+                // Current / total timecode in a monospace face.
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .pt_1()
+                    .font_family("Consolas")
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .text_color(colors.foreground)
+                            .child(frame.timecode.clone()),
+                    )
+                    .child(div().text_color(colors.muted_foreground).child("/"))
+                    .child(
+                        div()
+                            .text_color(colors.muted_foreground)
+                            .child(total_timecode),
+                    ),
             )
             .child(
                 div()
                     .flex_none()
                     .h(px(4.0))
                     .mx_3()
+                    .my_2()
                     .rounded_full()
                     .bg(colors.muted)
                     .child(
@@ -435,381 +1081,6 @@ impl Render for Preview {
                             .w(relative(progress as f32)),
                     ),
             )
-            .child({
-                // Gizmo hit-test data (recomputed per render from the
-                // composed frame; monitor rect comes from last paint).
-                let hit_layers: Vec<(String, String, (f32, f32, f32, f32))> = frame
-                    .layers
-                    .iter()
-                    .filter(|layer| layer.status == LayerStatus::Ready)
-                    .filter_map(|layer| {
-                        let track = track_of_clip(state, &layer.clip_id)?;
-                        let rect = layer_screen_rect(state, layer)?;
-                        Some((track, layer.clip_id.clone(), rect))
-                    })
-                    .collect();
-                let hit_layers_right = hit_layers.clone();
-                let selected_rect = state.timeline.selection.last().and_then(|clip_id| {
-                    frame
-                        .layers
-                        .iter()
-                        .find(|layer| &layer.clip_id == clip_id)
-                        .and_then(|layer| layer_screen_rect(state, layer))
-                });
-                let selected_track_clip: Option<(String, String)> =
-                    state.timeline.selection.last().and_then(|clip_id| {
-                        track_of_clip(state, clip_id).map(|track| (track, clip_id.clone()))
-                    });
-                div()
-                    .flex_none()
-                    .relative()
-                    .h(px(260.0))
-                    .mx_3()
-                    .mt_2()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.muted)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .child(match &state.preview_image {
-                        Some((_, _, image)) => img(image.clone())
-                            .object_fit(ObjectFit::Contain)
-                            .w_full()
-                            .h_full()
-                            .into_any_element(),
-                        None => Label::new(match &state.preview_error {
-                            Some((err_tick, err_rev, message))
-                                if *err_tick == state.timeline.playhead_ticks
-                                    && *err_rev == state.rev =>
-                            {
-                                format!("Preview decode failed: {message}")
-                            }
-                            _ if state.preview_decode_pending
-                                || frame
-                                    .layers
-                                    .iter()
-                                    .any(|layer| layer.status == LayerStatus::Ready) =>
-                            {
-                                "Decoding preview frame…".to_string()
-                            }
-                            _ => "No decoded frame at the playhead — place media, then press Play."
-                                .to_string(),
-                        })
-                        .muted()
-                        .into_any_element(),
-                    })
-                    .children(text_overlays)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |panel, event: &gpui::MouseDownEvent, _window, cx| {
-                            let (x, y): (f32, f32) =
-                                (event.position.x.into(), event.position.y.into());
-                            let rect = panel.editor.read(cx).monitor_rect;
-                            if rect.2 <= 0.0 || rect.3 <= 0.0 {
-                                return;
-                            }
-                            let (fx, fy) = ((x - rect.0) / rect.2, (y - rect.1) / rect.3);
-                            let hit = hit_layers
-                                .iter()
-                                .rev()
-                                .find(|(_, _, (l, t, w, h))| {
-                                    fx >= *l && fx <= *l + *w && fy >= *t && fy <= *t + *h
-                                })
-                                .cloned();
-                            panel.editor.update(cx, |editor, cx| {
-                                editor.text_input_focused = false;
-                                match hit {
-                                    Some((track, clip, _)) => {
-                                        editor.timeline.select(&clip);
-                                        editor.begin_gizmo(GizmoMode::Move, track, clip, x, y);
-                                    }
-                                    None => editor.timeline.clear_selection(),
-                                }
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |panel, event: &gpui::MouseDownEvent, _window, cx| {
-                            let (x, y): (f32, f32) =
-                                (event.position.x.into(), event.position.y.into());
-                            let rect = panel.editor.read(cx).monitor_rect;
-                            let hit = if rect.2 > 0.0 && rect.3 > 0.0 {
-                                let (fx, fy) = ((x - rect.0) / rect.2, (y - rect.1) / rect.3);
-                                hit_layers_right
-                                    .iter()
-                                    .rev()
-                                    .find(|(_, _, (l, t, w, h))| {
-                                        fx >= *l && fx <= *l + *w && fy >= *t && fy <= *t + *h
-                                    })
-                                    .cloned()
-                            } else {
-                                None
-                            };
-                            panel.editor.update(cx, |editor, cx| {
-                                editor.context_menu = Some(match hit {
-                                    Some((track, clip, _)) => {
-                                        crate::editor::ContextMenu::Clip { track, clip }
-                                    }
-                                    None => crate::editor::ContextMenu::Preview,
-                                });
-                                cx.notify();
-                            });
-                        }),
-                    )
-                    .child(
-                        // Bounds capture for gizmo math (paint-phase update,
-                        // same precedent as TextElement's last_bounds).
-                        div().absolute().inset_0().child(canvas(
-                            {
-                                let bounds_editor = editor.clone();
-                                move |bounds, _window, cx| {
-                                    let captured: (f32, f32, f32, f32) = (
-                                        bounds.origin.x.into(),
-                                        bounds.origin.y.into(),
-                                        bounds.size.width.into(),
-                                        bounds.size.height.into(),
-                                    );
-                                    bounds_editor.update(cx, |e, _cx| {
-                                        e.monitor_rect = captured;
-                                    });
-                                    bounds
-                                }
-                            },
-                            |_bounds, _state, _window, _cx| {},
-                        )),
-                    )
-                    .child(
-                        div().when(true, |this| match (selected_rect, &selected_track_clip) {
-                            (Some((l, t, w, h)), Some((track, clip))) => {
-                                let track = track.clone();
-                                let clip = clip.clone();
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left(relative(l))
-                                        .top(relative(t))
-                                        .w(relative(w))
-                                        .h(relative(h))
-                                        .border_1()
-                                        .border_color(colors.primary)
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(0.0))
-                                                .top(relative(0.0))
-                                                .ml(px(-5.0))
-                                                .mt(px(-5.0))
-                                                .child(gizmo_handle(
-                                                    editor.clone(),
-                                                    track.clone(),
-                                                    clip.clone(),
-                                                    GizmoMode::Scale,
-                                                    CursorStyle::ResizeLeftRight,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(1.0))
-                                                .top(relative(0.0))
-                                                .ml(px(-5.0))
-                                                .mt(px(-5.0))
-                                                .child(gizmo_handle(
-                                                    editor.clone(),
-                                                    track.clone(),
-                                                    clip.clone(),
-                                                    GizmoMode::Scale,
-                                                    CursorStyle::ResizeLeftRight,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(0.0))
-                                                .top(relative(1.0))
-                                                .ml(px(-5.0))
-                                                .mt(px(-5.0))
-                                                .child(gizmo_handle(
-                                                    editor.clone(),
-                                                    track.clone(),
-                                                    clip.clone(),
-                                                    GizmoMode::Scale,
-                                                    CursorStyle::ResizeLeftRight,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(1.0))
-                                                .top(relative(1.0))
-                                                .ml(px(-5.0))
-                                                .mt(px(-5.0))
-                                                .child(gizmo_handle(
-                                                    editor.clone(),
-                                                    track.clone(),
-                                                    clip.clone(),
-                                                    GizmoMode::Scale,
-                                                    CursorStyle::ResizeLeftRight,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(0.5))
-                                                .top(px(-12.0))
-                                                .w(px(1.0))
-                                                .h(px(12.0))
-                                                .bg(colors.primary),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(relative(0.5))
-                                                .top(px(-24.0))
-                                                .ml(px(-7.0))
-                                                .child(gizmo_handle(
-                                                    editor.clone(),
-                                                    track.clone(),
-                                                    clip.clone(),
-                                                    GizmoMode::Rotate,
-                                                    CursorStyle::Crosshair,
-                                                )),
-                                        ),
-                                )
-                            }
-                            _ => this,
-                        }),
-                    )
-                    .child(div().when(state.is_gizmo_move_dragging(), |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(relative(1.0 / 3.0))
-                                .top_0()
-                                .bottom_0()
-                                .w(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(relative(1.0 / 2.0))
-                                .top_0()
-                                .bottom_0()
-                                .w(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(relative(2.0 / 3.0))
-                                .top_0()
-                                .bottom_0()
-                                .w(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(relative(1.0 / 3.0))
-                                .left_0()
-                                .right_0()
-                                .h(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(relative(1.0 / 2.0))
-                                .left_0()
-                                .right_0()
-                                .h(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(relative(2.0 / 3.0))
-                                .left_0()
-                                .right_0()
-                                .h(px(1.0))
-                                .bg(colors.primary)
-                                .opacity(0.6),
-                        )
-                    }))
-                    .child(div().when(state.settings.safe_area, |this| {
-                        let rect = state.monitor_rect;
-                        if rect.2 > 0.0 && rect.3 > 0.0 {
-                            let aspect = rect.2 / rect.3;
-                            let inset = (0.5 - 0.5 * (9.0 / 16.0) / aspect).clamp(0.0, 0.45);
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .left(relative(inset))
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(1.0))
-                                    .bg(colors.primary)
-                                    .opacity(0.8),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(relative(1.0 - inset))
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(1.0))
-                                    .bg(colors.primary)
-                                    .opacity(0.8),
-                            )
-                        } else {
-                            this
-                        }
-                    }))
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(6.0))
-                            .right(px(6.0))
-                            .px_2()
-                            .py_0()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.card)
-                            .text_sm()
-                            .text_color(colors.muted_foreground)
-                            .child(format!(
-                                "{}x{} · {} layer(s) · {} · {}",
-                                if state.preview_canvas_size.0 == 0 {
-                                    state.project.width
-                                } else {
-                                    state.preview_canvas_size.0
-                                },
-                                if state.preview_canvas_size.1 == 0 {
-                                    state.project.height
-                                } else {
-                                    state.preview_canvas_size.1
-                                },
-                                frame
-                                    .layers
-                                    .iter()
-                                    .filter(|layer| layer.status == LayerStatus::Ready)
-                                    .count(),
-                                frame.timecode,
-                                state.settings.preview_resolution,
-                            )),
-                    )
-            })
             .when(state.settings.scopes_enabled, |this| {
                 match &state.scopes_image_cache {
                     Some((_, image)) => this.child(
@@ -829,17 +1100,17 @@ impl Render for Preview {
                     .min_h_0()
                     .flex_col()
                     .gap_2()
-                    .p_3()
+                    .p_2()
                     .id("preview-body-scroll")
                     .overflow_y_scroll()
                     .child(
                         div()
                             .flex_none()
-                            .rounded(radius)
+                            .rounded(radii.md)
                             .border_1()
                             .border_color(colors.border)
                             .bg(colors.card)
-                            .p_3()
+                            .p_2()
                             .text_sm()
                             .child(if frame.captions.is_empty() {
                                 "No captions at the playhead.".to_string()

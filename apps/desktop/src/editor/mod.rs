@@ -32,9 +32,10 @@ use crate::components::TextInput;
 use crate::media::{self, DesktopAsset, ImportFailure, MediaKind};
 use crate::preview_model::{LayerStatus, PreviewFrame, PreviewLayer, compose_preview};
 use crate::project_file::{self, DocExtras, LoadedProject, ProjectFileError};
-use crate::render_plan::{RenderPlan, build_render_plan, render_plan_to_edl, render_plan_to_json};
+use crate::render_plan::{build_render_plan, render_plan_to_edl, render_plan_to_json};
 use crate::settings::AppSettings;
 use crate::timeline_state::{TimelineState, project_duration_ticks};
+use vicut_core::render_plan::RenderPlan;
 
 mod drag_scrub;
 mod effects_ops;

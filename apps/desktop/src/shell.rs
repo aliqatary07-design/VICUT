@@ -2,16 +2,21 @@
 //! the editor and re-render on change; actions (menus/buttons/keys) update
 //! the same entity, so every surface edits one shared document.
 //!
-//! Layout (Milestone 2 — Indigo & Ice-White): 44px top header (brand,
-//! project + dirty dot, undo/redo, Settings, Export CTA — FFmpeg status
-//! lives in Settings → Engine, with a dismissible banner only when the
-//! engine is actually missing), 4-zone body (left tabs in Browser, center
-//! Preview, right tabs in Inspector, bottom Timeline), status bar, and
-//! the Settings modal overlay.
+//! Layout (CapCut-parity shell): 48px top bar (brand, project + dirty dot,
+//! undo/redo icon buttons, inspector toggle, Settings, Export CTA — FFmpeg
+//! status lives in Settings → Engine, with a dismissible banner only when
+//! the engine is actually missing), 4-zone body (left tabs in Browser,
+//! center Preview, right tabs in Inspector, bottom Timeline dock with a
+//! collapsible header), 24px status bar, toast overlay, and the Settings
+//! modal overlay.
 
 use gpui::{Entity, Subscription, Window, div, prelude::*, px, relative};
+use vicut_core::MediaTime;
 
-use crate::components::{Button, ButtonSize, ButtonVariant, Label};
+use crate::components::{
+    Button, ButtonSize, ButtonVariant, IconButton, IconName, Label, MenuItem, MenuList, TabStrip,
+    Toast, ToastKind, ToastStack, tooltip,
+};
 use crate::dialogs;
 use crate::editor::EditorState;
 use crate::panels::{Browser, Inspector, Preview, TimelinePanel};
@@ -23,11 +28,21 @@ pub(crate) struct Shell {
     inspector: Entity<Inspector>,
     timeline: Entity<TimelinePanel>,
     editor: Entity<EditorState>,
+    /// Transient toast queue fed by status changes (capped at four).
+    toasts: Vec<Toast>,
+    /// Last observed `editor.status`, so only real changes enqueue a toast.
+    last_status: String,
+    /// Monotonic id source for toasts (stable across dismissals).
+    next_toast_id: u64,
+    /// Timeline dock collapsed to its header (Shell-local view state; the
+    /// timeline height itself stays persisted in `settings.timeline_h`).
+    timeline_collapsed: bool,
     _editor_observer: Subscription,
 }
 
 impl Shell {
     pub(crate) fn new(editor: Entity<EditorState>, cx: &mut gpui::Context<Self>) -> Self {
+        let last_status = editor.read(cx).status.clone();
         let editor_observer = cx.observe(&editor, |this, _, cx| {
             this.editor_status_changed(cx);
         });
@@ -37,11 +52,41 @@ impl Shell {
             inspector: cx.new(|cx| Inspector::new(editor.clone(), cx)),
             timeline: cx.new(|cx| TimelinePanel::new(editor.clone(), cx)),
             editor,
+            toasts: Vec::new(),
+            last_status,
+            next_toast_id: 0,
+            timeline_collapsed: false,
             _editor_observer: editor_observer,
         }
     }
 
+    /// Mirror `editor.status` into the toast queue (when enabled) and
+    /// redraw. Runs on every editor notification; only a changed status
+    /// enqueues, so playback ticks stay cheap.
     fn editor_status_changed(&mut self, cx: &mut gpui::Context<Self>) {
+        let toasts_enabled;
+        {
+            let editor = self.editor.read(cx);
+            toasts_enabled = editor.settings.show_toasts;
+            if editor.status != self.last_status {
+                self.last_status = editor.status.clone();
+                if toasts_enabled {
+                    self.next_toast_id = self.next_toast_id.wrapping_add(1);
+                    let toast = Toast::new(
+                        self.next_toast_id,
+                        toast_kind(&editor.status),
+                        editor.status.clone(),
+                    );
+                    self.toasts.push(toast);
+                    while self.toasts.len() > 4 {
+                        self.toasts.remove(0);
+                    }
+                }
+            }
+        }
+        if !toasts_enabled {
+            self.toasts.clear();
+        }
         cx.notify();
     }
 }
@@ -54,6 +99,35 @@ fn cycle_string(current: &str, options: &[&str]) -> String {
 fn cycle_u32(current: u32, options: &[u32]) -> u32 {
     let idx = options.iter().position(|o| *o == current).unwrap_or(0);
     options[(idx + 1) % options.len()]
+}
+
+fn cycle_f32(current: f32, options: &[f32]) -> f32 {
+    let idx = options
+        .iter()
+        .position(|o| (*o - current).abs() < 0.5)
+        .unwrap_or(0);
+    options[(idx + 1) % options.len()]
+}
+
+/// Toast severity for a status message, matched case-insensitively:
+/// error-ish words win over warnings, which win over success words.
+/// "could not" joins error/failed so save failures never read as success
+/// just because they contain "saved".
+fn toast_kind(message: &str) -> ToastKind {
+    let message = message.to_ascii_lowercase();
+    if message.contains("error") || message.contains("failed") || message.contains("could not") {
+        ToastKind::Error
+    } else if message.contains("warn") {
+        ToastKind::Warning
+    } else if message.contains("done")
+        || message.contains("saved")
+        || message.contains("exported")
+        || message.contains("complete")
+    {
+        ToastKind::Success
+    } else {
+        ToastKind::Info
+    }
 }
 
 /// One Settings row: label + current value + a "Change" button that steps
@@ -235,33 +309,157 @@ fn palette_commands(e: &EditorState) -> Vec<(String, String, &'static str)> {
         .collect()
 }
 
-/// One context-menu row: runs `then`, surfaces errors, closes the menu.
-fn ctx_button(
-    id: (&'static str, usize),
-    label: String,
+/// Context-menu overlay: a [`MenuList`] whose rows map to editor
+/// operations for the right-clicked target. The editor owns the open
+/// state and closes the menu on outside clicks; every row closes it
+/// after running (matching the previous button-card behavior).
+fn context_menu_panel(
     editor: Entity<EditorState>,
-    then: impl Fn(&mut EditorState) -> Result<(), String> + 'static,
-) -> Button {
-    Button::new(id, label)
-        .size(ButtonSize::Small)
-        .variant(ButtonVariant::Secondary)
-        .on_click(move |_, _, cx| {
-            editor.update(cx, |e, cx| {
-                if let Err(message) = then(e) {
-                    e.status = message;
-                }
-                e.context_menu = None;
-                cx.notify();
-            });
-        })
+    menu: &crate::editor::ContextMenu,
+) -> impl IntoElement {
+    use crate::editor::ContextMenu;
+
+    /// What the menu was opened on; the row id selects the operation.
+    enum Target {
+        Clip { track: String, clip: String },
+        Track { track: String },
+        Preview,
+    }
+
+    let (target, items): (Target, Vec<MenuItem>) = match menu {
+        ContextMenu::Clip { track, clip } => (
+            Target::Clip {
+                track: track.clone(),
+                clip: clip.clone(),
+            },
+            vec![
+                MenuItem::new("delete", "Delete"),
+                MenuItem::new("ripple-delete", "Ripple Delete"),
+                MenuItem::new("duplicate", "Duplicate"),
+                MenuItem::new("link", "Link Selection"),
+                MenuItem::new("unlink", "Unlink Selection"),
+                MenuItem::new("close", "Close"),
+            ],
+        ),
+        ContextMenu::Track { track } => (
+            Target::Track {
+                track: track.clone(),
+            },
+            vec![
+                MenuItem::new("lock", "Lock / Unlock"),
+                MenuItem::new("mute", "Mute / Unmute"),
+                MenuItem::new("solo", "Solo"),
+                MenuItem::new("hide", "Hide / Show"),
+                MenuItem::new("move-up", "Move Up"),
+                MenuItem::new("move-down", "Move Down"),
+                MenuItem::new("remove", "Remove Track"),
+                MenuItem::new("close", "Close"),
+            ],
+        ),
+        ContextMenu::Preview => (
+            Target::Preview,
+            vec![
+                MenuItem::new("safe-area", "Toggle Safe Area"),
+                MenuItem::new("scopes", "Toggle Scopes"),
+                MenuItem::new("close", "Close"),
+            ],
+        ),
+    };
+
+    div()
+        .absolute()
+        .bottom(px(36.0))
+        .right(px(12.0))
+        .w(px(220.0))
+        .child(
+            MenuList::new("context-menu")
+                .items(items)
+                .on_select(move |id, _window, cx| {
+                    editor.update(cx, |e, cx| {
+                        let result = match (&target, id.as_str()) {
+                            (Target::Clip { track, clip }, "delete") => e.remove_clip(track, clip),
+                            (Target::Clip { track, clip }, "ripple-delete") => {
+                                e.ripple_delete_clip(track, clip)
+                            }
+                            (Target::Clip { clip, .. }, "duplicate") => {
+                                e.timeline.select(clip);
+                                e.duplicate_selected().map(|_| ())
+                            }
+                            (Target::Clip { .. }, "link") => e.link_selected_clips(),
+                            (Target::Clip { .. }, "unlink") => e.unlink_selected_clips(),
+                            (Target::Track { track }, "lock") => {
+                                let locked =
+                                    e.project.tracks.find_track(track).is_some_and(|t| t.locked);
+                                e.set_track_flags(track, None, Some(!locked), None, None)
+                            }
+                            (Target::Track { track }, "mute") => {
+                                let muted =
+                                    e.project.tracks.find_track(track).is_some_and(|t| t.muted);
+                                e.set_track_flags(track, Some(!muted), None, None, None)
+                            }
+                            (Target::Track { track }, "solo") => {
+                                let solo =
+                                    e.project.tracks.find_track(track).is_some_and(|t| t.solo);
+                                e.set_track_flags(track, None, None, None, Some(!solo))
+                            }
+                            (Target::Track { track }, "hide") => {
+                                let visible = e
+                                    .project
+                                    .tracks
+                                    .find_track(track)
+                                    .is_some_and(|t| t.visible);
+                                e.set_track_flags(track, None, None, Some(!visible), None)
+                            }
+                            (Target::Track { track }, "move-up") => e.move_track_by(track, -1),
+                            (Target::Track { track }, "move-down") => e.move_track_by(track, 1),
+                            (Target::Track { track }, "remove") => e.remove_track(track),
+                            (Target::Preview, "safe-area") => {
+                                e.settings.safe_area = !e.settings.safe_area;
+                                Ok(())
+                            }
+                            (Target::Preview, "scopes") => {
+                                e.settings.scopes_enabled = !e.settings.scopes_enabled;
+                                Ok(())
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Err(message) = result {
+                            e.status = message;
+                        }
+                        e.context_menu = None;
+                        cx.notify();
+                    });
+                }),
+        )
 }
 
 impl Render for Shell {
-    fn render(&mut self, window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let colors = window.theme().colors;
-        let editor = self.editor.read(_cx);
+        let radii = window.theme().radii;
+        let editor = self.editor.read(cx);
         let status = editor.status_line();
         let settings = &editor.settings;
+        let inspector_open = settings.inspector_open;
+        let timeline_collapsed = self.timeline_collapsed;
+        // Status-bar summary (all reads, no extra editor state).
+        let duration = editor
+            .project
+            .fps
+            .timecode(MediaTime::from_ticks(editor.duration_ticks()));
+        let fps = if editor.project.fps.denominator > 1 {
+            format!(
+                "{}/{} fps",
+                editor.project.fps.numerator, editor.project.fps.denominator
+            )
+        } else {
+            format!("{} fps", editor.project.fps.numerator)
+        };
+        let autosave = if settings.autosave_interval_secs == 0 {
+            "Autosave off".to_string()
+        } else {
+            format!("Autosave {}s", settings.autosave_interval_secs)
+        };
         // Phase 3 global drag forwarding: scrub/gizmo/pane drags started
         // in panels report every move/up here (registered each render —
         // GPUI clears window listeners after the next frame). Capture
@@ -296,9 +494,6 @@ impl Render for Shell {
                 });
             }
         }
-        let mut dim = colors.muted_foreground;
-        dim.a = 0.45;
-
         // --- Settings modal body (per tab) ---
         let mut settings_body = div().flex().flex_col().gap_2();
         match editor.settings_tab {
@@ -601,8 +796,9 @@ impl Render for Shell {
                     ));
             }
             _ => {
-                // Interface tab (Phase 3): language, shortcut preset,
-                // safe area, split-pane layout reset.
+                // Interface tab: language, shortcut preset, safe area,
+                // split-pane layout reset, and the CapCut shell view
+                // preferences (rail/inspector/browser/timeline/toasts).
                 settings_body = settings_body
                     .child(step_row(
                         "Language",
@@ -655,6 +851,79 @@ impl Render for Shell {
                             e.settings.inspector_w = 320.0;
                             e.settings.timeline_h = 230.0;
                         },
+                    ))
+                    .child(step_row(
+                        "Inspector panel",
+                        if settings.inspector_open {
+                            "Visible"
+                        } else {
+                            "Hidden"
+                        }
+                        .to_string(),
+                        ("settings-step", 17),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.inspector_open = !e.settings.inspector_open;
+                        },
+                    ))
+                    .child(step_row(
+                        "Left asset rail",
+                        if settings.left_rail_open {
+                            "Expanded"
+                        } else {
+                            "Collapsed"
+                        }
+                        .to_string(),
+                        ("settings-step", 18),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.left_rail_open = !e.settings.left_rail_open;
+                        },
+                    ))
+                    .child(step_row(
+                        "Browser view",
+                        settings.browser_view.clone(),
+                        ("settings-step", 19),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.browser_view =
+                                cycle_string(&e.settings.browser_view, &["grid", "list"]);
+                        },
+                    ))
+                    .child(step_row(
+                        "Track height",
+                        format!("{:.0} px", settings.timeline_track_height),
+                        ("settings-step", 20),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.timeline_track_height = cycle_f32(
+                                e.settings.timeline_track_height,
+                                &[32.0, 40.0, 48.0, 56.0, 64.0, 72.0, 80.0, 96.0],
+                            );
+                        },
+                    ))
+                    .child(step_row(
+                        "Follow playhead",
+                        if settings.follow_playhead {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                        .to_string(),
+                        ("settings-step", 21),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.follow_playhead = !e.settings.follow_playhead;
+                        },
+                    ))
+                    .child(step_row(
+                        "Toasts",
+                        if settings.show_toasts { "On" } else { "Off" }.to_string(),
+                        ("settings-step", 22),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.show_toasts = !e.settings.show_toasts;
+                        },
                     ));
             }
         }
@@ -662,6 +931,7 @@ impl Render for Shell {
         let undo_editor = self.editor.clone();
         let redo_editor = self.editor.clone();
         let settings_editor = self.editor.clone();
+        let inspector_editor = self.editor.clone();
         let export_editor = self.editor.clone();
         let close_editor = self.editor.clone();
         let cancel_editor = self.editor.clone();
@@ -672,6 +942,12 @@ impl Render for Shell {
                 crate::editor::TextSubmitTarget::ProjectName
             );
 
+        // Toast dismissal: owned by the Shell (the stack is presentational).
+        let dismiss_toast = cx.processor(|this: &mut Shell, id: u64, _window, cx| {
+            this.toasts.retain(|toast| toast.id != id);
+            cx.notify();
+        });
+
         div()
             .flex()
             .flex_col()
@@ -679,17 +955,46 @@ impl Render for Shell {
             .relative()
             .bg(colors.background)
             .text_color(colors.foreground)
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleTimelineDock, _window, cx| {
+                    this.timeline_collapsed = !this.timeline_collapsed;
+                    cx.notify();
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ToggleInspectorPanel, _window, cx| {
+                    if this.editor.read(cx).text_input_focused {
+                        return;
+                    }
+                    this.editor.update(cx, |e, cx| {
+                        e.settings.inspector_open = !e.settings.inspector_open;
+                        if !e.settings.save() {
+                            e.status = "Settings could not be saved to disk.".to_string();
+                        }
+                        cx.notify();
+                    });
+                }),
+            )
+            .on_action(cx.listener(|this, _: &crate::OpenSettings, _window, cx| {
+                if this.editor.read(cx).text_input_focused {
+                    return;
+                }
+                this.editor.update(cx, |e, cx| {
+                    e.show_settings = !e.show_settings;
+                    cx.notify();
+                });
+            }))
             .child(
                 div()
                     .flex_none()
-                    .h(px(44.0))
+                    .h(px(48.0))
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_3()
+                    .px_2()
                     .border_b_1()
                     .border_color(colors.border)
-                    .bg(colors.card)
+                    .bg(colors.panel)
                     .child(Label::new("VICUT"))
                     .child({
                         let rename_editor = self.editor.clone();
@@ -725,28 +1030,55 @@ impl Render for Shell {
                     })
                     .child(div().flex_1())
                     .child(
-                        Button::new("shell-undo", "Undo")
-                            .size(ButtonSize::XSmall)
-                            .variant(ButtonVariant::Secondary)
-                            .disabled(!editor.can_undo())
-                            .on_click(move |_, _, cx| {
-                                undo_editor.update(cx, |e, cx| {
-                                    e.undo();
-                                    cx.notify();
-                                });
-                            }),
+                        div().id("undo-tooltip").tooltip(tooltip("Undo")).child(
+                            IconButton::new("shell-undo", IconName::Undo, "Undo")
+                                .disabled(!editor.can_undo())
+                                .on_click(move |_, _, cx| {
+                                    undo_editor.update(cx, |e, cx| {
+                                        e.undo();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                     )
                     .child(
-                        Button::new("shell-redo", "Redo")
-                            .size(ButtonSize::XSmall)
-                            .variant(ButtonVariant::Secondary)
-                            .disabled(!editor.can_redo())
-                            .on_click(move |_, _, cx| {
-                                redo_editor.update(cx, |e, cx| {
-                                    e.redo();
-                                    cx.notify();
-                                });
-                            }),
+                        div().id("redo-tooltip").tooltip(tooltip("Redo")).child(
+                            IconButton::new("shell-redo", IconName::Redo, "Redo")
+                                .disabled(!editor.can_redo())
+                                .on_click(move |_, _, cx| {
+                                    redo_editor.update(cx, |e, cx| {
+                                        e.redo();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("inspector-tooltip")
+                            .tooltip(tooltip(if inspector_open {
+                                "Hide Inspector"
+                            } else {
+                                "Show Inspector"
+                            }))
+                            .child(
+                                IconButton::new(
+                                    "shell-inspector",
+                                    IconName::List,
+                                    "Toggle Inspector",
+                                )
+                                .active(inspector_open)
+                                .on_click(move |_, _, cx| {
+                                    inspector_editor.update(cx, |e, cx| {
+                                        e.settings.inspector_open = !e.settings.inspector_open;
+                                        if !e.settings.save() {
+                                            e.status =
+                                                "Settings could not be saved to disk.".to_string();
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                     )
                     .when(editor.export_state.is_some(), |this| {
                         let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
@@ -764,19 +1096,22 @@ impl Render for Shell {
                             )
                     })
                     .child(
-                        Button::new("shell-settings", editor.t(vicut_text::StrKey::Settings))
-                            .size(ButtonSize::XSmall)
-                            .variant(ButtonVariant::Secondary)
-                            .on_click(move |_, _, cx| {
-                                settings_editor.update(cx, |e, cx| {
-                                    e.show_settings = !e.show_settings;
-                                    cx.notify();
-                                });
-                            }),
+                        div()
+                            .id("settings-tooltip")
+                            .tooltip(tooltip("Settings"))
+                            .child(
+                                IconButton::new("shell-settings", IconName::Settings, "Settings")
+                                    .on_click(move |_, _, cx| {
+                                        settings_editor.update(cx, |e, cx| {
+                                            e.show_settings = !e.show_settings;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                     )
                     .child(
-                        Button::new("shell-export", "Export…")
-                            .size(ButtonSize::XSmall)
+                        Button::new("shell-export", "Export")
+                            .size(ButtonSize::Small)
                             .on_click(move |_, _, cx| {
                                 dialogs::open_export_modal(export_editor.clone(), cx);
                             }),
@@ -829,9 +1164,7 @@ impl Render for Shell {
                                     }),
                             )
                             .child(
-                                Button::new("banner-dismiss", "✕")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Ghost)
+                                IconButton::new("banner-dismiss", IconName::Close, "Dismiss")
                                     .on_click(move |_, _, cx| {
                                         banner_dismiss.update(cx, |e, cx| {
                                             e.ffmpeg_banner_dismissed = true;
@@ -845,7 +1178,8 @@ impl Render for Shell {
             .child(
                 div()
                     .flex()
-                    .h_2_3()
+                    .flex_1()
+                    .min_h_0()
                     .border_b_1()
                     .border_color(colors.border)
                     .child(
@@ -861,220 +1195,115 @@ impl Render for Shell {
                         ("pane-divider", 0),
                     ))
                     .child(self.preview.clone())
-                    .child(pane_divider(
-                        self.editor.clone(),
-                        crate::editor::PaneKind::Inspector,
-                        ("pane-divider", 1),
-                    ))
+                    .when(inspector_open, |this| {
+                        this.child(pane_divider(
+                            self.editor.clone(),
+                            crate::editor::PaneKind::Inspector,
+                            ("pane-divider", 1),
+                        ))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(editor.settings.inspector_w))
+                                .flex()
+                                .child(self.inspector.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
                     .child(
                         div()
-                            .flex_none()
-                            .w(px(editor.settings.inspector_w))
                             .flex()
-                            .child(self.inspector.clone()),
-                    ),
+                            .items_center()
+                            .gap_2()
+                            .h(px(32.0))
+                            .px_2()
+                            .bg(colors.panel)
+                            .child(
+                                div()
+                                    .id("timeline-toggle-tooltip")
+                                    .tooltip(tooltip(if timeline_collapsed {
+                                        "Expand Timeline"
+                                    } else {
+                                        "Collapse Timeline"
+                                    }))
+                                    .child(
+                                        IconButton::new(
+                                            "timeline-toggle",
+                                            if timeline_collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            },
+                                            "Toggle Timeline",
+                                        )
+                                        .size(12.0)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(crate::ToggleTimelineDock),
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(Label::new("Timeline").muted())
+                            .child(div().flex_1())
+                            .child(
+                                Label::new(if timeline_collapsed {
+                                    "Hidden".to_string()
+                                } else {
+                                    format!("{:.0} px", editor.settings.timeline_h)
+                                })
+                                .muted(),
+                            ),
+                    )
+                    .when(!timeline_collapsed, |this| {
+                        this.child(self.timeline.clone())
+                    }),
             )
-            .child(self.timeline.clone())
             .child(
                 div()
                     .flex_none()
-                    .px_3()
-                    .py_1()
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
                     .border_t_1()
                     .border_color(colors.border)
-                    .bg(colors.muted)
+                    .bg(colors.panel)
                     .text_color(colors.muted_foreground)
-                    .text_xs()
-                    .child(status),
+                    .text_size(px(11.0))
+                    .child(div().flex_1().min_w_0().truncate().child(status))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(duration)
+                            .child("·")
+                            .child(format!(
+                                "{}×{} · {}",
+                                editor.project.width, editor.project.height, fps
+                            ))
+                            .child("·")
+                            .child(autosave),
+                    ),
             )
             .when(true, |this| match &editor.context_menu {
-                Some(menu) => {
-                    let mut panel = div()
-                        .absolute()
-                        .bottom(px(44.0))
-                        .right(px(12.0))
-                        .w(px(220.0))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.card)
-                        .text_color(colors.card_foreground);
-                    let ced = self.editor.clone();
-                    match menu {
-                        crate::editor::ContextMenu::Clip { track, clip } => {
-                            let track = track.clone();
-                            let clip = clip.clone();
-                            panel = panel
-                                .child(ctx_button(
-                                    ("ctx-menu", 0),
-                                    "Delete".to_string(),
-                                    ced.clone(),
-                                    {
-                                        let track = track.clone();
-                                        let clip = clip.clone();
-                                        move |e| e.remove_clip(&track, &clip)
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 1),
-                                    "Ripple Delete".to_string(),
-                                    ced.clone(),
-                                    {
-                                        let track = track.clone();
-                                        let clip = clip.clone();
-                                        move |e| e.ripple_delete_clip(&track, &clip)
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 2),
-                                    "Duplicate".to_string(),
-                                    ced.clone(),
-                                    {
-                                        let track = track.clone();
-                                        let clip = clip.clone();
-                                        move |e| {
-                                            e.timeline.select(&clip);
-                                            let _ = track;
-                                            e.duplicate_selected().map(|_| ())
-                                        }
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 3),
-                                    "Link Selection".to_string(),
-                                    ced.clone(),
-                                    move |e| e.link_selected_clips(),
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 4),
-                                    "Unlink Selection".to_string(),
-                                    ced.clone(),
-                                    move |e| e.unlink_selected_clips(),
-                                ));
-                        }
-                        crate::editor::ContextMenu::Track { track } => {
-                            let track = track.clone();
-                            let t1 = track.clone();
-                            let t2 = track.clone();
-                            let t3 = track.clone();
-                            let t4 = track.clone();
-                            let t5 = track.clone();
-                            let t6 = track.clone();
-                            let t7 = track.clone();
-                            panel = panel
-                                .child(ctx_button(
-                                    ("ctx-menu", 0),
-                                    "Lock / Unlock".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        let locked = e
-                                            .project
-                                            .tracks
-                                            .find_track(&t1)
-                                            .is_some_and(|t| t.locked);
-                                        e.set_track_flags(&t1, None, Some(!locked), None, None)
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 1),
-                                    "Mute / Unmute".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        let muted = e
-                                            .project
-                                            .tracks
-                                            .find_track(&t2)
-                                            .is_some_and(|t| t.muted);
-                                        e.set_track_flags(&t2, Some(!muted), None, None, None)
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 2),
-                                    "Solo".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        let solo = e
-                                            .project
-                                            .tracks
-                                            .find_track(&t3)
-                                            .is_some_and(|t| t.solo);
-                                        e.set_track_flags(&t3, None, None, None, Some(!solo))
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 3),
-                                    "Hide / Show".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        let visible = e
-                                            .project
-                                            .tracks
-                                            .find_track(&t4)
-                                            .is_some_and(|t| t.visible);
-                                        e.set_track_flags(&t4, None, None, Some(!visible), None)
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 4),
-                                    "Move Up".to_string(),
-                                    ced.clone(),
-                                    move |e| e.move_track_by(&t5, -1),
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 5),
-                                    "Move Down".to_string(),
-                                    ced.clone(),
-                                    move |e| e.move_track_by(&t6, 1),
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 6),
-                                    "Remove Track".to_string(),
-                                    ced.clone(),
-                                    move |e| e.remove_track(&t7),
-                                ));
-                        }
-                        crate::editor::ContextMenu::Preview => {
-                            panel = panel
-                                .child(ctx_button(
-                                    ("ctx-menu", 0),
-                                    "Toggle Safe Area".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        e.settings.safe_area = !e.settings.safe_area;
-                                        Ok(())
-                                    },
-                                ))
-                                .child(ctx_button(
-                                    ("ctx-menu", 1),
-                                    "Toggle Scopes".to_string(),
-                                    ced.clone(),
-                                    move |e| {
-                                        e.settings.scopes_enabled = !e.settings.scopes_enabled;
-                                        Ok(())
-                                    },
-                                ));
-                        }
-                    }
-                    panel = panel.child(ctx_button(
-                        ("ctx-menu", 9),
-                        "Close".to_string(),
-                        ced.clone(),
-                        move |e| {
-                            e.context_menu = None;
-                            Ok(())
-                        },
-                    ));
-                    this.child(panel)
-                }
+                Some(menu) => this.child(context_menu_panel(self.editor.clone(), menu)),
                 None => this,
             })
             .when(editor.show_palette, |this| {
                 let commands = palette_commands(editor);
-                let query = editor.palette_query(_cx);
+                let query = editor.palette_query(cx);
                 let labels: Vec<&str> = commands
                     .iter()
                     .map(|(label, _, _)| label.as_str())
@@ -1090,7 +1319,7 @@ impl Render for Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(dim)
+                        .bg(colors.overlay_scrim)
                         .child(
                             div()
                                 .flex()
@@ -1098,11 +1327,11 @@ impl Render for Shell {
                                 .gap_2()
                                 .w(px(560.0))
                                 .p_4()
-                                .rounded(px(8.0))
+                                .rounded(radii.md)
                                 .border_1()
                                 .border_color(colors.border)
-                                .bg(colors.card)
-                                .text_color(colors.card_foreground)
+                                .bg(colors.popover)
+                                .text_color(colors.popover_foreground)
                                 .child(
                                     Label::new(editor.t(vicut_text::StrKey::SearchCommands))
                                         .muted(),
@@ -1196,7 +1425,7 @@ impl Render for Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(dim)
+                        .bg(colors.overlay_scrim)
                         .child(
                             div()
                                 .flex()
@@ -1204,11 +1433,11 @@ impl Render for Shell {
                                 .gap_3()
                                 .w(px(560.0))
                                 .p_4()
-                                .rounded(px(8.0))
+                                .rounded(radii.md)
                                 .border_1()
                                 .border_color(colors.border)
-                                .bg(colors.card)
-                                .text_color(colors.card_foreground)
+                                .bg(colors.popover)
+                                .text_color(colors.popover_foreground)
                                 .child(
                                     div()
                                         .flex()
@@ -1218,51 +1447,50 @@ impl Render for Shell {
                                         .child(Label::new("Settings"))
                                         .child(div().flex_1())
                                         .child(
-                                            Button::new("settings-close", "✕")
-                                                .size(ButtonSize::XSmall)
-                                                .variant(ButtonVariant::Ghost)
-                                                .on_click(move |_, _, cx| {
+                                            IconButton::new(
+                                                "settings-close",
+                                                IconName::Close,
+                                                "Close Settings",
+                                            )
+                                            .on_click(
+                                                move |_, _, cx| {
                                                     close_editor.update(cx, |e, cx| {
                                                         e.show_settings = false;
                                                         cx.notify();
                                                     });
-                                                }),
+                                                },
+                                            ),
                                         ),
                                 )
                                 .child(
-                                    div().flex().flex_none().items_center().gap_1().children(
+                                    TabStrip::new(
+                                        "settings-tabs",
                                         [
                                             "General",
                                             "Performance",
                                             "Engine",
                                             "Appearance",
                                             "Interface",
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(
-                                            |(tab, label)| {
-                                                let tab_editor = self.editor.clone();
-                                                let active = editor.settings_tab == tab;
-                                                Button::new(("settings-tab", tab), label)
-                                                    .size(ButtonSize::XSmall)
-                                                    .variant(if active {
-                                                        ButtonVariant::Default
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    })
-                                                    .on_click(move |_, _, cx| {
-                                                        tab_editor.update(cx, |e, cx| {
-                                                            e.settings_tab = tab;
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .into_any_element()
-                                            },
-                                        ),
-                                    ),
+                                        ],
+                                        editor.settings_tab,
+                                    )
+                                    .on_select({
+                                        let tab_editor = self.editor.clone();
+                                        move |tab, _, cx| {
+                                            tab_editor.update(cx, |e, cx| {
+                                                e.settings_tab = tab;
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
                                 )
-                                .child(settings_body),
+                                .child(
+                                    div()
+                                        .id("settings-body-scroll")
+                                        .max_h(px(360.0))
+                                        .overflow_y_scroll()
+                                        .child(settings_body),
+                                ),
                         ),
                 )
             })
@@ -1516,7 +1744,7 @@ impl Render for Shell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(dim)
+                        .bg(colors.overlay_scrim)
                         .child(
                             div()
                                 .flex()
@@ -1524,11 +1752,11 @@ impl Render for Shell {
                                 .gap_3()
                                 .w(px(520.0))
                                 .p_4()
-                                .rounded(px(8.0))
+                                .rounded(radii.md)
                                 .border_1()
                                 .border_color(colors.border)
-                                .bg(colors.card)
-                                .text_color(colors.card_foreground)
+                                .bg(colors.popover)
+                                .text_color(colors.popover_foreground)
                                 .child(
                                     div()
                                         .flex()
@@ -1550,6 +1778,22 @@ impl Render for Shell {
                                         ),
                                 )
                                 .child(body),
+                        ),
+                )
+            })
+            .when(!self.toasts.is_empty() && settings.show_toasts, |this| {
+                this.child(
+                    // Anchor the stack above the 24px status bar.
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(24.0))
+                        .child(
+                            ToastStack::new()
+                                .toasts(self.toasts.clone())
+                                .on_dismiss(dismiss_toast),
                         ),
                 )
             })

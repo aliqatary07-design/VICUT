@@ -63,6 +63,59 @@ pub enum TimelineTool {
     Slide,
 }
 
+impl TimelineTool {
+    /// Every tool in toolbar order (index = Segmented segment).
+    pub const ALL: [Self; 6] = [
+        Self::Select,
+        Self::Razor,
+        Self::Ripple,
+        Self::Roll,
+        Self::Slip,
+        Self::Slide,
+    ];
+
+    /// Short toolbar label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Razor => "Razor",
+            Self::Ripple => "Ripple",
+            Self::Roll => "Roll",
+            Self::Slip => "Slip",
+            Self::Slide => "Slide",
+        }
+    }
+
+    /// One-line status hint shown when the tool is picked.
+    #[must_use]
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Select => None,
+            Self::Razor => Some("Razor: click a clip to split it."),
+            Self::Ripple => Some("Ripple: drag an edge to trim and shift downstream."),
+            Self::Roll => Some("Roll: drag a shared edge to move the boundary."),
+            Self::Slip => Some("Slip: drag a clip body to shift its source window."),
+            Self::Slide => Some("Slide: drag a clip body; neighbours absorb the gap."),
+        }
+    }
+
+    /// Toolbar index of this tool.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|tool| *tool == self)
+            .unwrap_or_default()
+    }
+
+    /// Tool at a toolbar index (the inverse of [`Self::index`]).
+    #[must_use]
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+}
+
 /// Cursor-centered zoom math: returns `(new_px_per_second,
 /// anchor_content_px)` so the tick under the cursor stays under the
 /// cursor after the zoom (the panel converts the px back to a scroll
@@ -251,6 +304,18 @@ pub fn format_ruler_label(ticks: i64) -> String {
     format!("{:02}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
+/// Compact clip-duration label: under ten seconds keeps one decimal,
+/// longer spans read `MM:SS` like the ruler.
+#[must_use]
+pub fn format_duration_label(ticks: i64) -> String {
+    let seconds = ticks.max(0) as f64 / TICKS_PER_SECOND as f64;
+    if seconds < 10.0 {
+        format!("{seconds:.1}s")
+    } else {
+        format_ruler_label(ticks)
+    }
+}
+
 /// Ruler marks every `step_seconds` up to `duration_ticks`.
 #[must_use]
 pub fn ruler_marks(duration_ticks: i64, step_seconds: f64) -> Vec<i64> {
@@ -368,6 +433,31 @@ mod tests {
         assert_eq!(format_ruler_label(61 * 120_000 + 120_000), "01:02");
         assert_eq!(format_ruler_label(3_661 * 120_000), "61:01");
         assert_eq!(format_ruler_label(-1), "00:00");
+    }
+
+    #[test]
+    fn duration_labels_stay_compact() {
+        assert_eq!(format_duration_label(0), "0.0s");
+        assert_eq!(format_duration_label(60_000), "0.5s");
+        assert_eq!(format_duration_label(600_000), "5.0s");
+        // Ten seconds and up switch to the ruler format.
+        assert_eq!(format_duration_label(1_200_000), "00:10");
+        assert_eq!(format_duration_label(61 * 120_000), "01:01");
+        assert_eq!(format_duration_label(-5), "0.0s");
+    }
+
+    #[test]
+    fn tools_round_trip_through_toolbar_order() {
+        for (index, tool) in TimelineTool::ALL.iter().enumerate() {
+            assert_eq!(tool.index(), index);
+            assert_eq!(TimelineTool::from_index(index), Some(*tool));
+            assert!(!tool.label().is_empty());
+        }
+        assert_eq!(TimelineTool::from_index(TimelineTool::ALL.len()), None);
+        assert_eq!(
+            TimelineTool::ALL[TimelineTool::Razor.index()],
+            TimelineTool::Razor
+        );
     }
 
     #[test]

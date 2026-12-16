@@ -25,6 +25,9 @@ pub(crate) struct DragState {
     pub(crate) orig_end: i64,
     pub(crate) preview_start: i64,
     pub(crate) preview_end: i64,
+    /// Tick the preview snapped to on this move, drawn as the snap
+    /// indicator line; `None` when snapping is off or nothing is close.
+    pub(crate) snap_line: Option<i64>,
 }
 
 impl DragState {
@@ -78,18 +81,24 @@ impl TimelinePanel {
 
         match drag.kind {
             DragKind::Move => {
-                let new_start = snap((drag.orig_start + delta_ticks).max(0));
+                let raw_start = (drag.orig_start + delta_ticks).max(0);
+                let new_start = snap(raw_start);
+                drag.snap_line = (new_start != raw_start).then_some(new_start);
                 let shift = new_start - drag.orig_start;
                 drag.preview_start = new_start;
                 drag.preview_end = drag.orig_end + shift;
             }
             DragKind::TrimStart => {
-                let target = (drag.orig_start + delta_ticks).clamp(0, drag.orig_end - 1);
-                drag.preview_start = snap(target).clamp(0, drag.orig_end - 1);
+                let raw = (drag.orig_start + delta_ticks).clamp(0, drag.orig_end - 1);
+                let target = snap(raw).clamp(0, drag.orig_end - 1);
+                drag.snap_line = (target != raw).then_some(target);
+                drag.preview_start = target;
             }
             DragKind::TrimEnd => {
-                let target = (drag.orig_end + delta_ticks).max(drag.orig_start + 1);
-                drag.preview_end = snap(target).max(drag.orig_start + 1);
+                let raw = (drag.orig_end + delta_ticks).max(drag.orig_start + 1);
+                let target = snap(raw).max(drag.orig_start + 1);
+                drag.snap_line = (target != raw).then_some(target);
+                drag.preview_end = target;
             }
         }
         cx.notify();

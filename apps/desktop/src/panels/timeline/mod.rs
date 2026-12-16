@@ -20,14 +20,32 @@ mod toolbar;
 use gpui::{Context, Entity, ScrollHandle, Subscription, Window, prelude::*};
 
 use crate::editor::EditorState;
+use crate::settings::AppSettings;
 
 use drag::DragState;
 
-const HEADER_W: f32 = 96.0;
-const RULER_H: f32 = 20.0;
-const LANE_H: f32 = 48.0;
+/// Fixed track-header column width (type icon, tag, name, flag buttons).
+const HEADER_W: f32 = 132.0;
+/// Ruler strip height: timecode ticks plus the playhead grab handle.
+const RULER_H: f32 = 24.0;
+/// Clip trim-handle hit width.
 const TRIM_HANDLE_W: f32 = 8.0;
 const TICKS: f64 = 120_000.0;
+/// Supported track-row height range (Settings holds the persisted value).
+const TRACK_HEIGHT_MIN: f32 = 32.0;
+const TRACK_HEIGHT_MAX: f32 = 96.0;
+const TRACK_HEIGHT_DEFAULT: f32 = 48.0;
+
+/// Track row height from Settings, clamped at the use site because the
+/// persisted value is an arbitrary `f32` (non-finite reads as the default).
+pub(crate) fn track_height(settings: &AppSettings) -> f32 {
+    let value = settings.timeline_track_height;
+    if value.is_finite() {
+        value.clamp(TRACK_HEIGHT_MIN, TRACK_HEIGHT_MAX)
+    } else {
+        TRACK_HEIGHT_DEFAULT
+    }
+}
 
 pub(crate) struct TimelinePanel {
     editor: Entity<EditorState>,
@@ -39,6 +57,9 @@ pub(crate) struct TimelinePanel {
     /// Rubber-band selection corners in window coords (Shift+drag).
     rubber_start: Option<(f32, f32)>,
     rubber_end: Option<(f32, f32)>,
+    /// Auto-follow paused by a manual scroll during playback; cleared when
+    /// the transport stops (Settings → follow_playhead).
+    follow_suspended: bool,
 }
 
 impl TimelinePanel {
@@ -52,6 +73,7 @@ impl TimelinePanel {
             scroll_handle: ScrollHandle::new(),
             rubber_start: None,
             rubber_end: None,
+            follow_suspended: false,
         }
     }
 }

@@ -1,14 +1,25 @@
-//! Shared inspector helpers: selected-clip snapshot type, stepper button,
-//! grade field setter, and small formatters.
+//! Shared inspector helpers: selected-clip snapshot, controlled section
+//! host, compact rows, stepper/icon actions, slider wiring, and small
+//! formatters.
 
-use gpui::{Entity, SharedString};
+use std::collections::HashSet;
 
-use crate::components::{Button, ButtonSize};
-use crate::editor::EditorState;
+use gpui::{
+    App, ClickEvent, Div, Entity, IntoElement, SharedString, WeakEntity, Window, div, prelude::*,
+    px,
+};
+
+use crate::components::{Button, ButtonSize, IconButton, IconName, Label, Section, Slider};
+use crate::editor::{EditorState, ScrubTarget, TextSubmitTarget};
+use crate::theme::Theme;
+
+use super::Inspector;
 
 /// Snapshot of the selected clip driving the inspector controls.
 pub(crate) struct SelectedClip {
     pub(crate) track_id: String,
+    /// Kind of the track hosting the clip (drives the selection header).
+    pub(crate) track_kind: vicut_core::TrackKind,
     pub(crate) clip_id: String,
     pub(crate) name: String,
     pub(crate) speed: f32,
@@ -36,6 +47,91 @@ pub(crate) struct SelectedClip {
     pub(crate) chroma_key: Option<String>,
     /// Inline 3D LUT from the clip's Lut effect, when present.
     pub(crate) lut: Option<vicut_core::LutData>,
+}
+
+/// Per-render context shared by the inspector tab builders: the editor
+/// handle, a copy of the active theme, and the owning Inspector entity for
+/// controlled section expansion.
+pub(crate) struct SectionHost {
+    pub(crate) editor: Entity<EditorState>,
+    pub(crate) theme: Theme,
+    weak: WeakEntity<Inspector>,
+    expanded: HashSet<&'static str>,
+}
+
+impl SectionHost {
+    pub(crate) fn new(
+        editor: Entity<EditorState>,
+        theme: Theme,
+        weak: WeakEntity<Inspector>,
+        expanded: HashSet<&'static str>,
+    ) -> Self {
+        Self {
+            editor,
+            theme,
+            weak,
+            expanded,
+        }
+    }
+
+    /// Controlled collapsible section: the expanded state lives on the
+    /// Inspector entity and is updated through a weak handle, so the toggle
+    /// closure never keeps the panel alive by itself.
+    pub(crate) fn section(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        child: impl IntoElement,
+    ) -> Section {
+        let weak = self.weak.clone();
+        Section::new(id, title)
+            .expanded(self.expanded.contains(id))
+            .on_toggle(move |_: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |inspector, cx| {
+                    inspector.toggle_section(id);
+                    cx.notify();
+                });
+            })
+            .child(child)
+    }
+}
+
+/// Compact inspector row: a hoverable card on the small radius scale.
+pub(crate) fn insp_row(theme: &Theme) -> Div {
+    let colors = theme.colors;
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(28.0))
+        .px_2()
+        .py_1()
+        .rounded(theme.radii.sm)
+        .hover(move |style| style.bg(colors.panel_elevated))
+}
+
+/// Fixed-width row label so control columns line up across rows.
+pub(crate) fn field_label(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .w(px(72.0))
+        .child(Label::new(text).muted())
+}
+
+/// Inline exact-value editor shown while a scrub field is being typed into.
+pub(crate) fn scrub_input_row(state: &EditorState) -> Option<Div> {
+    if matches!(state.text_target(), TextSubmitTarget::Scrub(_)) && state.text_input_focused {
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Label::new("Value").muted())
+                .child(div().w(px(140.0)).child(state.scrub_input())),
+        )
+    } else {
+        None
+    }
 }
 
 /// Fade stepper increment: 0.25s in ticks.
@@ -91,6 +187,24 @@ pub(crate) fn easing_short(easing: vicut_core::Easing) -> &'static str {
     }
 }
 
+/// Icon for a track kind (selection header and lane rows).
+pub(crate) fn kind_icon(kind: vicut_core::TrackKind) -> IconName {
+    match kind {
+        vicut_core::TrackKind::Audio => IconName::Audio,
+        vicut_core::TrackKind::Overlay => IconName::Grid,
+        vicut_core::TrackKind::Main => IconName::Media,
+    }
+}
+
+/// Short human label for a track kind.
+pub(crate) fn kind_label(kind: vicut_core::TrackKind) -> &'static str {
+    match kind {
+        vicut_core::TrackKind::Audio => "Audio",
+        vicut_core::TrackKind::Overlay => "Overlay",
+        vicut_core::TrackKind::Main => "Video",
+    }
+}
+
 /// One inspector stepper button: runs `apply` on the editor and surfaces any
 /// refusal (locked track, core validation) in the status line.
 pub(crate) fn insp_button(
@@ -111,4 +225,62 @@ pub(crate) fn insp_button(
                 cx.notify();
             });
         })
+}
+
+/// Icon counterpart of [`insp_button`]: a compact action that surfaces
+/// editor refusals in the status line.
+pub(crate) fn insp_icon(
+    id: String,
+    icon: IconName,
+    label: &'static str,
+    active: bool,
+    editor: Entity<EditorState>,
+    apply: impl Fn(&mut EditorState) -> Result<(), String> + 'static,
+) -> IconButton {
+    IconButton::new(SharedString::from(id), icon, label)
+        .active(active)
+        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            editor.update(cx, |editor, cx| {
+                if let Err(message) = apply(editor) {
+                    editor.status = message;
+                }
+                cx.notify();
+            });
+        })
+}
+
+/// Slider change handler routed through the same journaled scrub apply as
+/// the numeric fields (`apply_scrub_final`), so a slider never invents state.
+pub(crate) fn scrub_on_change(
+    editor: Entity<EditorState>,
+    target: ScrubTarget,
+) -> impl Fn(f64, &mut Window, &mut App) + 'static {
+    move |value: f64, _: &mut Window, cx: &mut App| {
+        editor.update(cx, |editor, cx| {
+            if let Err(message) = editor.apply_scrub_final(&target, value) {
+                editor.status = message;
+            }
+            cx.notify();
+        });
+    }
+}
+
+/// Configured value slider bound to one [`ScrubTarget`].
+pub(crate) fn scrub_slider(
+    id: &'static str,
+    editor: Entity<EditorState>,
+    target: ScrubTarget,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+    format: impl Fn(f64) -> SharedString + 'static,
+) -> Slider {
+    Slider::new(id)
+        .min(min)
+        .max(max)
+        .step(step)
+        .value(value)
+        .format_value(format)
+        .on_change(scrub_on_change(editor, target))
 }

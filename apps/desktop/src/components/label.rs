@@ -6,7 +6,6 @@ use crate::theme::ActiveTheme;
 pub(crate) struct Label {
     text: SharedString,
     muted: bool,
-    disabled: bool,
 }
 
 impl Label {
@@ -14,18 +13,11 @@ impl Label {
         Self {
             text: text.into(),
             muted: false,
-            disabled: false,
         }
     }
 
     pub(crate) fn muted(mut self) -> Self {
         self.muted = true;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
         self
     }
 }
@@ -42,7 +34,6 @@ impl RenderOnce for Label {
             } else {
                 colors.foreground
             })
-            .when(self.disabled, |this| this.opacity(0.5))
             .child(self.text)
     }
 }

@@ -91,6 +91,24 @@ pub struct AppSettings {
     pub inspector_w: f32,
     #[serde(default = "default_timeline_h")]
     pub timeline_h: f32,
+    /// Left asset rail expanded (CapCut-style icon rail + panel).
+    #[serde(default = "default_true")]
+    pub left_rail_open: bool,
+    /// Contextual right inspector visible.
+    #[serde(default = "default_true")]
+    pub inspector_open: bool,
+    /// Browser media view: "grid" or "list".
+    #[serde(default = "default_browser_view")]
+    pub browser_view: String,
+    /// Timeline track height in px; consumers clamp to 32..=96.
+    #[serde(default = "default_track_height")]
+    pub timeline_track_height: f32,
+    /// Keep the timeline scrolled to the playhead during playback.
+    #[serde(default = "default_true")]
+    pub follow_playhead: bool,
+    /// Show transient toast notifications.
+    #[serde(default = "default_true")]
+    pub show_toasts: bool,
 }
 
 fn default_fps() -> u32 {
@@ -144,6 +162,12 @@ fn default_inspector_w() -> f32 {
 fn default_timeline_h() -> f32 {
     230.0
 }
+fn default_browser_view() -> String {
+    "grid".to_string()
+}
+fn default_track_height() -> f32 {
+    48.0
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -170,6 +194,12 @@ impl Default for AppSettings {
             browser_w: default_browser_w(),
             inspector_w: default_inspector_w(),
             timeline_h: default_timeline_h(),
+            left_rail_open: default_true(),
+            inspector_open: default_true(),
+            browser_view: default_browser_view(),
+            timeline_track_height: default_track_height(),
+            follow_playhead: default_true(),
+            show_toasts: default_true(),
         }
     }
 }
@@ -344,6 +374,12 @@ mod tests {
         assert_eq!(settings.browser_w, 280.0);
         assert_eq!(settings.inspector_w, 320.0);
         assert_eq!(settings.timeline_h, 230.0);
+        assert!(settings.left_rail_open);
+        assert!(settings.inspector_open);
+        assert_eq!(settings.browser_view, "grid");
+        assert_eq!(settings.timeline_track_height, 48.0);
+        assert!(settings.follow_playhead);
+        assert!(settings.show_toasts);
         assert_eq!(AppSettings::clamp_browser_w(10.0), 180.0);
         assert_eq!(AppSettings::clamp_timeline_h(9999.0), 480.0);
     }
@@ -362,8 +398,27 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.theme = "ice-light".to_string();
         settings.cache_mb = 512;
+        settings.left_rail_open = false;
+        settings.browser_view = "list".to_string();
+        settings.timeline_track_height = 72.0;
+        settings.show_toasts = false;
         let text = serde_json::to_string(&settings).expect("serialize");
         let parsed: AppSettings = serde_json::from_str(&text).expect("parse");
         assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn old_settings_json_loads_with_new_field_defaults() {
+        let json = r#"{"default_fps":24,"theme":"ice-light","timeline_h":310.0}"#;
+        let parsed: AppSettings = serde_json::from_str(json).expect("parse old settings");
+        assert_eq!(parsed.default_fps, 24);
+        assert_eq!(parsed.theme, "ice-light");
+        assert_eq!(parsed.timeline_h, 310.0);
+        assert!(parsed.left_rail_open);
+        assert!(parsed.inspector_open);
+        assert_eq!(parsed.browser_view, "grid");
+        assert_eq!(parsed.timeline_track_height, 48.0);
+        assert!(parsed.follow_playhead);
+        assert!(parsed.show_toasts);
     }
 }

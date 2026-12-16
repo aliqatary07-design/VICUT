@@ -5,7 +5,6 @@ use gpui::{
 
 use crate::theme::ActiveTheme;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum BadgeVariant {
     #[default]
@@ -37,16 +36,17 @@ impl Badge {
 
 impl RenderOnce for Badge {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let colors = window.theme().colors;
+        let theme = window.theme();
+        let colors = theme.colors;
         let transparent = transparent_black();
         let (background, foreground, border) = match self.variant {
             BadgeVariant::Default => (colors.primary, colors.primary_foreground, transparent),
-            BadgeVariant::Secondary => (colors.secondary, colors.secondary_foreground, transparent),
+            BadgeVariant::Secondary => (colors.panel_elevated, colors.foreground, colors.border),
             BadgeVariant::Outline => (transparent, colors.foreground, colors.border),
             BadgeVariant::Destructive => (
-                colors.destructive.opacity(0.1),
+                colors.destructive.opacity(0.12),
                 colors.destructive,
-                transparent,
+                colors.destructive.opacity(0.35),
             ),
         };
 
@@ -56,7 +56,7 @@ impl RenderOnce for Badge {
             .items_center()
             .h(px(20.0))
             .px(px(6.0))
-            .rounded_full()
+            .rounded(theme.radii.xs)
             .border_1()
             .border_color(border)
             .bg(background)
