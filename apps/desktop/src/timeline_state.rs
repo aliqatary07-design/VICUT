@@ -9,7 +9,14 @@
 //! - Pixel math (`ticks_to_px`/`px_to_ticks`), ruler steps, and edit-point
 //!   navigation match the web helpers 1:1.
 
-use vicut_core::{Clip, FrameRate, MediaTime, Project, Track, TrackKind};
+use gpui::SharedString;
+use vicut_core::{
+    Clip, ColorGrade, FrameRate, MediaTime, Project, Track, TrackKind, TransitionType,
+};
+use vicut_text::{Locale, StrKey, translate};
+
+use crate::editor::TextPresetKind;
+use crate::media::MediaKind;
 
 /// Ticks per second — must match `vicut_core::time::TICKS_PER_SECOND`.
 pub const TICKS_PER_SECOND: i64 = 120_000;
@@ -45,6 +52,62 @@ pub fn px_to_ticks(px: f64, px_per_second: f64) -> i64 {
         .max(0.0) as i64
 }
 
+/// Payload for a library card dragged onto the timeline.
+///
+/// The browser builds it; the timeline reads it from `on_drop` and from the
+/// lane column's `can_drop` predicate (hover preview). Variants carry only
+/// what the drop needs: the stable asset id (the filtered browser list has
+/// no stable index), the media kind for lane compatibility, and the label
+/// shown on the floating drag preview.
+pub(crate) enum AssetDrag {
+    /// A bin asset (video, still or audio).
+    Asset {
+        asset_id: SharedString,
+        kind: MediaKind,
+        label: SharedString,
+    },
+    /// A text preset card.
+    TextPreset {
+        kind: TextPresetKind,
+        label: SharedString,
+    },
+    /// A transition preset card.
+    Transition {
+        kind: TransitionType,
+        label: SharedString,
+    },
+    /// An effect (color grade) preset card.
+    Effect {
+        grade: ColorGrade,
+        label: SharedString,
+    },
+}
+
+impl AssetDrag {
+    /// Name shown on the floating drag preview.
+    pub(crate) fn label(&self) -> &SharedString {
+        match self {
+            Self::Asset { label, .. }
+            | Self::TextPreset { label, .. }
+            | Self::Transition { label, .. }
+            | Self::Effect { label, .. } => label,
+        }
+    }
+}
+
+/// Where a library drag would land if dropped right now (hover feedback):
+/// written by the lane column's `can_drop` predicate during prepaint and
+/// painted on the following frame.
+#[derive(Clone, Copy)]
+pub(crate) struct AssetDropPreview {
+    /// Lane index in paint order (main, overlays, audio).
+    pub(crate) lane: usize,
+    /// Snapped tick the dropped item would start at.
+    pub(crate) tick: i64,
+    /// Whether the payload kind fits the lane's kind.
+    pub(crate) compatible: bool,
+}
+
 /// Active timeline pointer tool (toolbar toggle, not journaled).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TimelineTool {
@@ -76,27 +139,27 @@ impl TimelineTool {
 
     /// Short toolbar label.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Select => "Select",
-            Self::Razor => "Razor",
-            Self::Ripple => "Ripple",
-            Self::Roll => "Roll",
-            Self::Slip => "Slip",
-            Self::Slide => "Slide",
+            Self::Select => translate(StrKey::ToolSelect, locale),
+            Self::Razor => translate(StrKey::ToolRazor, locale),
+            Self::Ripple => translate(StrKey::ToolRipple, locale),
+            Self::Roll => translate(StrKey::ToolRoll, locale),
+            Self::Slip => translate(StrKey::ToolSlip, locale),
+            Self::Slide => translate(StrKey::ToolSlide, locale),
         }
     }
 
     /// One-line status hint shown when the tool is picked.
     #[must_use]
-    pub fn hint(self) -> Option<&'static str> {
+    pub fn hint(self, locale: Locale) -> Option<&'static str> {
         match self {
             Self::Select => None,
-            Self::Razor => Some("Razor: click a clip to split it."),
-            Self::Ripple => Some("Ripple: drag an edge to trim and shift downstream."),
-            Self::Roll => Some("Roll: drag a shared edge to move the boundary."),
-            Self::Slip => Some("Slip: drag a clip body to shift its source window."),
-            Self::Slide => Some("Slide: drag a clip body; neighbours absorb the gap."),
+            Self::Razor => Some(translate(StrKey::ToolRazorHint, locale)),
+            Self::Ripple => Some(translate(StrKey::ToolRippleHint, locale)),
+            Self::Roll => Some(translate(StrKey::ToolRollHint, locale)),
+            Self::Slip => Some(translate(StrKey::ToolSlipHint, locale)),
+            Self::Slide => Some(translate(StrKey::ToolSlideHint, locale)),
         }
     }
 
@@ -451,7 +514,7 @@ mod tests {
         for (index, tool) in TimelineTool::ALL.iter().enumerate() {
             assert_eq!(tool.index(), index);
             assert_eq!(TimelineTool::from_index(index), Some(*tool));
-            assert!(!tool.label().is_empty());
+            assert!(!tool.label(Locale::En).is_empty());
         }
         assert_eq!(TimelineTool::from_index(TimelineTool::ALL.len()), None);
         assert_eq!(

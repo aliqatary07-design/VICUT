@@ -12,6 +12,7 @@ use crate::theme::SemanticColors;
 use crate::timeline_state::{
     DEFAULT_PX_PER_SECOND, MAX_PX_PER_SECOND, MIN_PX_PER_SECOND, TimelineTool,
 };
+use vicut_text::{StrKey, translate};
 
 use super::{TICKS, TimelinePanel};
 
@@ -58,11 +59,12 @@ pub(crate) fn toolbar_row(
     colors: SemanticColors,
 ) -> Div {
     let snap = state.timeline.snap;
+    let locale = state.settings.locale();
 
     let tools_editor = panel.editor.clone();
     let tools = Segmented::new(
         "timeline-tools",
-        TimelineTool::ALL.iter().map(|tool| tool.label()),
+        TimelineTool::ALL.iter().map(|tool| tool.label(locale)),
         state.timeline.tool.index(),
     )
     .on_select(move |index, _, cx| {
@@ -71,7 +73,7 @@ pub(crate) fn toolbar_row(
         };
         tools_editor.update(cx, |e, cx| {
             e.timeline.tool = tool;
-            if let Some(hint) = tool.hint() {
+            if let Some(hint) = tool.hint(locale) {
                 e.status = hint.to_string();
             }
             cx.notify();
@@ -82,17 +84,25 @@ pub(crate) fn toolbar_row(
     let snap_button = div()
         .id("timeline-snap-wrap")
         .flex_none()
-        .tooltip(tooltip(if snap { "Snapping on" } else { "Snapping off" }))
+        .tooltip(tooltip(format!(
+            "{}: {}",
+            translate(StrKey::Snapping, locale),
+            translate(if snap { StrKey::On } else { StrKey::Off }, locale)
+        )))
         .child(
-            IconButton::new("timeline-snap", IconName::Snap, "Toggle snapping")
-                .size(14.0)
-                .active(snap)
-                .on_click(move |_, _, cx| {
-                    snap_editor.update(cx, |e, cx| {
-                        e.timeline.snap = !e.timeline.snap;
-                        cx.notify();
-                    });
-                }),
+            IconButton::new(
+                "timeline-snap",
+                IconName::Snap,
+                translate(StrKey::ToggleSnap, locale),
+            )
+            .size(14.0)
+            .active(snap)
+            .on_click(move |_, _, cx| {
+                snap_editor.update(cx, |e, cx| {
+                    e.timeline.snap = !e.timeline.snap;
+                    cx.notify();
+                });
+            }),
         );
 
     let zoom_editor = panel.editor.clone();
@@ -114,63 +124,76 @@ pub(crate) fn toolbar_row(
     let fit_button = div()
         .id("timeline-fit-wrap")
         .flex_none()
-        .tooltip(tooltip("Fit timeline to view"))
+        .tooltip(tooltip(translate(StrKey::FitTimeline, locale)))
         .child(
-            IconButton::new("timeline-fit", IconName::Fit, "Fit timeline to view")
-                .size(14.0)
-                .on_click(move |_, _, cx| {
-                    fit_editor.update(cx, |e, cx| {
-                        let seconds = (e.duration_ticks() as f64 / TICKS).max(1.0);
-                        let viewport: f32 = fit_scroll.bounds().size.width.into();
-                        let width = if viewport > 1.0 {
-                            f64::from(viewport)
-                        } else {
-                            800.0
-                        };
-                        e.timeline.set_zoom(width / seconds);
-                        cx.notify();
-                    });
-                    fit_scroll.set_offset(gpui::point(px(0.0), fit_scroll.offset().y));
-                }),
+            IconButton::new(
+                "timeline-fit",
+                IconName::Fit,
+                translate(StrKey::FitTimeline, locale),
+            )
+            .size(14.0)
+            .on_click(move |_, _, cx| {
+                fit_editor.update(cx, |e, cx| {
+                    let seconds = (e.duration_ticks() as f64 / TICKS).max(1.0);
+                    let viewport: f32 = fit_scroll.bounds().size.width.into();
+                    let width = if viewport > 1.0 {
+                        f64::from(viewport)
+                    } else {
+                        800.0
+                    };
+                    e.timeline.set_zoom(width / seconds);
+                    cx.notify();
+                });
+                fit_scroll.set_offset(gpui::point(px(0.0), fit_scroll.offset().y));
+            }),
         );
 
     let add_video_editor = panel.editor.clone();
-    let add_video = Button::new("timeline-add-video", "+ Video")
-        .size(ButtonSize::XSmall)
-        .variant(ButtonVariant::Secondary)
-        .on_click(move |_, _, cx| {
-            add_video_editor.update(cx, |e, cx| {
-                if let Err(message) = e.add_overlay_track() {
-                    e.status = message;
-                }
-                cx.notify();
-            });
+    let add_video = Button::new(
+        "timeline-add-video",
+        format!("+ {}", translate(StrKey::VideoTab, locale)),
+    )
+    .size(ButtonSize::XSmall)
+    .variant(ButtonVariant::Secondary)
+    .on_click(move |_, _, cx| {
+        add_video_editor.update(cx, |e, cx| {
+            if let Err(message) = e.add_overlay_track() {
+                e.status = message;
+            }
+            cx.notify();
         });
+    });
     let add_audio_editor = panel.editor.clone();
-    let add_audio = Button::new("timeline-add-audio", "+ Audio")
-        .size(ButtonSize::XSmall)
-        .variant(ButtonVariant::Secondary)
-        .on_click(move |_, _, cx| {
-            add_audio_editor.update(cx, |e, cx| {
-                if let Err(message) = e.add_audio_track() {
-                    e.status = message;
-                }
-                cx.notify();
-            });
+    let add_audio = Button::new(
+        "timeline-add-audio",
+        format!("+ {}", translate(StrKey::AudioTab, locale)),
+    )
+    .size(ButtonSize::XSmall)
+    .variant(ButtonVariant::Secondary)
+    .on_click(move |_, _, cx| {
+        add_audio_editor.update(cx, |e, cx| {
+            if let Err(message) = e.add_audio_track() {
+                e.status = message;
+            }
+            cx.notify();
         });
+    });
 
     let ripple_delete_editor = panel.editor.clone();
-    let ripple_delete = Button::new("timeline-ripple-delete", "Ripple Del")
-        .size(ButtonSize::XSmall)
-        .variant(ButtonVariant::Secondary)
-        .on_click(move |_, _, cx| {
-            ripple_delete_editor.update(cx, |e, cx| {
-                if let Err(message) = e.remove_selected_ripple() {
-                    e.status = message;
-                }
-                cx.notify();
-            });
+    let ripple_delete = Button::new(
+        "timeline-ripple-delete",
+        translate(StrKey::RippleDelete, locale),
+    )
+    .size(ButtonSize::XSmall)
+    .variant(ButtonVariant::Secondary)
+    .on_click(move |_, _, cx| {
+        ripple_delete_editor.update(cx, |e, cx| {
+            if let Err(message) = e.remove_selected_ripple() {
+                e.status = message;
+            }
+            cx.notify();
         });
+    });
 
     let drag_delta = match &panel.drag {
         Some(drag) if drag.moved() => {
@@ -195,7 +218,7 @@ pub(crate) fn toolbar_row(
         .child(icon_action(
             "timeline-split",
             IconName::Split,
-            "Split at playhead",
+            translate(StrKey::SplitAtPlayhead, locale),
             panel.editor.clone(),
             |e, _| {
                 if let Err(message) = e.split_at_playhead() {
@@ -206,7 +229,7 @@ pub(crate) fn toolbar_row(
         .child(icon_action(
             "timeline-delete",
             IconName::Delete,
-            "Delete selection",
+            translate(StrKey::DeleteSelected, locale),
             panel.editor.clone(),
             |e, _| {
                 if let Err(message) = e.remove_selected() {
@@ -218,7 +241,7 @@ pub(crate) fn toolbar_row(
         .child(icon_action(
             "timeline-duplicate",
             IconName::Duplicate,
-            "Duplicate selection",
+            translate(StrKey::Duplicate, locale),
             panel.editor.clone(),
             |e, _| {
                 if let Err(message) = e.duplicate_selected() {
@@ -232,7 +255,7 @@ pub(crate) fn toolbar_row(
         .child(icon_action(
             "timeline-zoom-out",
             IconName::ZoomOut,
-            "Zoom out",
+            translate(StrKey::ZoomOut, locale),
             panel.editor.clone(),
             |e, _| e.timeline.set_zoom(e.timeline.px_per_second / 1.25),
         ))
@@ -240,7 +263,7 @@ pub(crate) fn toolbar_row(
         .child(icon_action(
             "timeline-zoom-in",
             IconName::ZoomIn,
-            "Zoom in",
+            translate(StrKey::ZoomIn, locale),
             panel.editor.clone(),
             |e, _| e.timeline.set_zoom(e.timeline.px_per_second * 1.25),
         ))
@@ -261,6 +284,7 @@ pub(crate) fn toolbar_row(
 }
 
 pub(crate) fn markers_row(panel: &TimelinePanel, state: &EditorState) -> Div {
+    let locale = state.settings.locale();
     div()
         .flex()
         .flex_none()
@@ -269,11 +293,11 @@ pub(crate) fn markers_row(panel: &TimelinePanel, state: &EditorState) -> Div {
         .gap(px(4.0))
         .px_3()
         .pb_2()
-        .child(Label::new("Markers").muted())
+        .child(Label::new(translate(StrKey::Markers, locale)).muted())
         .child(icon_action(
             "timeline-prev-marker",
             IconName::StepBack,
-            "Previous marker",
+            translate(StrKey::PrevMarker, locale),
             panel.editor.clone(),
             |e, cx| {
                 e.go_to_prev_marker();
@@ -283,7 +307,7 @@ pub(crate) fn markers_row(panel: &TimelinePanel, state: &EditorState) -> Div {
         .child(icon_action(
             "timeline-next-marker",
             IconName::StepForward,
-            "Next marker",
+            translate(StrKey::NextMarker, locale),
             panel.editor.clone(),
             |e, cx| {
                 e.go_to_next_marker();
@@ -293,7 +317,7 @@ pub(crate) fn markers_row(panel: &TimelinePanel, state: &EditorState) -> Div {
         .child(icon_action(
             "timeline-add-marker",
             IconName::Plus,
-            "Add marker at playhead",
+            translate(StrKey::AddMarkerAtPlayhead, locale),
             panel.editor.clone(),
             |e, _| e.add_marker_at_playhead(None),
         ))
@@ -326,21 +350,24 @@ pub(crate) fn markers_row(panel: &TimelinePanel, state: &EditorState) -> Div {
                                 }),
                         )
                         .child(
-                            Button::new(("timeline-marker-rename", index), "Rename")
-                                .size(ButtonSize::XSmall)
-                                .variant(ButtonVariant::Ghost)
-                                .on_click(move |_, window, cx| {
-                                    let id = marker_id.clone();
-                                    rename_editor.update(cx, |e, cx| {
-                                        e.editing_marker = Some(id.clone());
-                                        e.focus_text_input(
-                                            &crate::editor::TextSubmitTarget::MarkerLabel(id),
-                                            window,
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
+                            Button::new(
+                                ("timeline-marker-rename", index),
+                                translate(StrKey::Rename, locale),
+                            )
+                            .size(ButtonSize::XSmall)
+                            .variant(ButtonVariant::Ghost)
+                            .on_click(move |_, window, cx| {
+                                let id = marker_id.clone();
+                                rename_editor.update(cx, |e, cx| {
+                                    e.editing_marker = Some(id.clone());
+                                    e.focus_text_input(
+                                        &crate::editor::TextSubmitTarget::MarkerLabel(id),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            }),
                         )
                         .into_any_element()
                 }),

@@ -6,6 +6,53 @@ use crate::timeline_state;
 
 use super::{HEADER_W, RULER_H, TimelinePanel, track_height};
 
+/// Timeline tick under a window-space x, accounting for the scroll
+/// container's on-screen bounds and current scroll offset.
+pub(crate) fn tick_at_window_x(scroll: &ScrollHandle, px_per_second: f64, window_x: f32) -> i64 {
+    let bounds = scroll.bounds();
+    // Before the first paint the handle has no bounds yet; fall back to
+    // the fixed header width (the pre-scroll layout).
+    let origin_x: f32 = if bounds.size.width == px(0.0) {
+        HEADER_W
+    } else {
+        bounds.origin.x.into()
+    };
+    let offset_x: f32 = scroll.offset().x.into();
+    let content_px = (window_x - origin_x - offset_x) as f64;
+    timeline_state::px_to_ticks(content_px, px_per_second)
+}
+
+/// Lane index under a window-space pointer in paint order (main, overlays,
+/// audio), clamped to the first lane for points in the ruler strip. `None`
+/// when the pointer is outside the scroll viewport or there are no lanes.
+pub(crate) fn lane_at_window_point(
+    scroll: &ScrollHandle,
+    row_h: f32,
+    lanes: usize,
+    position: Point<Pixels>,
+) -> Option<usize> {
+    if lanes == 0 || !row_h.is_finite() || row_h <= 0.0 {
+        return None;
+    }
+    let bounds = scroll.bounds();
+    let viewport_w: f32 = bounds.size.width.into();
+    let viewport_h: f32 = bounds.size.height.into();
+    let x: f32 = position.x.into();
+    let y: f32 = position.y.into();
+    let origin_x: f32 = bounds.origin.x.into();
+    let origin_y: f32 = bounds.origin.y.into();
+    if viewport_w > 0.0 && (x < origin_x || x > origin_x + viewport_w) {
+        return None;
+    }
+    if viewport_h > 0.0 && (y < origin_y || y > origin_y + viewport_h) {
+        return None;
+    }
+    let offset_y: f32 = scroll.offset().y.into();
+    let content_y = y - origin_y - offset_y;
+    let lane = ((content_y - RULER_H) / row_h).floor().max(0.0) as usize;
+    Some(lane.min(lanes - 1))
+}
+
 /// New scroll offset that keeps `playhead_px` inside the visible window,
 /// or `None` when it is already comfortably visible.
 ///
@@ -36,18 +83,11 @@ impl TimelinePanel {
     /// Timeline tick under a window-space x, accounting for the scroll
     /// container's on-screen bounds and current scroll offset.
     pub(crate) fn ticks_at_window_x(&self, window_x: f32, cx: &Context<Self>) -> i64 {
-        let bounds = self.scroll_handle.bounds();
-        let origin_x: f32 = bounds.origin.x.into();
-        // Before the first paint the handle has no bounds yet; fall back
-        // to the fixed header width (the pre-scroll layout).
-        let origin_x = if bounds.size.width == px(0.0) {
-            HEADER_W
-        } else {
-            origin_x
-        };
-        let offset_x: f32 = self.scroll_handle.offset().x.into();
-        let content_px = (window_x - origin_x - offset_x) as f64;
-        timeline_state::px_to_ticks(content_px, self.editor.read(cx).timeline.px_per_second)
+        tick_at_window_x(
+            &self.scroll_handle,
+            self.editor.read(cx).timeline.px_per_second,
+            window_x,
+        )
     }
 
     /// Ctrl+wheel zooms around the cursor tick; Shift+wheel pans

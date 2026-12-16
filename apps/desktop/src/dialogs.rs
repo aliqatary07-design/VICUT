@@ -106,8 +106,10 @@ pub fn write_text_file(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// Shown (and closing is vetoed) when there are unsaved changes.
-pub const UNSAVED_CHANGES_MSG: &str =
-    "Unsaved changes — save before opening another project or closing VICUT.";
+#[must_use]
+pub fn unsaved_changes_msg(locale: vicut_text::Locale) -> &'static str {
+    vicut_text::translate(vicut_text::StrKey::UnsavedChanges, locale)
+}
 
 /// Pure guard predicate: opening/closing with unsaved changes is blocked.
 #[must_use]
@@ -121,9 +123,10 @@ pub fn dirty_blocks_open(dirty: bool) -> bool {
 /// in case edits happened while the picker was up) so work is never
 /// silently discarded.
 pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    let locale = editor.read(cx).settings.locale();
     if dirty_blocks_open(editor.read(cx).dirty) {
         editor.update(cx, |editor, cx| {
-            editor.status = UNSAVED_CHANGES_MSG.to_string();
+            editor.status = unsaved_changes_msg(locale).to_string();
             cx.notify();
         });
         return;
@@ -132,7 +135,7 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Open VICUT project".into()),
+        prompt: Some(vicut_text::translate(vicut_text::StrKey::OpenProjectPrompt, locale).into()),
     });
     cx.spawn(async move |mut cx| {
         let Ok(Ok(Some(paths))) = receiver.await else {
@@ -144,9 +147,13 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
         let outcome = editor
             .update(cx, |editor, cx| {
                 if dirty_blocks_open(editor.dirty) {
-                    editor.status = UNSAVED_CHANGES_MSG.to_string();
+                    editor.status = unsaved_changes_msg(editor.settings.locale()).to_string();
                     cx.notify();
-                    return (Err(UNSAVED_CHANGES_MSG.to_string()), Vec::new(), 0);
+                    return (
+                        Err(unsaved_changes_msg(editor.settings.locale()).to_string()),
+                        Vec::new(),
+                        0,
+                    );
                 }
                 let result = editor.load_file(&path);
                 let (assets, missing) = match &result {
@@ -252,11 +259,12 @@ pub fn save_project_dialog(editor: Entity<EditorState>, save_as: bool, cx: &mut 
 
 /// Media-import flow: native multi-picker → [`EditorState::import_paths`].
 pub fn import_media_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    let locale = editor.read(cx).settings.locale();
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: true,
-        prompt: Some("Import media".into()),
+        prompt: Some(vicut_text::translate(vicut_text::StrKey::ImportMedia, locale).into()),
     });
     cx.spawn(async move |mut cx| {
         let Ok(Ok(Some(paths))) = receiver.await else {
@@ -448,11 +456,12 @@ pub fn hydrate_assets(editor: Entity<EditorState>, cx: &mut AsyncApp, assets: Ve
 /// then background hydration (probe/thumbnail/waveform) for the reconnected
 /// asset. Failures land on the status line (never silent).
 pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &mut App) {
+    let locale = editor.read(cx).settings.locale();
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Relink media file".into()),
+        prompt: Some(vicut_text::translate(vicut_text::StrKey::RelinkMediaFile, locale).into()),
     });
     cx.spawn(async move |mut cx| {
         let Ok(Ok(Some(paths))) = receiver.await else {
@@ -739,6 +748,8 @@ impl RenderOnce for ExportModal {
             let state = editor.read(cx);
             ExportSnapshot::read(&state)
         };
+        let locale = editor.read(cx).settings.locale();
+        let t = |key: vicut_text::StrKey| vicut_text::translate(key, locale);
         let active_preset = vicut_media::ExportPreset::all()
             .iter()
             .position(|preset| *preset == snapshot.preset)
@@ -764,13 +775,17 @@ impl RenderOnce for ExportModal {
                 div()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Export"),
+                    .child(t(vicut_text::StrKey::Export)),
             )
             .child(Badge::new("MP4").variant(BadgeVariant::Outline))
             .child(div().flex_1())
             .child(
-                IconButton::new("export-modal-close", IconName::Close, "Close export")
-                    .on_click(move |_, _, cx| close_export_modal(header_close.clone(), cx)),
+                IconButton::new(
+                    "export-modal-close",
+                    IconName::Close,
+                    t(vicut_text::StrKey::CloseExport),
+                )
+                .on_click(move |_, _, cx| close_export_modal(header_close.clone(), cx)),
             );
 
         // ---- settings sections (left column) ----
@@ -789,125 +804,141 @@ impl RenderOnce for ExportModal {
             }
         });
 
-        let format_section = Section::new("export-section-format", "Format")
+        let format_section = Section::new("export-section-format", t(vicut_text::StrKey::Format))
             .child(export_meta_row(
                 colors,
-                "Container",
+                t(vicut_text::StrKey::Container),
                 Badge::new("MP4")
                     .variant(BadgeVariant::Outline)
                     .into_any_element(),
             ))
             .child(export_meta_row(
                 colors,
-                "Video",
+                t(vicut_text::StrKey::VideoTab),
                 export_value(colors, snapshot.effective.video_codec.clone()),
             ))
             .child(export_meta_row(
                 colors,
-                "Audio",
+                t(vicut_text::StrKey::AudioTab),
                 export_value(colors, snapshot.effective.audio_codec.to_uppercase()),
             ));
 
-        let resolution_section = Section::new("export-section-resolution", "Resolution")
-            .child(preset_control)
+        let resolution_section = Section::new(
+            "export-section-resolution",
+            t(vicut_text::StrKey::Resolution),
+        )
+        .child(preset_control)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Badge::new(format!(
+                        "{}×{}",
+                        snapshot.effective.width, snapshot.effective.height
+                    ))
+                    .variant(BadgeVariant::Secondary),
+                )
+                .child(Label::new(snapshot.preset.label()).muted()),
+        );
+
+        let quality_section =
+            Section::new("export-section-quality", t(vicut_text::StrKey::Quality))
+                .child(export_meta_row(
+                    colors,
+                    t(vicut_text::StrKey::RateControl),
+                    export_value(colors, format!("CRF {}", snapshot.effective.crf)),
+                ))
+                .child(export_meta_row(
+                    colors,
+                    t(vicut_text::StrKey::EncoderPreset),
+                    export_value(colors, snapshot.effective.preset.clone()),
+                ))
+                .child(export_meta_row(
+                    colors,
+                    t(vicut_text::StrKey::AudioBitrate),
+                    export_value(
+                        colors,
+                        format!("{} kbps", snapshot.effective.audio_bitrate_kbps),
+                    ),
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(colors.muted_foreground)
+                        .child(t(vicut_text::StrKey::ConstantQualityHint)),
+                );
+
+        let change_path_editor = editor.clone();
+        let output_section = Section::new("export-section-output", t(vicut_text::StrKey::Output))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        Badge::new(format!(
-                            "{}×{}",
-                            snapshot.effective.width, snapshot.effective.height
-                        ))
-                        .variant(BadgeVariant::Secondary),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded(radii.sm)
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.muted)
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(14.0)
+                                    .color(colors.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(colors.foreground)
+                                    .child(snapshot.output_path.display().to_string()),
+                            ),
                     )
-                    .child(Label::new(snapshot.preset.label()).muted()),
+                    .child(
+                        Button::new("export-change-path", t(vicut_text::StrKey::ChangePath))
+                            .size(ButtonSize::Small)
+                            .variant(ButtonVariant::Secondary)
+                            .on_click(move |_, _, cx| {
+                                pick_export_path(change_path_editor.clone(), cx);
+                            }),
+                    ),
             );
-
-        let quality_section = Section::new("export-section-quality", "Quality")
-            .child(export_meta_row(
-                colors,
-                "Rate control",
-                export_value(colors, format!("CRF {}", snapshot.effective.crf)),
-            ))
-            .child(export_meta_row(
-                colors,
-                "Encoder preset",
-                export_value(colors, snapshot.effective.preset.clone()),
-            ))
-            .child(export_meta_row(
-                colors,
-                "Audio bitrate",
-                export_value(
-                    colors,
-                    format!("{} kbps", snapshot.effective.audio_bitrate_kbps),
-                ),
-            ))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.muted_foreground)
-                    .child("Constant-quality encoding: file size depends on content."),
-            );
-
-        let change_path_editor = editor.clone();
-        let output_section = Section::new("export-section-output", "Output").child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .h(px(28.0))
-                        .px_2()
-                        .rounded(radii.sm)
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.muted)
-                        .child(
-                            Icon::new(IconName::FolderOpen)
-                                .size(14.0)
-                                .color(colors.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(colors.foreground)
-                                .child(snapshot.output_path.display().to_string()),
-                        ),
-                )
-                .child(
-                    Button::new("export-change-path", "Change Path…")
-                        .size(ButtonSize::Small)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _, cx| {
-                            pick_export_path(change_path_editor.clone(), cx);
-                        }),
-                ),
-        );
 
         // ---- summary (right column) ----
         let status = if snapshot.exporting {
             (
-                format!("Exporting {:.0}%", snapshot.fraction * 100.0),
+                format!(
+                    "{} {:.0}%",
+                    t(vicut_text::StrKey::Exporting),
+                    snapshot.fraction * 100.0
+                ),
                 colors.info,
             )
         } else {
             match &snapshot.outcome {
-                Some(Ok(_)) => ("Completed".to_string(), colors.success),
-                Some(Err(message)) if message == "cancelled" => {
-                    ("Cancelled".to_string(), colors.muted_foreground)
-                }
-                Some(Err(_)) => ("Failed".to_string(), colors.destructive),
-                None => ("Ready".to_string(), colors.muted_foreground),
+                Some(Ok(_)) => (t(vicut_text::StrKey::Completed).to_string(), colors.success),
+                Some(Err(message)) if message == "cancelled" => (
+                    t(vicut_text::StrKey::Cancelled).to_string(),
+                    colors.muted_foreground,
+                ),
+                Some(Err(_)) => (
+                    t(vicut_text::StrKey::Failed).to_string(),
+                    colors.destructive,
+                ),
+                None => (
+                    t(vicut_text::StrKey::Ready).to_string(),
+                    colors.muted_foreground,
+                ),
             }
         };
         let summary = div()
@@ -930,7 +961,7 @@ impl RenderOnce for ExportModal {
                         div()
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Summary"),
+                            .child(t(vicut_text::StrKey::Summary)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -943,7 +974,7 @@ impl RenderOnce for ExportModal {
             )
             .child(export_meta_row(
                 colors,
-                "Resolution",
+                t(vicut_text::StrKey::Resolution),
                 export_value(
                     colors,
                     format!("{}×{}", snapshot.effective.width, snapshot.effective.height),
@@ -951,7 +982,7 @@ impl RenderOnce for ExportModal {
             ))
             .child(export_meta_row(
                 colors,
-                "Frame rate",
+                t(vicut_text::StrKey::FrameRate),
                 export_value(
                     colors,
                     format!(
@@ -962,12 +993,12 @@ impl RenderOnce for ExportModal {
             ))
             .child(export_meta_row(
                 colors,
-                "Duration",
+                t(vicut_text::StrKey::Duration),
                 export_value(colors, format_duration_ticks(snapshot.duration_ticks)),
             ))
             .child(export_meta_row(
                 colors,
-                "Output",
+                t(vicut_text::StrKey::Output),
                 export_value(
                     colors,
                     snapshot
@@ -992,7 +1023,7 @@ impl RenderOnce for ExportModal {
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Exporting MP4"),
+                            .child(t(vicut_text::StrKey::ExportingMp4)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1018,10 +1049,18 @@ impl RenderOnce for ExportModal {
                             .w(relative(snapshot.fraction)),
                     ),
             )
-            .child(Label::new(format!("Writing {}", snapshot.output_path.display())).muted())
             .child(
                 Label::new(format!(
-                    "Timeline duration {}",
+                    "{} {}",
+                    t(vicut_text::StrKey::Writing),
+                    snapshot.output_path.display()
+                ))
+                .muted(),
+            )
+            .child(
+                Label::new(format!(
+                    "{} {}",
+                    t(vicut_text::StrKey::TimelineDuration),
                     format_duration_ticks(snapshot.duration_ticks)
                 ))
                 .muted(),
@@ -1040,7 +1079,7 @@ impl RenderOnce for ExportModal {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.success)
-                            .child("Export complete"),
+                            .child(t(vicut_text::StrKey::ExportComplete)),
                     )
                     .child(Label::new(path.display().to_string()).muted())
                     .into_any_element(),
@@ -1054,7 +1093,7 @@ impl RenderOnce for ExportModal {
                         div()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Export cancelled."),
+                            .child(t(vicut_text::StrKey::ExportCancelled)),
                     )
                     .into_any_element(),
             ),
@@ -1073,7 +1112,7 @@ impl RenderOnce for ExportModal {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.destructive)
-                            .child("Export failed"),
+                            .child(t(vicut_text::StrKey::ExportFailed)),
                     )
                     .child(
                         div()
@@ -1117,9 +1156,9 @@ impl RenderOnce for ExportModal {
         let start_footer = editor.clone();
         let folder_footer = editor.clone();
         let secondary_label = if snapshot.outcome.is_some() {
-            "Close"
+            t(vicut_text::StrKey::Close)
         } else {
-            "Cancel"
+            t(vicut_text::StrKey::Cancel)
         };
         let footer = div()
             .flex()
@@ -1132,7 +1171,7 @@ impl RenderOnce for ExportModal {
             .border_color(colors.border)
             .child(div().flex_1())
             .child(if snapshot.exporting {
-                Button::new("export-cancel-run", "Cancel Export")
+                Button::new("export-cancel-run", t(vicut_text::StrKey::CancelExport))
                     .size(ButtonSize::Small)
                     .variant(ButtonVariant::Destructive)
                     .on_click(move |_, _, cx| request_export_cancel(cancel_footer.clone(), cx))
@@ -1144,16 +1183,19 @@ impl RenderOnce for ExportModal {
             })
             .when_some(success_path, |this, path| {
                 this.child(
-                    Button::new("export-open-folder", "Open Output Folder")
-                        .size(ButtonSize::Small)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _, cx| {
-                            open_output_folder(folder_footer.clone(), path.clone(), cx);
-                        }),
+                    Button::new(
+                        "export-open-folder",
+                        t(vicut_text::StrKey::OpenOutputFolder),
+                    )
+                    .size(ButtonSize::Small)
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, _, cx| {
+                        open_output_folder(folder_footer.clone(), path.clone(), cx);
+                    }),
                 )
             })
             .child(
-                Button::new("export-start", "Export")
+                Button::new("export-start", t(vicut_text::StrKey::Export))
                     .size(ButtonSize::Small)
                     .disabled(snapshot.exporting)
                     .on_click(move |_, _, cx| request_export_start(start_footer.clone(), cx)),
@@ -1207,11 +1249,12 @@ impl RenderOnce for ExportModal {
 /// effect on the clip. Every failure surfaces in the editor status line
 /// (never silently ignored); cancelling the picker is a no-op.
 pub fn pick_lut_file(editor: Entity<EditorState>, track_id: String, clip_id: String, cx: &mut App) {
+    let locale = editor.read(cx).settings.locale();
     let receiver = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Load .cube LUT".into()),
+        prompt: Some(vicut_text::translate(vicut_text::StrKey::LutLoad, locale).into()),
     });
     cx.spawn(async move |cx| {
         let outcome = match receiver.await {

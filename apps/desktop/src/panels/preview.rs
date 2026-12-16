@@ -14,6 +14,7 @@ use gpui::{
     Context, CursorStyle, Entity, MouseButton, ObjectFit, Subscription, Window, canvas, div, img,
     prelude::*, px, relative,
 };
+use vicut_text::{Locale, StrKey, translate};
 
 use crate::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconButton, IconName,
@@ -38,9 +39,9 @@ enum MonitorZoom {
 impl MonitorZoom {
     const ALL: [Self; 4] = [Self::Fit, Self::Half, Self::Actual, Self::Double];
 
-    fn label(self) -> &'static str {
+    fn label(self, locale: Locale) -> &'static str {
         match self {
-            Self::Fit => "Fit",
+            Self::Fit => translate(StrKey::Fit, locale),
             Self::Half => "50%",
             Self::Actual => "100%",
             Self::Double => "200%",
@@ -103,11 +104,15 @@ fn font_weight_for(weight: u16) -> gpui::FontWeight {
     }
 }
 
-fn status_badge(status: LayerStatus) -> Badge {
+fn status_badge(status: LayerStatus, locale: Locale) -> Badge {
     match status {
-        LayerStatus::Ready => Badge::new("ready"),
-        LayerStatus::Missing => Badge::new("missing").variant(BadgeVariant::Destructive),
-        LayerStatus::Unattached => Badge::new("card").variant(BadgeVariant::Secondary),
+        LayerStatus::Ready => Badge::new(translate(StrKey::Ready, locale)),
+        LayerStatus::Missing => {
+            Badge::new(translate(StrKey::Missing, locale)).variant(BadgeVariant::Destructive)
+        }
+        LayerStatus::Unattached => {
+            Badge::new(translate(StrKey::Card, locale)).variant(BadgeVariant::Secondary)
+        }
     }
 }
 
@@ -203,23 +208,27 @@ fn gizmo_handle(
 fn transport_button(
     id: &'static str,
     icon: IconName,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     active: bool,
     editor: Entity<EditorState>,
-    action: fn(&mut EditorState),
+    action: impl Fn(&mut EditorState) + 'static,
 ) -> impl IntoElement {
-    div().id((id, 0_usize)).tooltip(tooltip(label)).child(
-        IconButton::new((id, 1_usize), icon, label)
-            .active(active)
-            .on_click(move |_, _, cx| {
-                editor.update(cx, |editor, cx| {
-                    action(editor);
-                    editor.request_preview_decode(cx);
-                    editor.after_playhead_move(cx);
-                    cx.notify();
-                });
-            }),
-    )
+    let label: gpui::SharedString = label.into();
+    div()
+        .id((id, 0_usize))
+        .tooltip(tooltip(label.clone()))
+        .child(
+            IconButton::new((id, 1_usize), icon, label)
+                .active(active)
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |editor, cx| {
+                        action(editor);
+                        editor.request_preview_decode(cx);
+                        editor.after_playhead_move(cx);
+                        cx.notify();
+                    });
+                }),
+        )
 }
 
 /// Large circular play/pause control — the transport's primary action.
@@ -227,10 +236,15 @@ fn play_button(
     editor: Entity<EditorState>,
     playing: bool,
     colors: SemanticColors,
+    locale: Locale,
 ) -> impl IntoElement {
     div()
         .id("preview-play")
-        .tooltip(tooltip(if playing { "Pause" } else { "Play" }))
+        .tooltip(tooltip(if playing {
+            translate(StrKey::Pause, locale)
+        } else {
+            translate(StrKey::Play, locale)
+        }))
         .flex()
         .flex_none()
         .items_center()
@@ -266,6 +280,7 @@ impl Render for Preview {
         let colors = window.theme().colors;
         let radii = window.theme().radii;
         let state = self.editor.read(cx);
+        let locale = state.settings.locale();
         let frame = state.preview_frame();
         let duration = state.duration_ticks();
         let progress = (frame.at_ticks as f64 / duration.max(1) as f64).clamp(0.0, 1.0);
@@ -405,7 +420,7 @@ impl Render for Preview {
                     .p_2()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child("Nothing under the playhead — place media from the Browser, then press Space."),
+                    .child(translate(StrKey::NothingUnderPlayhead, locale)),
             );
         }
         for layer in &frame.layers {
@@ -430,14 +445,15 @@ impl Render for Preview {
                             .child(Label::new(layer.clip_name.clone()))
                             .child(
                                 Label::new(format!(
-                                    "opacity {:.0}% · src +{:.3}s",
+                                    "{} {:.0}% · src +{:.3}s",
+                                    translate(StrKey::Opacity, locale),
                                     layer.opacity * 100.0,
                                     layer.source_ticks as f64 / 120_000.0
                                 ))
                                 .muted(),
                             ),
                     )
-                    .child(status_badge(layer.status))
+                    .child(status_badge(layer.status, locale))
                     .into_any_element(),
             );
         }
@@ -472,15 +488,15 @@ impl Render for Preview {
                         .any(|layer| layer.status == LayerStatus::Ready);
                 if waiting {
                     empty_card(
-                        "Rendering preview",
-                        "Decoding the frame at the playhead.",
+                        translate(StrKey::RenderingPreview, locale),
+                        translate(StrKey::RenderingPreviewHint, locale),
                         IconName::Effects,
                     )
                     .into_any_element()
                 } else {
                     empty_card(
-                        "Nothing at the playhead",
-                        "Place media on the timeline, then press Play.",
+                        translate(StrKey::NothingAtPlayhead, locale),
+                        translate(StrKey::NothingAtPlayheadHint, locale),
                         IconName::Media,
                     )
                     .into_any_element()
@@ -846,7 +862,10 @@ impl Render for Preview {
                         .bg(colors.panel)
                         .text_size(px(10.0))
                         .text_color(colors.destructive)
-                        .child(format!("Decode failed: {message}")),
+                        .child(format!(
+                            "{}: {message}",
+                            translate(StrKey::DecodeFailed, locale)
+                        )),
                 )
             })
             .child(
@@ -872,34 +891,39 @@ impl Render for Preview {
                     .child(
                         div()
                             .id("preview-safe-tip")
-                            .tooltip(tooltip("Safe-area guides"))
+                            .tooltip(tooltip(translate(StrKey::SafeAreaGuides, locale)))
                             .child(
-                                IconButton::new("preview-safe", IconName::Grid, "Safe area")
-                                    .active(state.settings.safe_area)
-                                    .on_click({
-                                        let editor = editor.clone();
-                                        move |_, _, cx| {
-                                            editor.update(cx, |editor, cx| {
-                                                editor.settings.safe_area =
-                                                    !editor.settings.safe_area;
-                                                editor.status = format!(
-                                                    "Safe-area guide {}.",
-                                                    if editor.settings.safe_area {
-                                                        "on"
-                                                    } else {
-                                                        "off"
-                                                    }
-                                                );
-                                                cx.notify();
-                                            });
-                                        }
-                                    }),
+                                IconButton::new(
+                                    "preview-safe",
+                                    IconName::Grid,
+                                    translate(StrKey::SafeArea, locale),
+                                )
+                                .active(state.settings.safe_area)
+                                .on_click({
+                                    let editor = editor.clone();
+                                    move |_, _, cx| {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.settings.safe_area = !editor.settings.safe_area;
+                                            let on_off = if editor.settings.safe_area {
+                                                StrKey::On
+                                            } else {
+                                                StrKey::Off
+                                            };
+                                            editor.status = format!(
+                                                "{}: {}.",
+                                                translate(StrKey::SafeAreaGuide, locale),
+                                                translate(on_off, locale)
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
                             ),
                     )
                     .child(
                         Segmented::new(
                             "preview-zoom",
-                            MonitorZoom::ALL.iter().map(|preset| preset.label()),
+                            MonitorZoom::ALL.iter().map(|preset| preset.label(locale)),
                             self.zoom.index(),
                         )
                         .on_select({
@@ -915,12 +939,12 @@ impl Render for Preview {
                     .child(
                         div()
                             .id("preview-fullscreen-tip")
-                            .tooltip(tooltip("Toggle fullscreen"))
+                            .tooltip(tooltip(translate(StrKey::ToggleFullscreen, locale)))
                             .child(
                                 IconButton::new(
                                     "preview-fullscreen",
                                     IconName::Fullscreen,
-                                    "Fullscreen",
+                                    translate(StrKey::Fullscreen, locale),
                                 )
                                 .on_click(|_, window, _| window.toggle_fullscreen()),
                             ),
@@ -944,15 +968,22 @@ impl Render for Preview {
                     .py_2()
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(Label::new("Preview"))
+                    .child(Label::new(translate(StrKey::PreviewLabel, locale)))
                     .child(
                         Button::new(
                             "preview-scopes",
-                            if state.settings.scopes_enabled {
-                                "Scopes: On"
-                            } else {
-                                "Scopes: Off"
-                            },
+                            format!(
+                                "{}: {}",
+                                translate(StrKey::Scopes, locale),
+                                translate(
+                                    if state.settings.scopes_enabled {
+                                        StrKey::On
+                                    } else {
+                                        StrKey::Off
+                                    },
+                                    locale
+                                )
+                            ),
                         )
                         .size(ButtonSize::Small)
                         .variant(if state.settings.scopes_enabled {
@@ -966,13 +997,15 @@ impl Render for Preview {
                                 editor.update(cx, |editor, cx| {
                                     editor.settings.scopes_enabled =
                                         !editor.settings.scopes_enabled;
+                                    let on_off = if editor.settings.scopes_enabled {
+                                        StrKey::On
+                                    } else {
+                                        StrKey::Off
+                                    };
                                     editor.status = format!(
-                                        "Scopes panel {}.",
-                                        if editor.settings.scopes_enabled {
-                                            "on"
-                                        } else {
-                                            "off"
-                                        }
+                                        "{}: {}.",
+                                        translate(StrKey::ScopesPanel, locale),
+                                        translate(on_off, locale)
                                     );
                                     cx.notify();
                                 });
@@ -993,7 +1026,7 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-start",
                         IconName::SkipStart,
-                        "Go to start",
+                        translate(StrKey::GoToStart, locale),
                         false,
                         editor.clone(),
                         EditorState::seek_to_start,
@@ -1001,16 +1034,16 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-back",
                         IconName::StepBack,
-                        "Previous frame",
+                        translate(StrKey::PreviousFrame, locale),
                         false,
                         editor.clone(),
                         |ed| ed.step_frames(-1),
                     ))
-                    .child(play_button(editor.clone(), playing, colors))
+                    .child(play_button(editor.clone(), playing, colors, locale))
                     .child(transport_button(
                         "preview-fwd",
                         IconName::StepForward,
-                        "Next frame",
+                        translate(StrKey::NextFrame, locale),
                         false,
                         editor.clone(),
                         |ed| ed.step_frames(1),
@@ -1018,7 +1051,7 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-end",
                         IconName::SkipEnd,
-                        "Go to end",
+                        translate(StrKey::GoToEnd, locale),
                         false,
                         editor.clone(),
                         EditorState::seek_to_end,
@@ -1026,18 +1059,31 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-loop",
                         IconName::Loop,
-                        if state.loop_playback {
-                            "Loop on"
-                        } else {
-                            "Loop off"
-                        },
+                        format!(
+                            "{}: {}",
+                            translate(StrKey::Loop, locale),
+                            translate(
+                                if state.loop_playback {
+                                    StrKey::On
+                                } else {
+                                    StrKey::Off
+                                },
+                                locale
+                            )
+                        ),
                         state.loop_playback,
                         editor.clone(),
-                        |ed| {
+                        move |ed| {
                             ed.loop_playback = !ed.loop_playback;
+                            let on_off = if ed.loop_playback {
+                                StrKey::On
+                            } else {
+                                StrKey::Off
+                            };
                             ed.status = format!(
-                                "Loop playback {}.",
-                                if ed.loop_playback { "on" } else { "off" }
+                                "{}: {}.",
+                                translate(StrKey::LoopPlayback, locale),
+                                translate(on_off, locale)
                             );
                         },
                     )),
@@ -1113,15 +1159,17 @@ impl Render for Preview {
                             .p_2()
                             .text_sm()
                             .child(if frame.captions.is_empty() {
-                                "No captions at the playhead.".to_string()
+                                translate(StrKey::NoCaptionsAtPlayhead, locale).to_string()
                             } else {
                                 frame.captions.join("\n")
                             }),
                     )
                     .child(Label::new(format!(
-                        "{} layer(s) · {} grade(s)",
+                        "{} {} · {} {}",
                         frame.layers.len(),
-                        frame.grade_count
+                        translate(StrKey::Layers, locale),
+                        frame.grade_count,
+                        translate(StrKey::Grades, locale)
                     )))
                     .child(layers)
                     .when(!frame.missing_assets.is_empty(), |this| {
@@ -1130,8 +1178,10 @@ impl Render for Preview {
                                 .text_sm()
                                 .text_color(colors.destructive)
                                 .child(format!(
-                                    "Missing media: {} — reimport to relink.",
-                                    frame.missing_assets.join(", ")
+                                    "{}: {} — {}.",
+                                    translate(StrKey::MissingMedia, locale),
+                                    frame.missing_assets.join(", "),
+                                    translate(StrKey::ReimportToRelink, locale)
                                 )),
                         )
                     }),

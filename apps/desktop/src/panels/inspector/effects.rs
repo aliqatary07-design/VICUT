@@ -2,6 +2,7 @@
 //! and the mask/chroma/LUT sections.
 
 use gpui::{AnyElement, SharedString, div, prelude::*};
+use vicut_text::{Locale, StrKey, translate};
 
 use crate::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconName,
@@ -22,11 +23,12 @@ pub(crate) fn tab(
     selected: Option<&SelectedClip>,
 ) -> AnyElement {
     let Some(sel) = selected else {
-        return EmptyState::new("No clip selected")
+        return EmptyState::new(translate(StrKey::NoClipSelected, host.locale))
             .icon(Icon::new(IconName::Effects).size(24.0))
-            .description("Select a clip to adjust color, keyframes, masks and LUTs.")
+            .description(translate(StrKey::SelectClipEffectsHint, host.locale))
             .into_any_element();
     };
+    let locale = host.locale;
     let theme = host.theme;
     let editor = host.editor.clone();
     let track_id = sel.track_id.clone();
@@ -42,7 +44,7 @@ pub(crate) fn tab(
     for (grade_index, (key, label, current, step, min, max, identity)) in [
         (
             "exposure",
-            "Exposure",
+            StrKey::Exposure,
             sel.grade.exposure,
             0.1,
             -3.0,
@@ -51,7 +53,7 @@ pub(crate) fn tab(
         ),
         (
             "brightness",
-            "Brightness",
+            StrKey::Brightness,
             sel.grade.brightness,
             0.05,
             0.0,
@@ -60,7 +62,7 @@ pub(crate) fn tab(
         ),
         (
             "contrast",
-            "Contrast",
+            StrKey::Contrast,
             sel.grade.contrast,
             0.05,
             0.0,
@@ -69,7 +71,7 @@ pub(crate) fn tab(
         ),
         (
             "saturation",
-            "Saturation",
+            StrKey::Saturation,
             sel.grade.saturation,
             0.05,
             0.0,
@@ -78,7 +80,7 @@ pub(crate) fn tab(
         ),
         (
             "temperature",
-            "Temperature",
+            StrKey::Temperature,
             sel.grade.temperature,
             0.1,
             -1.0,
@@ -87,7 +89,7 @@ pub(crate) fn tab(
         ),
         (
             "highlights",
-            "Highlights",
+            StrKey::Highlights,
             sel.grade.highlights,
             0.05,
             -1.0,
@@ -96,25 +98,41 @@ pub(crate) fn tab(
         ),
         (
             "shadows",
-            "Shadows",
+            StrKey::Shadows,
             sel.grade.shadows,
             0.05,
             -1.0,
             1.0,
             0.0,
         ),
-        ("whites", "Whites", sel.grade.whites, 0.05, -1.0, 1.0, 0.0),
-        ("blacks", "Blacks", sel.grade.blacks, 0.05, -1.0, 1.0, 0.0),
+        (
+            "whites",
+            StrKey::Whites,
+            sel.grade.whites,
+            0.05,
+            -1.0,
+            1.0,
+            0.0,
+        ),
+        (
+            "blacks",
+            StrKey::Blacks,
+            sel.grade.blacks,
+            0.05,
+            -1.0,
+            1.0,
+            0.0,
+        ),
         (
             "vibrance",
-            "Vibrance",
+            StrKey::Vibrance,
             sel.grade.vibrance,
             0.05,
             -1.0,
             1.0,
             0.0,
         ),
-        ("tint", "Tint", sel.grade.tint, 0.05, -1.0, 1.0, 0.0),
+        ("tint", StrKey::Tint, sel.grade.tint, 0.05, -1.0, 1.0, 0.0),
     ]
     .into_iter()
     .enumerate()
@@ -127,7 +145,7 @@ pub(crate) fn tab(
         set_grade_field(&mut reset_grade, key, identity);
         adjust = adjust.child(
             insp_row(&theme)
-                .child(field_label(label))
+                .child(field_label(translate(label, locale)))
                 .child(scrub_number(
                     ("insp-grade-scrub", grade_index),
                     editor.clone(),
@@ -157,7 +175,7 @@ pub(crate) fn tab(
                 .child(insp_icon(
                     format!("insp-grade-{key}r-{clip_id}"),
                     IconName::Undo,
-                    "Reset field",
+                    translate(StrKey::ResetField, locale),
                     false,
                     editor.clone(),
                     {
@@ -171,7 +189,7 @@ pub(crate) fn tab(
     adjust = adjust.child(
         Button::new(
             SharedString::from(format!("insp-grade-all-{clip_id}")),
-            "Reset all",
+            translate(StrKey::ResetAll, locale),
         )
         .size(ButtonSize::XSmall)
         .variant(ButtonVariant::Secondary)
@@ -191,7 +209,8 @@ pub(crate) fn tab(
             }
         }),
     );
-    column = column.child(host.section("effects-adjust", "Adjust", adjust));
+    column =
+        column.child(host.section("effects-adjust", translate(StrKey::Adjust, locale), adjust));
 
     // Keyframe lane: diamond toggle at the playhead per property; chips
     // cycle the easing or delete the keyframe.
@@ -214,7 +233,7 @@ pub(crate) fn tab(
             .iter()
             .any(|k| k.prop == prop && k.time.as_ticks() == rel);
         let mut row = insp_row(&theme)
-            .child(field_label(format!("{prop:?}")))
+            .child(field_label(anim_prop_label(prop, locale)))
             .child(insp_icon(
                 format!("insp-kf-toggle-{prop_index}-{clip_id}"),
                 if has_at_playhead {
@@ -222,7 +241,7 @@ pub(crate) fn tab(
                 } else {
                     IconName::Plus
                 },
-                "Toggle keyframe at playhead",
+                translate(StrKey::ToggleKeyframe, locale),
                 has_at_playhead,
                 editor.clone(),
                 {
@@ -246,7 +265,7 @@ pub(crate) fn tab(
                 .child(insp_icon(
                     format!("insp-kf-del-{}-{clip_id}", kf.id),
                     IconName::Delete,
-                    "Delete keyframe",
+                    translate(StrKey::DeleteKeyframe, locale),
                     false,
                     editor.clone(),
                     {
@@ -258,7 +277,11 @@ pub(crate) fn tab(
         }
         keyframes = keyframes.child(row);
     }
-    column = column.child(host.section("effects-keyframes", "Keyframes", keyframes));
+    column = column.child(host.section(
+        "effects-keyframes",
+        translate(StrKey::Keyframes, locale),
+        keyframes,
+    ));
 
     // Transition overlapping this clip: exact duration scrub (kept from the
     // old effects tab; the video tab also edits the transition at the
@@ -269,7 +292,7 @@ pub(crate) fn tab(
             && t.at.as_ticks() <= sel.start + sel.duration.max(0)
     }) {
         let row = insp_row(&theme)
-            .child(field_label("Duration"))
+            .child(field_label(translate(StrKey::Duration, locale)))
             .child(scrub_number(
                 ("insp-transition", 0),
                 editor,
@@ -279,7 +302,8 @@ pub(crate) fn tab(
                 },
                 format!("{:.2}s", tr.duration.as_ticks() as f64 / 120_000.0),
             ));
-        column = column.child(host.section("transition", "Transition", row));
+        column =
+            column.child(host.section("transition", translate(StrKey::Transition, locale), row));
     }
 
     // Applied effect types.
@@ -287,7 +311,7 @@ pub(crate) fn tab(
         column = column.child(
             host.section(
                 "effects-applied",
-                "Effects",
+                translate(StrKey::EffectsLabel, locale),
                 div().flex().flex_wrap().gap_1().children(
                     sel.effects
                         .iter()
@@ -299,4 +323,22 @@ pub(crate) fn tab(
 
     column = overlays::rows(column, host, sel);
     column.into_any_element()
+}
+
+/// Localized label for a keyframe property row (`AnchorX/AnchorY` rows are
+/// not shown in the lane today, so they keep their debug name).
+fn anim_prop_label(prop: vicut_core::AnimProp, locale: Locale) -> String {
+    let key = match prop {
+        vicut_core::AnimProp::Opacity => StrKey::Opacity,
+        vicut_core::AnimProp::Scale => StrKey::Scale,
+        vicut_core::AnimProp::ScaleX => StrKey::ScaleX,
+        vicut_core::AnimProp::ScaleY => StrKey::ScaleY,
+        vicut_core::AnimProp::X => StrKey::PositionX,
+        vicut_core::AnimProp::Y => StrKey::PositionY,
+        vicut_core::AnimProp::Rotation => StrKey::Rotation,
+        vicut_core::AnimProp::AnchorX | vicut_core::AnimProp::AnchorY => {
+            return format!("{prop:?}");
+        }
+    };
+    translate(key, locale).to_string()
 }

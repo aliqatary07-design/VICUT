@@ -1,6 +1,7 @@
 //! Mask, chroma-key, and 3D LUT sections for the effects tab.
 
 use gpui::{Div, SharedString, div, prelude::*};
+use vicut_text::{StrKey, translate};
 
 use crate::components::{Badge, BadgeVariant, Button, ButtonSize, IconName, Label};
 
@@ -8,6 +9,7 @@ use super::helpers::{SectionHost, SelectedClip, field_label, insp_button, insp_i
 
 pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
     let theme = host.theme;
+    let locale = host.locale;
     let editor = host.editor.clone();
     let track_id = sel.track_id.clone();
     let clip_id = sel.clip_id.clone();
@@ -39,7 +41,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             };
             mask_body = mask_body.child(
                 insp_row(&theme)
-                    .child(field_label("Feather"))
+                    .child(field_label(translate(StrKey::Feather, locale)))
                     .child(Label::new(format!("{:.2}", mask.feather)).muted())
                     .child(insp_button(
                         format!("insp-mask-feather-m-{clip_id}"),
@@ -60,7 +62,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             );
             mask_body = mask_body.child(
                 insp_row(&theme)
-                    .child(field_label("Rotation"))
+                    .child(field_label(translate(StrKey::Rotation, locale)))
                     .child(Label::new(format!("{:.0}°", mask.rotation)).muted())
                     .child(insp_button(
                         format!("insp-mask-rotation-m-{clip_id}"),
@@ -83,9 +85,9 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
                 insp_row(&theme)
                     .child(
                         Label::new(if mask.invert {
-                            "Mask: inverted"
+                            translate(StrKey::InvertMask, locale)
                         } else {
-                            "Mask: normal"
+                            translate(StrKey::NormalMask, locale)
                         })
                         .muted(),
                     )
@@ -96,7 +98,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
                         } else {
                             IconName::Eye
                         },
-                        "Invert mask",
+                        translate(StrKey::InvertMaskToggle, locale),
                         mask.invert,
                         editor.clone(),
                         {
@@ -113,7 +115,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
                     .child(insp_icon(
                         format!("insp-mask-remove-{clip_id}"),
                         IconName::Close,
-                        "Remove mask",
+                        translate(StrKey::RemoveMask, locale),
                         false,
                         editor.clone(),
                         {
@@ -128,7 +130,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             mask_body = mask_body.child(insp_icon(
                 format!("insp-mask-add-{clip_id}"),
                 IconName::Plus,
-                "Add mask",
+                translate(StrKey::AddMask, locale),
                 false,
                 editor.clone(),
                 {
@@ -154,7 +156,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             ));
         }
     }
-    column = column.child(host.section("effects-mask", "Mask", mask_body));
+    column = column.child(host.section("effects-mask", translate(StrKey::Mask, locale), mask_body));
 
     // Chroma key.
     let mut chroma_body = div().flex().flex_col().gap_1();
@@ -168,7 +170,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
         let smooth_up = (smoothness + 0.05).clamp(0.0, 1.0);
         chroma_body = chroma_body.child(
             insp_row(&theme)
-                .child(field_label("Similarity"))
+                .child(field_label(translate(StrKey::Similarity, locale)))
                 .child(Label::new(format!("{similarity:.2}")).muted())
                 .child(insp_button(
                     format!("insp-chroma-sim-m-{clip_id}"),
@@ -199,7 +201,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
         );
         chroma_body = chroma_body.child(
             insp_row(&theme)
-                .child(field_label("Smoothness"))
+                .child(field_label(translate(StrKey::Smoothness, locale)))
                 .child(Label::new(format!("{smoothness:.2}")).muted())
                 .child(insp_button(
                     format!("insp-chroma-smooth-m-{clip_id}"),
@@ -234,15 +236,19 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
         );
         chroma_body = chroma_body.child(
             insp_row(&theme)
-                .child(field_label("Key color"))
+                .child(field_label(translate(StrKey::KeyColor, locale)))
                 .child(
-                    Badge::new(key_hex.clone().unwrap_or_else(|| "none".to_string()))
-                        .variant(BadgeVariant::Secondary),
+                    Badge::new(
+                        key_hex
+                            .clone()
+                            .unwrap_or_else(|| translate(StrKey::None, locale).to_string()),
+                    )
+                    .variant(BadgeVariant::Secondary),
                 )
                 .child(insp_icon(
                     format!("insp-chroma-remove-{clip_id}"),
                     IconName::Close,
-                    "Remove chroma key",
+                    translate(StrKey::RemoveChroma, locale),
                     false,
                     editor.clone(),
                     {
@@ -256,7 +262,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
         chroma_body = chroma_body.child(insp_icon(
             format!("insp-chroma-add-{clip_id}"),
             IconName::Plus,
-            "Add chroma key",
+            translate(StrKey::AddChroma, locale),
             false,
             editor.clone(),
             {
@@ -266,15 +272,19 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             },
         ));
     }
-    column = column.child(host.section("effects-chroma", "Chroma Key", chroma_body));
+    column = column.child(host.section(
+        "effects-chroma",
+        translate(StrKey::ChromaKey, locale),
+        chroma_body,
+    ));
 
     // 3D LUT.
     let mut lut_body = div().flex().flex_col().gap_1();
     lut_body = lut_body.child(
         insp_row(&theme).child(
             Badge::new(match &sel.lut {
-                Some(data) => format!("{}³ loaded", data.size),
-                None => "None".to_string(),
+                Some(data) => format!("{}³ {}", data.size, translate(StrKey::Loaded, locale)),
+                None => translate(StrKey::None, locale).to_string(),
             })
             .variant(BadgeVariant::Secondary),
         ),
@@ -287,7 +297,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             .child(
                 Button::new(
                     SharedString::from(format!("insp-lut-load-{clip_id}")),
-                    "Load .cube…",
+                    translate(StrKey::LutLoad, locale),
                 )
                 .size(ButtonSize::XSmall)
                 .on_click({
@@ -307,7 +317,7 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
             .child(insp_icon(
                 format!("insp-lut-clear-{clip_id}"),
                 IconName::Close,
-                "Clear LUT",
+                translate(StrKey::LutClear, locale),
                 false,
                 editor.clone(),
                 {
@@ -317,5 +327,9 @@ pub(crate) fn rows(column: Div, host: &SectionHost, sel: &SelectedClip) -> Div {
                 },
             )),
     );
-    column.child(host.section("effects-lut", "3D LUT", lut_body))
+    column.child(host.section(
+        "effects-lut",
+        translate(StrKey::ThreeDLut, locale),
+        lut_body,
+    ))
 }

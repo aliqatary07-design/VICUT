@@ -10,8 +10,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight, Hsla,
-    MouseButton, ObjectFit, SharedString, Subscription, Window, div, img, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, Focusable, FontWeight, Hsla,
+    MouseButton, ObjectFit, Pixels, Point, SharedString, Subscription, Window, div, img,
+    prelude::*, px,
 };
 use vicut_core::{CaptionCue, ColorGrade, TransitionType};
 
@@ -23,6 +24,7 @@ use crate::dialogs;
 use crate::editor::{EditorState, TextPresetKind};
 use crate::media::{DesktopAsset, MediaKind};
 use crate::theme::{ActiveTheme, Radii, SemanticColors};
+use crate::timeline_state::AssetDrag;
 
 /// Ticks per second in the core time base (display formatting only).
 const TICKS_PER_SECOND: f64 = 120_000.0;
@@ -71,14 +73,15 @@ impl BrowserSection {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self, locale: vicut_text::Locale) -> &'static str {
+        use vicut_text::StrKey;
         match self {
-            Self::Media => "Media",
-            Self::Audio => "Audio",
-            Self::Text => "Text",
-            Self::Transitions => "Transitions",
-            Self::Effects => "Effects",
-            Self::Captions => "Captions",
+            Self::Media => vicut_text::translate(StrKey::Media, locale),
+            Self::Audio => vicut_text::translate(StrKey::AudioTab, locale),
+            Self::Text => vicut_text::translate(StrKey::TextTab, locale),
+            Self::Transitions => vicut_text::translate(StrKey::Transitions, locale),
+            Self::Effects => vicut_text::translate(StrKey::EffectsTab, locale),
+            Self::Captions => vicut_text::translate(StrKey::Captions, locale),
         }
     }
 
@@ -115,7 +118,13 @@ pub(crate) struct Browser {
 impl Browser {
     pub(crate) fn new(editor: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
-        let search_input: Entity<TextInput> = cx.new(|cx| TextInput::new(cx, "Search"));
+        let locale = editor.read(cx).settings.locale();
+        let search_input: Entity<TextInput> = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                vicut_text::translate(vicut_text::StrKey::Search, locale),
+            )
+        });
         let cancel_target = search_input.clone();
         search_input.update(cx, |input, _cx| {
             input.set_handlers(
@@ -157,7 +166,8 @@ impl Browser {
         self.editor.update(cx, |editor, cx| {
             editor.settings.browser_view = view.to_string();
             if !editor.settings.save() {
-                editor.status = "Settings could not be saved to disk.".to_string();
+                let message = editor.t(vicut_text::StrKey::SettingsSaveFailed).to_string();
+                editor.status = message;
             }
             cx.notify();
         });
@@ -169,7 +179,8 @@ impl Browser {
         self.editor.update(cx, |editor, cx| {
             editor.settings.left_rail_open = !editor.settings.left_rail_open;
             if !editor.settings.save() {
-                editor.status = "Settings could not be saved to disk.".to_string();
+                let message = editor.t(vicut_text::StrKey::SettingsSaveFailed).to_string();
+                editor.status = message;
             }
             cx.notify();
         });
@@ -274,11 +285,14 @@ fn matches_query(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(query)
 }
 
-fn kind_badge(kind: MediaKind) -> Badge {
+fn kind_badge(kind: MediaKind, locale: vicut_text::Locale) -> Badge {
+    use vicut_text::StrKey;
     match kind {
-        MediaKind::Video => Badge::new("video"),
-        MediaKind::Image => Badge::new("image").variant(BadgeVariant::Secondary),
-        MediaKind::Audio => Badge::new("audio").variant(BadgeVariant::Outline),
+        MediaKind::Video => Badge::new(vicut_text::translate(StrKey::VideoTab, locale)),
+        MediaKind::Image => Badge::new(vicut_text::translate(StrKey::Image, locale))
+            .variant(BadgeVariant::Secondary),
+        MediaKind::Audio => Badge::new(vicut_text::translate(StrKey::AudioTab, locale))
+            .variant(BadgeVariant::Outline),
     }
 }
 
@@ -304,18 +318,19 @@ fn is_probing(asset: &DesktopAsset) -> bool {
     asset.kind != MediaKind::Image && asset.duration_ticks == 0 && !asset.missing
 }
 
-fn asset_badges(asset: &DesktopAsset) -> Vec<AnyElement> {
+fn asset_badges(asset: &DesktopAsset, locale: vicut_text::Locale) -> Vec<AnyElement> {
+    use vicut_text::StrKey;
     let mut badges = Vec::new();
     if asset.missing {
         badges.push(
-            Badge::new("Missing")
+            Badge::new(vicut_text::translate(StrKey::Missing, locale))
                 .variant(BadgeVariant::Destructive)
                 .into_any_element(),
         );
     }
     if is_probing(asset) {
         badges.push(
-            Badge::new("Probing…")
+            Badge::new(vicut_text::translate(StrKey::Probing, locale))
                 .variant(BadgeVariant::Secondary)
                 .into_any_element(),
         );
@@ -327,6 +342,7 @@ fn relink_button(
     asset: &DesktopAsset,
     index: usize,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> Option<AnyElement> {
     if !asset.missing {
         return None;
@@ -334,12 +350,15 @@ fn relink_button(
     let relink_editor = editor.clone();
     let relink_id = asset.id.clone();
     Some(
-        Button::new(("browser-relink", index), "Relink…")
-            .size(ButtonSize::XSmall)
-            .on_click(move |_: &ClickEvent, _, cx| {
-                dialogs::relink_asset_dialog(relink_editor.clone(), relink_id.clone(), cx);
-            })
-            .into_any_element(),
+        Button::new(
+            ("browser-relink", index),
+            vicut_text::translate(vicut_text::StrKey::Relink, locale),
+        )
+        .size(ButtonSize::XSmall)
+        .on_click(move |_: &ClickEvent, _, cx| {
+            dialogs::relink_asset_dialog(relink_editor.clone(), relink_id.clone(), cx);
+        })
+        .into_any_element(),
     )
 }
 
@@ -350,7 +369,9 @@ fn asset_actions(
     asset: &DesktopAsset,
     index: usize,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> (AnyElement, AnyElement) {
+    use vicut_text::StrKey;
     let place_editor = editor.clone();
     let place_id = asset.id.clone();
     let remove_editor = editor.clone();
@@ -359,7 +380,7 @@ fn asset_actions(
     let place = IconButton::new(
         ("browser-place", index),
         IconName::Plus,
-        "Place on timeline",
+        vicut_text::translate(StrKey::PlaceOnTimeline, locale),
     )
     .disabled(is_probing(asset))
     .on_click(move |_: &ClickEvent, _, cx| {
@@ -376,7 +397,7 @@ fn asset_actions(
     let remove = IconButton::new(
         ("browser-remove", index),
         IconName::Delete,
-        "Remove from bin",
+        vicut_text::translate(StrKey::RemoveFromBin, locale),
     )
     .on_click(move |_: &ClickEvent, _, cx| {
         let id = remove_id.clone();
@@ -398,6 +419,85 @@ fn icon_with_tooltip(
     div().id(id).tooltip(tooltip(label)).child(button)
 }
 
+// -- drag sources -------------------------------------------------------------
+
+/// Floating card that follows the cursor while a library card is dragged
+/// onto the timeline. Kept free of ids, cursors and listeners so it never
+/// steals a hitbox from the lane underneath it.
+struct AssetDragPreview {
+    label: SharedString,
+    icon: IconName,
+    tint: Hsla,
+}
+
+impl AssetDragPreview {
+    fn for_drag(drag: &AssetDrag, colors: SemanticColors) -> Self {
+        let (icon, tint) = match drag {
+            AssetDrag::Asset { kind, .. } => {
+                (asset_kind_icon(*kind), asset_kind_color(*kind, colors))
+            }
+            AssetDrag::TextPreset { .. } => (IconName::Text, colors.clip_text),
+            AssetDrag::Transition { .. } => (IconName::Transitions, colors.clip_transition),
+            AssetDrag::Effect { .. } => (IconName::Effects, colors.clip_effect),
+        };
+        Self {
+            label: drag.label().clone(),
+            icon,
+            tint,
+        }
+    }
+}
+
+impl Render for AssetDragPreview {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = window.theme();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(theme.radii.md)
+            .border_1()
+            .border_color(self.tint)
+            .bg(theme.colors.panel_elevated)
+            .text_color(theme.colors.foreground)
+            .text_size(px(11.0))
+            .shadow_md()
+            .child(Icon::new(self.icon).size(14.0).color(self.tint))
+            .child(self.label.clone())
+    }
+}
+
+/// `on_drag` constructor shared by every library drag source.
+fn drag_preview_constructor()
+-> impl Fn(&AssetDrag, Point<Pixels>, &mut Window, &mut App) -> Entity<AssetDragPreview> + 'static {
+    |drag, _offset, window, cx| {
+        let preview = AssetDragPreview::for_drag(drag, window.theme().colors);
+        cx.new(|_| preview)
+    }
+}
+
+/// Payload for a bin asset tile/row.
+fn asset_drag(asset: &DesktopAsset) -> AssetDrag {
+    AssetDrag::Asset {
+        asset_id: asset.id.clone().into(),
+        kind: asset.kind,
+        label: asset.name.clone().into(),
+    }
+}
+
+/// Place / relink / remove controls, wrapped so pressing them never arms
+/// the card's drag: the wrapper swallows the left mouse-down before it
+/// bubbles to the `on_drag` listener on the card.
+fn no_drag_zone() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 // -- media / audio sections ----------------------------------------------------
 
 fn media_tile(
@@ -406,9 +506,10 @@ fn media_tile(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let group = SharedString::from(format!("media-tile-{index}"));
-    let (place, remove) = asset_actions(asset, index, editor);
+    let (place, remove) = asset_actions(asset, index, editor, locale);
 
     let thumb = match &asset.thumbnail {
         Some(image) => img(image.clone())
@@ -430,6 +531,7 @@ fn media_tile(
     };
 
     div()
+        .id(("media-tile", index))
         .flex()
         .flex_col()
         .flex_basis(px(92.0))
@@ -443,6 +545,11 @@ fn media_tile(
         .overflow_hidden()
         .group(group.clone())
         .hover(move |style| style.border_color(colors.primary))
+        .when(!is_probing(asset), |this| {
+            // A/V assets whose probe has not landed yet cannot be placed
+            // (see `is_probing`), so they cannot be dragged either.
+            this.on_drag(asset_drag(asset), drag_preview_constructor())
+        })
         .child(
             div()
                 .relative()
@@ -471,12 +578,10 @@ fn media_tile(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap_2()
                         .bg(colors.overlay_scrim)
                         .opacity(0.0)
                         .group_hover(group, |style| style.opacity(1.0))
-                        .child(place)
-                        .child(remove),
+                        .child(no_drag_zone().child(place).child(remove)),
                 ),
         )
         .child(
@@ -499,11 +604,12 @@ fn media_tile(
                         .flex_wrap()
                         .items_center()
                         .gap_1()
-                        .children(asset_badges(asset)),
+                        .children(asset_badges(asset, locale)),
                 )
-                .when_some(relink_button(asset, index, editor), |this, button| {
-                    this.child(button)
-                }),
+                .when_some(
+                    relink_button(asset, index, editor, locale),
+                    |this, button| this.child(button),
+                ),
         )
         .into_any_element()
 }
@@ -567,9 +673,18 @@ fn media_row(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
-    let (place, remove) = asset_actions(asset, index, editor);
+    let (place, remove) = asset_actions(asset, index, editor, locale);
+    let actions = no_drag_zone()
+        .when_some(
+            relink_button(asset, index, editor, locale),
+            |this, button| this.child(button),
+        )
+        .child(place)
+        .child(remove);
     div()
+        .id(("media-row", index))
         .flex()
         .items_center()
         .gap_2()
@@ -582,13 +697,12 @@ fn media_row(
         .hover(move |style| style.border_color(colors.primary))
         .child(asset_thumb(asset, colors, radii, 48.0, 28.0))
         .child(asset_name_block(asset, colors))
-        .child(kind_badge(asset.kind))
-        .children(asset_badges(asset))
-        .when_some(relink_button(asset, index, editor), |this, button| {
-            this.child(button)
+        .child(kind_badge(asset.kind, locale))
+        .children(asset_badges(asset, locale))
+        .child(actions)
+        .when(!is_probing(asset), |this| {
+            this.on_drag(asset_drag(asset), drag_preview_constructor())
         })
-        .child(place)
-        .child(remove)
         .into_any_element()
 }
 
@@ -639,9 +753,18 @@ fn audio_row(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
-    let (place, remove) = asset_actions(asset, index, editor);
+    let (place, remove) = asset_actions(asset, index, editor, locale);
+    let actions = no_drag_zone()
+        .when_some(
+            relink_button(asset, index, editor, locale),
+            |this, button| this.child(button),
+        )
+        .child(place)
+        .child(remove);
     div()
+        .id(("audio-row", index))
         .flex()
         .items_center()
         .gap_2()
@@ -659,12 +782,11 @@ fn audio_row(
                 Badge::new(format_duration(asset.duration_ticks)).variant(BadgeVariant::Secondary),
             )
         })
-        .children(asset_badges(asset))
-        .when_some(relink_button(asset, index, editor), |this, button| {
-            this.child(button)
+        .children(asset_badges(asset, locale))
+        .child(actions)
+        .when(!is_probing(asset), |this| {
+            this.on_drag(asset_drag(asset), drag_preview_constructor())
         })
-        .child(place)
-        .child(remove)
         .into_any_element()
 }
 
@@ -675,6 +797,7 @@ fn media_section(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let filtered: Vec<&DesktopAsset> = assets
         .iter()
@@ -682,12 +805,13 @@ fn media_section(
         .collect();
     if filtered.is_empty() {
         return asset_empty(
-            "media",
+            vicut_text::translate(vicut_text::StrKey::NoMediaYet, locale),
             IconName::Media,
-            "Import files to begin. Clips placed from the bin appear on the timeline.",
+            vicut_text::translate(vicut_text::StrKey::ImportFilesHint, locale),
             query,
             Some(editor),
             colors,
+            locale,
         );
     }
     if grid {
@@ -700,7 +824,7 @@ fn media_section(
                 filtered
                     .iter()
                     .enumerate()
-                    .map(|(index, asset)| media_tile(*asset, index, colors, radii, editor)),
+                    .map(|(index, asset)| media_tile(*asset, index, colors, radii, editor, locale)),
             )
             .into_any_element()
     } else {
@@ -713,7 +837,7 @@ fn media_section(
                 filtered
                     .iter()
                     .enumerate()
-                    .map(|(index, asset)| media_row(*asset, index, colors, radii, editor)),
+                    .map(|(index, asset)| media_row(*asset, index, colors, radii, editor, locale)),
             )
             .into_any_element()
     }
@@ -725,6 +849,7 @@ fn audio_section(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let filtered: Vec<&DesktopAsset> = assets
         .iter()
@@ -732,12 +857,13 @@ fn audio_section(
         .collect();
     if filtered.is_empty() {
         return asset_empty(
-            "audio",
+            vicut_text::translate(vicut_text::StrKey::NoAudioYet, locale),
             IconName::Audio,
-            "Import audio files to place them on the timeline.",
+            vicut_text::translate(vicut_text::StrKey::ImportAudioHint, locale),
             query,
             Some(editor),
             colors,
+            locale,
         );
     }
     div()
@@ -749,21 +875,29 @@ fn audio_section(
             filtered
                 .iter()
                 .enumerate()
-                .map(|(index, asset)| audio_row(*asset, index, colors, radii, editor)),
+                .map(|(index, asset)| audio_row(*asset, index, colors, radii, editor, locale)),
         )
         .into_any_element()
 }
 
 // -- text / transitions / effects / captions ----------------------------------
 
-const TEXT_PRESETS: [(TextPresetKind, &str, &str); 3] = [
-    (TextPresetKind::Title, "Title", "Bold statement text"),
+const TEXT_PRESETS: [(TextPresetKind, vicut_text::StrKey, vicut_text::StrKey); 3] = [
+    (
+        TextPresetKind::Title,
+        vicut_text::StrKey::Title,
+        vicut_text::StrKey::TitleHint,
+    ),
     (
         TextPresetKind::LowerThird,
-        "Lower Third",
-        "Name and role strip",
+        vicut_text::StrKey::LowerThird,
+        vicut_text::StrKey::LowerThirdHint,
     ),
-    (TextPresetKind::Subtitle, "Subtitle", "Caption-style line"),
+    (
+        TextPresetKind::Subtitle,
+        vicut_text::StrKey::Subtitle,
+        vicut_text::StrKey::SubtitleHint,
+    ),
 ];
 
 fn text_section(
@@ -771,14 +905,23 @@ fn text_section(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let filtered: Vec<(TextPresetKind, &'static str, &'static str)> = TEXT_PRESETS
         .iter()
-        .filter(|entry| matches_query(entry.1, query) || matches_query(entry.2, query))
-        .copied()
+        .map(|(kind, name, description)| {
+            (
+                *kind,
+                vicut_text::translate(*name, locale),
+                vicut_text::translate(*description, locale),
+            )
+        })
+        .filter(|(_, name, description)| {
+            matches_query(name, query) || matches_query(description, query)
+        })
         .collect();
     if filtered.is_empty() {
-        return no_matches(query, colors);
+        return no_matches(query, colors, locale);
     }
     div()
         .flex()
@@ -805,6 +948,13 @@ fn text_section(
                         .hover(move |style| {
                             style.bg(colors.accent_tint).border_color(colors.primary)
                         })
+                        .on_drag(
+                            AssetDrag::TextPreset {
+                                kind,
+                                label: SharedString::new_static(name),
+                            },
+                            drag_preview_constructor(),
+                        )
                         .on_click(move |_: &ClickEvent, _, cx| {
                             editor.update(cx, |editor, cx| {
                                 if let Err(message) = editor.insert_text_preset(kind) {
@@ -839,15 +989,27 @@ fn text_section(
         .into_any_element()
 }
 
-const TRANSITIONS: [(TransitionType, &str, &str); 4] = [
-    (TransitionType::Fade, "Fade", "Blends opacity"),
+const TRANSITIONS: [(TransitionType, vicut_text::StrKey, vicut_text::StrKey); 4] = [
+    (
+        TransitionType::Fade,
+        vicut_text::StrKey::Fade,
+        vicut_text::StrKey::BlendsOpacity,
+    ),
     (
         TransitionType::CrossDissolve,
-        "Dissolve",
-        "Crossfades both sides",
+        vicut_text::StrKey::Dissolve,
+        vicut_text::StrKey::CrossfadesBothSides,
     ),
-    (TransitionType::Wipe, "Wipe", "Directional reveal"),
-    (TransitionType::Slide, "Slide", "Pushes into frame"),
+    (
+        TransitionType::Wipe,
+        vicut_text::StrKey::Wipe,
+        vicut_text::StrKey::DirectionalReveal,
+    ),
+    (
+        TransitionType::Slide,
+        vicut_text::StrKey::ToolSlide,
+        vicut_text::StrKey::PushesIntoFrame,
+    ),
 ];
 
 fn transitions_section(
@@ -855,14 +1017,23 @@ fn transitions_section(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let filtered: Vec<(TransitionType, &'static str, &'static str)> = TRANSITIONS
         .iter()
-        .filter(|entry| matches_query(entry.1, query) || matches_query(entry.2, query))
-        .copied()
+        .map(|(transition, name, description)| {
+            (
+                *transition,
+                vicut_text::translate(*name, locale),
+                vicut_text::translate(*description, locale),
+            )
+        })
+        .filter(|(_, name, description)| {
+            matches_query(name, query) || matches_query(description, query)
+        })
         .collect();
     if filtered.is_empty() {
-        return no_matches(query, colors);
+        return no_matches(query, colors, locale);
     }
     div()
         .flex()
@@ -886,6 +1057,13 @@ fn transitions_section(
                     .bg(colors.panel_elevated)
                     .cursor_pointer()
                     .hover(move |style| style.border_color(colors.clip_transition))
+                    .on_drag(
+                        AssetDrag::Transition {
+                            kind: transition,
+                            label: SharedString::new_static(name),
+                        },
+                        drag_preview_constructor(),
+                    )
                     .on_click(move |_: &ClickEvent, _, cx| {
                         editor.update(cx, |editor, cx| {
                             if let Err(message) = editor.apply_transition_to_nearest_cut(transition)
@@ -918,21 +1096,23 @@ enum GradePreset {
 impl GradePreset {
     const ALL: [Self; 4] = [Self::Vivid, Self::Warm, Self::Cool, Self::Reset];
 
-    fn label(self) -> &'static str {
+    fn label(self, locale: vicut_text::Locale) -> &'static str {
+        use vicut_text::StrKey;
         match self {
-            Self::Vivid => "Vivid",
-            Self::Warm => "Warm",
-            Self::Cool => "Cool",
-            Self::Reset => "Reset grade",
+            Self::Vivid => vicut_text::translate(StrKey::Vivid, locale),
+            Self::Warm => vicut_text::translate(StrKey::WarmPreset, locale),
+            Self::Cool => vicut_text::translate(StrKey::CoolPreset, locale),
+            Self::Reset => vicut_text::translate(StrKey::ResetGrade, locale),
         }
     }
 
-    fn description(self) -> &'static str {
+    fn description(self, locale: vicut_text::Locale) -> &'static str {
+        use vicut_text::StrKey;
         match self {
-            Self::Vivid => "Punchy saturation",
-            Self::Warm => "Golden temperature",
-            Self::Cool => "Blue temperature",
-            Self::Reset => "Back to neutral",
+            Self::Vivid => vicut_text::translate(StrKey::PunchySaturation, locale),
+            Self::Warm => vicut_text::translate(StrKey::GoldenTemperature, locale),
+            Self::Cool => vicut_text::translate(StrKey::BlueTemperature, locale),
+            Self::Reset => vicut_text::translate(StrKey::BackToNeutral, locale),
         }
     }
 
@@ -962,15 +1142,17 @@ fn effects_section(
     colors: SemanticColors,
     radii: Radii,
     editor: &Entity<EditorState>,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     let filtered: Vec<GradePreset> = GradePreset::ALL
         .into_iter()
         .filter(|preset| {
-            matches_query(preset.label(), query) || matches_query(preset.description(), query)
+            matches_query(preset.label(locale), query)
+                || matches_query(preset.description(locale), query)
         })
         .collect();
     if filtered.is_empty() {
-        return no_matches(query, colors);
+        return no_matches(query, colors, locale);
     }
     div()
         .flex()
@@ -998,6 +1180,13 @@ fn effects_section(
                 .bg(colors.panel_elevated)
                 .cursor_pointer()
                 .hover(move |style| style.border_color(colors.clip_effect))
+                .on_drag(
+                    AssetDrag::Effect {
+                        grade: preset.grade(),
+                        label: SharedString::new_static(preset.label(locale)),
+                    },
+                    drag_preview_constructor(),
+                )
                 .on_click(move |_: &ClickEvent, _, cx| {
                     editor.update(cx, |editor, cx| {
                         if let Err(message) = editor.set_selected_grade(preset.grade()) {
@@ -1007,8 +1196,8 @@ fn effects_section(
                     });
                 })
                 .child(Icon::new(IconName::Effects).size(18.0).color(accent))
-                .child(Label::new(preset.label()))
-                .child(Label::new(preset.description()).muted())
+                .child(Label::new(preset.label(locale)))
+                .child(Label::new(preset.description(locale)).muted())
         }))
         .into_any_element()
 }
@@ -1018,23 +1207,30 @@ fn captions_section(
     query: &str,
     colors: SemanticColors,
     radii: Radii,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     if captions.is_empty() {
-        return EmptyState::new("No captions yet")
-            .icon(
-                Icon::new(IconName::Captions)
-                    .size(24.0)
-                    .color(colors.muted_foreground),
-            )
-            .description("Captions added to the project appear here.")
-            .into_any_element();
+        return EmptyState::new(vicut_text::translate(
+            vicut_text::StrKey::NoCaptionsYet,
+            locale,
+        ))
+        .icon(
+            Icon::new(IconName::Captions)
+                .size(24.0)
+                .color(colors.muted_foreground),
+        )
+        .description(vicut_text::translate(
+            vicut_text::StrKey::NoCaptionsHint,
+            locale,
+        ))
+        .into_any_element();
     }
     let filtered: Vec<&CaptionCue> = captions
         .iter()
         .filter(|cue| matches_query(&cue.text, query))
         .collect();
     if filtered.is_empty() {
-        return no_matches(query, colors);
+        return no_matches(query, colors, locale);
     }
     div()
         .flex()
@@ -1087,39 +1283,46 @@ fn captions_section(
 
 // -- empty states -------------------------------------------------------------
 
-fn no_matches(query: &str, colors: SemanticColors) -> AnyElement {
-    EmptyState::new("No matches")
+fn no_matches(query: &str, colors: SemanticColors, locale: vicut_text::Locale) -> AnyElement {
+    EmptyState::new(vicut_text::translate(vicut_text::StrKey::NoMatches, locale))
         .icon(
             Icon::new(IconName::Search)
                 .size(24.0)
                 .color(colors.muted_foreground),
         )
-        .description(format!("Nothing matches \"{query}\"."))
+        .description(format!(
+            "{} \"{query}\".",
+            vicut_text::translate(vicut_text::StrKey::NothingMatches, locale)
+        ))
         .into_any_element()
 }
 
 fn asset_empty(
-    noun: &str,
+    title: &'static str,
     icon: IconName,
     description: &'static str,
     query: &str,
     import: Option<&Entity<EditorState>>,
     colors: SemanticColors,
+    locale: vicut_text::Locale,
 ) -> AnyElement {
     if !query.is_empty() {
-        return no_matches(query, colors);
+        return no_matches(query, colors, locale);
     }
-    let mut empty = EmptyState::new(format!("No {noun} yet"))
+    let mut empty = EmptyState::new(title)
         .icon(Icon::new(icon).size(24.0).color(colors.muted_foreground))
         .description(description);
     if let Some(editor) = import {
         let import_editor = editor.clone();
         empty = empty.action(
-            Button::new("browser-empty-import", "Import media")
-                .size(ButtonSize::Small)
-                .on_click(move |_: &ClickEvent, _, cx| {
-                    dialogs::import_media_dialog(import_editor.clone(), cx);
-                }),
+            Button::new(
+                "browser-empty-import",
+                vicut_text::translate(vicut_text::StrKey::ImportMedia, locale),
+            )
+            .size(ButtonSize::Small)
+            .on_click(move |_: &ClickEvent, _, cx| {
+                dialogs::import_media_dialog(import_editor.clone(), cx);
+            }),
         );
     }
     empty.into_any_element()
@@ -1134,7 +1337,7 @@ impl Render for Browser {
         let colors = window.theme().colors;
         let radii = window.theme().radii;
 
-        let (left_tab, assets, captions, grid, rail_open) = {
+        let (left_tab, assets, captions, grid, rail_open, locale) = {
             let state = self.editor.read(cx);
             (
                 state.left_tab,
@@ -1142,6 +1345,7 @@ impl Render for Browser {
                 state.project.captions.clone(),
                 state.settings.browser_view != "list",
                 state.settings.left_rail_open,
+                state.settings.locale(),
             )
         };
         if left_tab != self.last_left_tab {
@@ -1184,12 +1388,18 @@ impl Render for Browser {
                     .map(|(index, item)| {
                         icon_with_tooltip(
                             ("browser-rail-tip", index),
-                            item.title(),
-                            IconButton::new(("browser-rail", index), item.icon(), item.title())
-                                .active(item == section)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            item.title(locale),
+                            IconButton::new(
+                                ("browser-rail", index),
+                                item.icon(),
+                                item.title(locale),
+                            )
+                            .active(item == section)
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _window, cx| {
                                     this.select_section(item, cx);
-                                })),
+                                },
+                            )),
                         )
                     }),
             );
@@ -1216,7 +1426,7 @@ impl Render for Browser {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.foreground)
-                            .child(section.title()),
+                            .child(section.title(locale)),
                     )
                     .when(
                         matches!(section, BrowserSection::Media | BrowserSection::Audio),
@@ -1237,25 +1447,32 @@ impl Render for Browser {
                     .gap_1()
                     .child(icon_with_tooltip(
                         "browser-import-tip",
-                        "Import media",
-                        IconButton::new("browser-import", IconName::Import, "Import media")
-                            .on_click(move |_: &ClickEvent, _, cx| {
-                                dialogs::import_media_dialog(import_editor.clone(), cx);
-                            }),
+                        vicut_text::translate(vicut_text::StrKey::ImportMedia, locale),
+                        IconButton::new(
+                            "browser-import",
+                            IconName::Import,
+                            vicut_text::translate(vicut_text::StrKey::ImportMedia, locale),
+                        )
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            dialogs::import_media_dialog(import_editor.clone(), cx);
+                        }),
                     ))
                     .when(section == BrowserSection::Media, |this| {
                         let view = if grid { "list" } else { "grid" };
                         this.child(icon_with_tooltip(
                             "browser-view-tip",
                             if grid {
-                                "Switch to list view"
+                                vicut_text::translate(vicut_text::StrKey::SwitchToList, locale)
                             } else {
-                                "Switch to grid view"
+                                vicut_text::translate(vicut_text::StrKey::SwitchToGrid, locale)
                             },
                             IconButton::new(
                                 "browser-view-toggle",
                                 if grid { IconName::List } else { IconName::Grid },
-                                "Toggle browser view",
+                                vicut_text::translate(
+                                    vicut_text::StrKey::ToggleBrowserView,
+                                    locale,
+                                ),
                             )
                             .on_click(cx.listener(
                                 move |this, _: &ClickEvent, _window, cx| {
@@ -1267,9 +1484,9 @@ impl Render for Browser {
                     .child(icon_with_tooltip(
                         "browser-rail-toggle-tip",
                         if rail_open {
-                            "Hide library rail"
+                            vicut_text::translate(vicut_text::StrKey::HideLibraryRail, locale)
                         } else {
-                            "Show library rail"
+                            vicut_text::translate(vicut_text::StrKey::ShowLibraryRail, locale)
                         },
                         IconButton::new(
                             "browser-rail-toggle",
@@ -1278,7 +1495,7 @@ impl Render for Browser {
                             } else {
                                 IconName::Eye
                             },
-                            "Toggle library rail",
+                            vicut_text::translate(vicut_text::StrKey::ToggleLibraryRail, locale),
                         )
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _window, cx| {
@@ -1313,23 +1530,31 @@ impl Render for Browser {
             .when(!query.is_empty(), |this| {
                 this.child(icon_with_tooltip(
                     "browser-search-clear-tip",
-                    "Clear search",
-                    IconButton::new("browser-search-clear", IconName::Close, "Clear search")
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            clear_input.update(cx, |input, cx| input.set_content("", cx));
-                            let handle = clear_input.read(cx).focus_handle(cx);
-                            window.focus(&handle);
-                        }),
+                    vicut_text::translate(vicut_text::StrKey::ClearSearch, locale),
+                    IconButton::new(
+                        "browser-search-clear",
+                        IconName::Close,
+                        vicut_text::translate(vicut_text::StrKey::ClearSearch, locale),
+                    )
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        clear_input.update(cx, |input, cx| input.set_content("", cx));
+                        let handle = clear_input.read(cx).focus_handle(cx);
+                        window.focus(&handle);
+                    }),
                 ))
             });
 
         let content = match section {
-            BrowserSection::Media => media_section(&assets, &query, grid, colors, radii, &editor),
-            BrowserSection::Audio => audio_section(&assets, &query, colors, radii, &editor),
-            BrowserSection::Text => text_section(&query, colors, radii, &editor),
-            BrowserSection::Transitions => transitions_section(&query, colors, radii, &editor),
-            BrowserSection::Effects => effects_section(&query, colors, radii, &editor),
-            BrowserSection::Captions => captions_section(&captions, &query, colors, radii),
+            BrowserSection::Media => {
+                media_section(&assets, &query, grid, colors, radii, &editor, locale)
+            }
+            BrowserSection::Audio => audio_section(&assets, &query, colors, radii, &editor, locale),
+            BrowserSection::Text => text_section(&query, colors, radii, &editor, locale),
+            BrowserSection::Transitions => {
+                transitions_section(&query, colors, radii, &editor, locale)
+            }
+            BrowserSection::Effects => effects_section(&query, colors, radii, &editor, locale),
+            BrowserSection::Captions => captions_section(&captions, &query, colors, radii, locale),
         };
 
         let panel = div()

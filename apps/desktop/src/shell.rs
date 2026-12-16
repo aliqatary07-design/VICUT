@@ -130,13 +130,14 @@ impl Shell {
     /// the processor updates `screen` in place; project, media, and Settings
     /// work goes through the same editor entity the workspace uses.
     fn render_home(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
-        let (project_name, has_project, dirty, status) = {
+        let (project_name, has_project, dirty, status, locale) = {
             let editor = self.editor.read(cx);
             (
                 editor.project.name.clone(),
                 editor.file_path.is_some(),
                 editor.dirty,
                 editor.status.clone(),
+                editor.settings.locale(),
             )
         };
         let on_action = cx.processor(|this: &mut Shell, action: HomeAction, _window, cx| {
@@ -145,7 +146,8 @@ impl Shell {
                     if this.editor.read(cx).dirty {
                         // Same guard as Open: never discard unsaved work.
                         this.editor.update(cx, |editor, cx| {
-                            editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                            editor.status =
+                                dialogs::unsaved_changes_msg(editor.settings.locale()).to_string();
                             cx.notify();
                         });
                     } else {
@@ -160,7 +162,8 @@ impl Shell {
                     if this.editor.read(cx).dirty {
                         // Same guard as New: never discard unsaved work.
                         this.editor.update(cx, |editor, cx| {
-                            editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                            editor.status =
+                                dialogs::unsaved_changes_msg(editor.settings.locale()).to_string();
                             cx.notify();
                         });
                     } else {
@@ -182,14 +185,20 @@ impl Shell {
             }
             cx.notify();
         });
-        HomeScreen::new(project_name, has_project, dirty, status, on_action).into_any_element()
+        HomeScreen::new(project_name, has_project, dirty, status, locale, on_action)
+            .into_any_element()
     }
 }
 
 /// Missing-media-engine banner (dismissible): sits under the top bar in the
 /// editor and above the launcher on Home, so engine setup stays reachable
 /// from both screens.
-fn ffmpeg_banner(editor: Entity<EditorState>, colors: SemanticColors) -> impl IntoElement {
+fn ffmpeg_banner(
+    editor: Entity<EditorState>,
+    colors: SemanticColors,
+    locale: vicut_text::Locale,
+) -> impl IntoElement {
+    let t = |key: vicut_text::StrKey| vicut_text::translate(key, locale);
     let banner_download = editor.clone();
     let banner_settings = editor.clone();
     let banner_dismiss = editor;
@@ -203,10 +212,10 @@ fn ffmpeg_banner(editor: Entity<EditorState>, colors: SemanticColors) -> impl In
         .border_b_1()
         .border_color(colors.destructive)
         .bg(colors.card)
-        .child(Label::new("FFmpeg media engine not found — import and export need it.").muted())
+        .child(Label::new(t(vicut_text::StrKey::FfmpegNotFound)).muted())
         .child(div().flex_1())
         .child(
-            Button::new("banner-download", "Download Engine")
+            Button::new("banner-download", t(vicut_text::StrKey::DownloadEngine))
                 .size(ButtonSize::XSmall)
                 .variant(ButtonVariant::Secondary)
                 .on_click(move |_, _, cx| {
@@ -217,7 +226,7 @@ fn ffmpeg_banner(editor: Entity<EditorState>, colors: SemanticColors) -> impl In
                 }),
         )
         .child(
-            Button::new("banner-settings", "Settings")
+            Button::new("banner-settings", t(vicut_text::StrKey::Settings))
                 .size(ButtonSize::XSmall)
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, _, cx| {
@@ -228,14 +237,17 @@ fn ffmpeg_banner(editor: Entity<EditorState>, colors: SemanticColors) -> impl In
                 }),
         )
         .child(
-            IconButton::new("banner-dismiss", IconName::Close, "Dismiss").on_click(
-                move |_, _, cx| {
-                    banner_dismiss.update(cx, |e, cx| {
-                        e.ffmpeg_banner_dismissed = true;
-                        cx.notify();
-                    });
-                },
-            ),
+            IconButton::new(
+                "banner-dismiss",
+                IconName::Close,
+                t(vicut_text::StrKey::Dismiss),
+            )
+            .on_click(move |_, _, cx| {
+                banner_dismiss.update(cx, |e, cx| {
+                    e.ffmpeg_banner_dismissed = true;
+                    cx.notify();
+                });
+            }),
         )
 }
 
@@ -281,7 +293,8 @@ fn toast_kind(message: &str) -> ToastKind {
 /// One Settings row: label + current value + a "Change" button that steps
 /// the value and applies immediately (persist + theme + cache rebuilds).
 fn step_row(
-    label: &'static str,
+    locale: vicut_text::Locale,
+    label: impl Into<gpui::SharedString>,
     value: String,
     button_id: (&'static str, usize),
     editor: Entity<EditorState>,
@@ -300,16 +313,19 @@ fn step_row(
         )
         .child(Label::new(value))
         .child(
-            Button::new(button_id, "Change")
-                .size(ButtonSize::XSmall)
-                .variant(ButtonVariant::Secondary)
-                .on_click(move |_, _, cx| {
-                    editor.update(cx, |editor, cx| {
-                        apply(editor);
-                        editor.apply_settings(cx);
-                        cx.notify();
-                    });
-                }),
+            Button::new(
+                button_id,
+                vicut_text::translate(vicut_text::StrKey::Change, locale),
+            )
+            .size(ButtonSize::XSmall)
+            .variant(ButtonVariant::Secondary)
+            .on_click(move |_, _, cx| {
+                editor.update(cx, |editor, cx| {
+                    apply(editor);
+                    editor.apply_settings(cx);
+                    cx.notify();
+                });
+            }),
         )
 }
 
@@ -398,13 +414,15 @@ fn execute_palette_action(e: &mut EditorState, action: &str) {
         "toggle_scopes" => {
             e.settings.scopes_enabled = !e.settings.scopes_enabled;
             if !e.settings.save() {
-                e.status = "Settings could not be saved to disk.".to_string();
+                let message = e.t(vicut_text::StrKey::SettingsSaveFailed).to_string();
+                e.status = message;
             }
         }
         "toggle_safe_area" => {
             e.settings.safe_area = !e.settings.safe_area;
             if !e.settings.save() {
-                e.status = "Settings could not be saved to disk.".to_string();
+                let message = e.t(vicut_text::StrKey::SettingsSaveFailed).to_string();
+                e.status = message;
             }
         }
         "open_settings" => e.show_settings = true,
@@ -464,8 +482,10 @@ fn palette_commands(e: &EditorState) -> Vec<(String, String, &'static str)> {
 fn context_menu_panel(
     editor: Entity<EditorState>,
     menu: &crate::editor::ContextMenu,
+    locale: vicut_text::Locale,
 ) -> impl IntoElement {
     use crate::editor::ContextMenu;
+    let t = |key: vicut_text::StrKey| vicut_text::translate(key, locale);
 
     /// What the menu was opened on; the row id selects the operation.
     enum Target {
@@ -481,12 +501,12 @@ fn context_menu_panel(
                 clip: clip.clone(),
             },
             vec![
-                MenuItem::new("delete", "Delete").danger(true),
-                MenuItem::new("ripple-delete", "Ripple Delete").danger(true),
-                MenuItem::new("duplicate", "Duplicate"),
-                MenuItem::new("link", "Link Selection"),
-                MenuItem::new("unlink", "Unlink Selection"),
-                MenuItem::new("close", "Close"),
+                MenuItem::new("delete", t(vicut_text::StrKey::Delete)).danger(true),
+                MenuItem::new("ripple-delete", t(vicut_text::StrKey::RippleDelete)).danger(true),
+                MenuItem::new("duplicate", t(vicut_text::StrKey::Duplicate)),
+                MenuItem::new("link", t(vicut_text::StrKey::LinkClips)),
+                MenuItem::new("unlink", t(vicut_text::StrKey::UnlinkClips)),
+                MenuItem::new("close", t(vicut_text::StrKey::Close)),
             ],
         ),
         ContextMenu::Track { track } => (
@@ -494,22 +514,22 @@ fn context_menu_panel(
                 track: track.clone(),
             },
             vec![
-                MenuItem::new("lock", "Lock / Unlock"),
-                MenuItem::new("mute", "Mute / Unmute"),
-                MenuItem::new("solo", "Solo"),
-                MenuItem::new("hide", "Hide / Show"),
-                MenuItem::new("move-up", "Move Up"),
-                MenuItem::new("move-down", "Move Down"),
-                MenuItem::new("remove", "Remove Track").danger(true),
-                MenuItem::new("close", "Close"),
+                MenuItem::new("lock", t(vicut_text::StrKey::LockUnlock)),
+                MenuItem::new("mute", t(vicut_text::StrKey::MuteUnmute)),
+                MenuItem::new("solo", t(vicut_text::StrKey::Solo)),
+                MenuItem::new("hide", t(vicut_text::StrKey::HideShow)),
+                MenuItem::new("move-up", t(vicut_text::StrKey::MoveUp)),
+                MenuItem::new("move-down", t(vicut_text::StrKey::MoveDown)),
+                MenuItem::new("remove", t(vicut_text::StrKey::RemoveTrack)).danger(true),
+                MenuItem::new("close", t(vicut_text::StrKey::Close)),
             ],
         ),
         ContextMenu::Preview => (
             Target::Preview,
             vec![
-                MenuItem::new("safe-area", "Toggle Safe Area"),
-                MenuItem::new("scopes", "Toggle Scopes"),
-                MenuItem::new("close", "Close"),
+                MenuItem::new("safe-area", t(vicut_text::StrKey::ToggleSafeArea)),
+                MenuItem::new("scopes", t(vicut_text::StrKey::ToggleScopes)),
+                MenuItem::new("close", t(vicut_text::StrKey::Close)),
             ],
         ),
     };
@@ -611,9 +631,13 @@ impl Render for Shell {
             format!("{} fps", editor.project.fps.numerator)
         };
         let autosave = if settings.autosave_interval_secs == 0 {
-            "Autosave off".to_string()
+            editor.t(vicut_text::StrKey::AutosaveOff).to_string()
         } else {
-            format!("Autosave {}s", settings.autosave_interval_secs)
+            format!(
+                "{} {}s",
+                editor.t(vicut_text::StrKey::Autosave),
+                settings.autosave_interval_secs
+            )
         };
         // Phase 3 global drag forwarding: scrub/gizmo/pane drags started
         // in panels report every move/up here (registered each render —
@@ -656,7 +680,8 @@ impl Render for Shell {
             0 => {
                 settings_body = settings_body
                     .child(step_row(
-                        "Default FPS",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::DefaultFps),
                         format!("{} fps", settings.default_fps),
                         ("settings-step", 0),
                         self.editor.clone(),
@@ -666,7 +691,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Default resolution",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::DefaultResolution),
                         settings.default_resolution.clone(),
                         ("settings-step", 1),
                         self.editor.clone(),
@@ -679,9 +705,10 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Autosave interval",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::AutosaveInterval),
                         if settings.autosave_interval_secs == 0 {
-                            "Off".to_string()
+                            editor.t(vicut_text::StrKey::Off).to_string()
                         } else {
                             format!("{}s", settings.autosave_interval_secs)
                         },
@@ -693,11 +720,12 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Snap to edits/edges",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::SnapToEdges),
                         if settings.snap_default {
-                            "On".to_string()
+                            editor.t(vicut_text::StrKey::On).to_string()
                         } else {
-                            "Off".to_string()
+                            editor.t(vicut_text::StrKey::Off).to_string()
                         },
                         ("settings-step", 3),
                         self.editor.clone(),
@@ -710,7 +738,8 @@ impl Render for Shell {
             1 => {
                 settings_body = settings_body
                     .child(step_row(
-                        "Preview resolution",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::PreviewResolution),
                         settings.preview_resolution.clone(),
                         ("settings-step", 4),
                         self.editor.clone(),
@@ -723,7 +752,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Media cache",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::MediaCache),
                         format!("{} MB", settings.cache_mb),
                         ("settings-step", 5),
                         self.editor.clone(),
@@ -732,7 +762,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Hardware acceleration",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::HardwareAcceleration),
                         settings.hw_accel.clone(),
                         ("settings-step", 6),
                         self.editor.clone(),
@@ -742,7 +773,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Decode engine",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::DecodeEngine),
                         settings.decode_engine.clone(),
                         ("settings-step", 9),
                         self.editor.clone(),
@@ -754,7 +786,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Proxy disk cap",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::ProxyDiskCap),
                         format!("{} MB", settings.proxy_disk_cap_mb),
                         ("settings-step", 10),
                         self.editor.clone(),
@@ -765,7 +798,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "GPU acceleration",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::GpuAcceleration),
                         settings.gpu_accel.clone(),
                         ("settings-step", 11),
                         self.editor.clone(),
@@ -776,11 +810,12 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Scopes",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::Scopes),
                         if settings.scopes_enabled {
-                            "on".to_string()
+                            editor.t(vicut_text::StrKey::On).to_string()
                         } else {
-                            "off".to_string()
+                            editor.t(vicut_text::StrKey::Off).to_string()
                         },
                         ("settings-step", 12),
                         self.editor.clone(),
@@ -790,17 +825,29 @@ impl Render for Shell {
                     ))
                     .child(
                         Label::new(format!(
-                            "Active decoder: {}{}",
+                            "{}: {}{}",
+                            editor.t(vicut_text::StrKey::ActiveDecoder),
                             editor.decode_engine_active,
                             editor
                                 .proxy_usage_bytes()
                                 .map_or_else(String::new, |bytes| {
-                                    format!(" · Proxy cache {} MB", bytes / 1024 / 1024)
+                                    format!(
+                                        " · {} {} MB",
+                                        editor.t(vicut_text::StrKey::ProxyCache),
+                                        bytes / 1024 / 1024
+                                    )
                                 })
                         ))
                         .muted(),
                     )
-                    .child(Label::new(format!("Active GPU: {}", editor.gpu_engine_active)).muted());
+                    .child(
+                        Label::new(format!(
+                            "{}: {}",
+                            editor.t(vicut_text::StrKey::ActiveGpu),
+                            editor.gpu_engine_active
+                        ))
+                        .muted(),
+                    );
             }
             2 => {
                 let test_editor = self.editor.clone();
@@ -811,9 +858,10 @@ impl Render for Shell {
                     .child(Label::new(editor.ffmpeg_status.clone()).muted())
                     .child(
                         Label::new(format!(
-                            "FFmpeg override: {}",
+                            "{}: {}",
+                            editor.t(vicut_text::StrKey::FfmpegOverride),
                             if settings.ffmpeg_path.trim().is_empty() {
-                                "(auto-detect)".to_string()
+                                editor.t(vicut_text::StrKey::AutoDetect).to_string()
                             } else {
                                 settings.ffmpeg_path.clone()
                             }
@@ -827,36 +875,45 @@ impl Render for Shell {
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("settings-ffmpeg-test", "Test FFmpeg")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Secondary)
-                                    .on_click(move |_, _, cx| {
-                                        test_editor.update(cx, |e, cx| {
-                                            e.check_ffmpeg(cx);
-                                            cx.notify();
-                                        });
-                                    }),
+                                Button::new(
+                                    "settings-ffmpeg-test",
+                                    editor.t(vicut_text::StrKey::TestFfmpeg),
+                                )
+                                .size(ButtonSize::XSmall)
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(move |_, _, cx| {
+                                    test_editor.update(cx, |e, cx| {
+                                        e.check_ffmpeg(cx);
+                                        cx.notify();
+                                    });
+                                }),
                             )
                             .child(
-                                Button::new("settings-ffmpeg-clear", "Clear override")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_click(move |_, _, cx| {
-                                        clear_editor.update(cx, |e, cx| {
-                                            e.settings.ffmpeg_path.clear();
-                                            e.apply_settings(cx);
-                                            cx.notify();
-                                        });
-                                    }),
+                                Button::new(
+                                    "settings-ffmpeg-clear",
+                                    editor.t(vicut_text::StrKey::ClearOverride),
+                                )
+                                .size(ButtonSize::XSmall)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(move |_, _, cx| {
+                                    clear_editor.update(cx, |e, cx| {
+                                        e.settings.ffmpeg_path.clear();
+                                        e.apply_settings(cx);
+                                        cx.notify();
+                                    });
+                                }),
                             ),
                     )
                     .child(
                         Label::new(format!(
-                            "Text font: {}",
+                            "{}: {}",
+                            editor.t(vicut_text::StrKey::TextFont),
                             if settings.text_font_path.trim().is_empty() {
                                 vicut_media::default_font_path()
                                     .map(|path| path.display().to_string())
-                                    .unwrap_or_else(|| "(none found)".to_string())
+                                    .unwrap_or_else(|| {
+                                        editor.t(vicut_text::StrKey::NoneFound).to_string()
+                                    })
                             } else {
                                 settings.text_font_path.clone()
                             }
@@ -870,23 +927,21 @@ impl Render for Shell {
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("settings-font-clear", "Clear font override")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_click(move |_, _, cx| {
-                                        font_editor.update(cx, |e, cx| {
-                                            e.settings.text_font_path.clear();
-                                            e.apply_settings(cx);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Label::new(
-                                    "Used by drawtext export for text clips; set text_font_path in settings.json to override.",
+                                Button::new(
+                                    "settings-font-clear",
+                                    editor.t(vicut_text::StrKey::ClearFontOverride),
                                 )
-                                .muted(),
-                            ),
+                                .size(ButtonSize::XSmall)
+                                .variant(ButtonVariant::Ghost)
+                                .on_click(move |_, _, cx| {
+                                    font_editor.update(cx, |e, cx| {
+                                        e.settings.text_font_path.clear();
+                                        e.apply_settings(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(Label::new(editor.t(vicut_text::StrKey::FontHint)).muted()),
                     )
                     .child(
                         div()
@@ -895,36 +950,35 @@ impl Render for Shell {
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("settings-ffmpeg-download", "Download Media Engine")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Secondary)
-                                    .on_click(move |_, _, cx| {
-                                        download_editor.update(cx, |e, cx| {
-                                            e.download_ffmpeg(cx);
-                                            cx.notify();
-                                        });
-                                    }),
+                                Button::new(
+                                    "settings-ffmpeg-download",
+                                    editor.t(vicut_text::StrKey::DownloadMediaEngine),
+                                )
+                                .size(ButtonSize::XSmall)
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(move |_, _, cx| {
+                                    download_editor.update(cx, |e, cx| {
+                                        e.download_ffmpeg(cx);
+                                        cx.notify();
+                                    });
+                                }),
                             )
                             .child(
                                 Label::new(if editor.engine_download_pending {
-                                    "Downloading…"
+                                    editor.t(vicut_text::StrKey::Downloading)
                                 } else {
-                                    "One-time download to %LOCALAPPDATA%\\VICUT\\bin (slim builds)."
+                                    editor.t(vicut_text::StrKey::DownloadHint)
                                 })
                                 .muted(),
                             ),
                     )
-                    .child(
-                        Label::new(
-                            "Place ffmpeg.exe beside VICUT.exe, set VICUT_FFMPEG, or use tools/ffmpeg/ in dev.",
-                        )
-                        .muted(),
-                    );
+                    .child(Label::new(editor.t(vicut_text::StrKey::FfmpegHint)).muted());
             }
             3 => {
                 settings_body = settings_body
                     .child(step_row(
-                        "Theme",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::Theme),
                         settings.theme.clone(),
                         ("settings-step", 7),
                         self.editor.clone(),
@@ -937,7 +991,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "UI scale",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::UiScale),
                         format!("{:.2}×", settings.ui_scale),
                         ("settings-step", 8),
                         self.editor.clone(),
@@ -957,7 +1012,8 @@ impl Render for Shell {
                 // preferences (rail/inspector/browser/timeline/toasts).
                 settings_body = settings_body
                     .child(step_row(
-                        "Language",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::Language),
                         if settings.locale() == vicut_text::Locale::Ar {
                             "العربية (RTL)".to_string()
                         } else {
@@ -971,7 +1027,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Shortcut preset",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::ShortcutPreset),
                         settings.shortcut_preset.clone(),
                         ("settings-step", 14),
                         self.editor.clone(),
@@ -984,8 +1041,14 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Safe area (9:16)",
-                        if settings.safe_area { "On" } else { "Off" }.to_string(),
+                        editor.settings.locale(),
+                        format!("{} (9:16)", editor.t(vicut_text::StrKey::SafeArea)),
+                        if settings.safe_area {
+                            editor.t(vicut_text::StrKey::On)
+                        } else {
+                            editor.t(vicut_text::StrKey::Off)
+                        }
+                        .to_string(),
                         ("settings-step", 15),
                         self.editor.clone(),
                         |e| {
@@ -993,7 +1056,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Pane layout",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::PaneLayout),
                         format!(
                             "{}×{}×{}",
                             settings.browser_w.round() as i64,
@@ -1009,11 +1073,12 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Inspector panel",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::InspectorPanel),
                         if settings.inspector_open {
-                            "Visible"
+                            editor.t(vicut_text::StrKey::Visible)
                         } else {
-                            "Hidden"
+                            editor.t(vicut_text::StrKey::Hidden)
                         }
                         .to_string(),
                         ("settings-step", 17),
@@ -1023,11 +1088,12 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Left asset rail",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::LeftAssetRail),
                         if settings.left_rail_open {
-                            "Expanded"
+                            editor.t(vicut_text::StrKey::Expanded)
                         } else {
-                            "Collapsed"
+                            editor.t(vicut_text::StrKey::Collapsed)
                         }
                         .to_string(),
                         ("settings-step", 18),
@@ -1037,7 +1103,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Browser view",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::BrowserView),
                         settings.browser_view.clone(),
                         ("settings-step", 19),
                         self.editor.clone(),
@@ -1047,7 +1114,8 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Track height",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::TrackHeight),
                         format!("{:.0} px", settings.timeline_track_height),
                         ("settings-step", 20),
                         self.editor.clone(),
@@ -1059,11 +1127,12 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Follow playhead",
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::FollowPlayhead),
                         if settings.follow_playhead {
-                            "On"
+                            editor.t(vicut_text::StrKey::On)
                         } else {
-                            "Off"
+                            editor.t(vicut_text::StrKey::Off)
                         }
                         .to_string(),
                         ("settings-step", 21),
@@ -1073,8 +1142,14 @@ impl Render for Shell {
                         },
                     ))
                     .child(step_row(
-                        "Toasts",
-                        if settings.show_toasts { "On" } else { "Off" }.to_string(),
+                        editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::Toasts),
+                        if settings.show_toasts {
+                            editor.t(vicut_text::StrKey::On)
+                        } else {
+                            editor.t(vicut_text::StrKey::Off)
+                        }
+                        .to_string(),
                         ("settings-step", 22),
                         self.editor.clone(),
                         |e| {
@@ -1125,7 +1200,8 @@ impl Render for Shell {
                     this.editor.update(cx, |e, cx| {
                         e.settings.inspector_open = !e.settings.inspector_open;
                         if !e.settings.save() {
-                            e.status = "Settings could not be saved to disk.".to_string();
+                            let message = e.t(vicut_text::StrKey::SettingsSaveFailed).to_string();
+                            e.status = message;
                         }
                         cx.notify();
                     });
@@ -1156,13 +1232,23 @@ impl Render for Shell {
                         .border_color(colors.border)
                         .bg(colors.panel)
                         // Back to the launcher; the workspace state is preserved.
-                        .child(div().id("home-tooltip").tooltip(tooltip("Home")).child(
-                            IconButton::new("shell-home", IconName::Home, "Home").on_click(
-                                move |_, window, cx| {
-                                    window.dispatch_action(Box::new(crate::GoHome), cx);
-                                },
-                            ),
-                        ))
+                        .child(
+                            div()
+                                .id("home-tooltip")
+                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Home)))
+                                .child(
+                                    IconButton::new(
+                                        "shell-home",
+                                        IconName::Home,
+                                        editor.t(vicut_text::StrKey::Home),
+                                    )
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            window.dispatch_action(Box::new(crate::GoHome), cx);
+                                        },
+                                    ),
+                                ),
+                        )
                         .child(Label::new("VICUT"))
                         .child({
                             let rename_editor = self.editor.clone();
@@ -1203,42 +1289,60 @@ impl Render for Shell {
                         })
                         .child(div().flex_1())
                         .child(
-                            div().id("undo-tooltip").tooltip(tooltip("Undo")).child(
-                                IconButton::new("shell-undo", IconName::Undo, "Undo")
+                            div()
+                                .id("undo-tooltip")
+                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Undo)))
+                                .child(
+                                    IconButton::new(
+                                        "shell-undo",
+                                        IconName::Undo,
+                                        editor.t(vicut_text::StrKey::Undo),
+                                    )
                                     .disabled(!editor.can_undo())
-                                    .on_click(move |_, _, cx| {
-                                        undo_editor.update(cx, |e, cx| {
-                                            e.undo();
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            undo_editor.update(cx, |e, cx| {
+                                                e.undo();
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
                         )
                         .child(
-                            div().id("redo-tooltip").tooltip(tooltip("Redo")).child(
-                                IconButton::new("shell-redo", IconName::Redo, "Redo")
+                            div()
+                                .id("redo-tooltip")
+                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Redo)))
+                                .child(
+                                    IconButton::new(
+                                        "shell-redo",
+                                        IconName::Redo,
+                                        editor.t(vicut_text::StrKey::Redo),
+                                    )
                                     .disabled(!editor.can_redo())
-                                    .on_click(move |_, _, cx| {
-                                        redo_editor.update(cx, |e, cx| {
-                                            e.redo();
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            redo_editor.update(cx, |e, cx| {
+                                                e.redo();
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
                         )
                         .child(
                             div()
                                 .id("inspector-tooltip")
                                 .tooltip(tooltip(if inspector_open {
-                                    "Hide Inspector"
+                                    editor.t(vicut_text::StrKey::HideInspector)
                                 } else {
-                                    "Show Inspector"
+                                    editor.t(vicut_text::StrKey::ShowInspector)
                                 }))
                                 .child(
                                     IconButton::new(
                                         "shell-inspector",
                                         IconName::List,
-                                        "Toggle Inspector",
+                                        editor.t(vicut_text::StrKey::ToggleInspector),
                                     )
                                     .active(inspector_open)
                                     .on_click(
@@ -1247,9 +1351,10 @@ impl Render for Shell {
                                                 e.settings.inspector_open =
                                                     !e.settings.inspector_open;
                                                 if !e.settings.save() {
-                                                    e.status =
-                                                        "Settings could not be saved to disk."
-                                                            .to_string();
+                                                    let message = e
+                                                        .t(vicut_text::StrKey::SettingsSaveFailed)
+                                                        .to_string();
+                                                    e.status = message;
                                                 }
                                                 cx.notify();
                                             });
@@ -1259,28 +1364,37 @@ impl Render for Shell {
                         )
                         .when(editor.export_state.is_some(), |this| {
                             let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
-                            this.child(Label::new(format!("Exporting {pct:.0}%")).muted())
-                                .child(
-                                    Button::new("shell-export-cancel", "Cancel")
-                                        .size(ButtonSize::XSmall)
-                                        .variant(ButtonVariant::Destructive)
-                                        .on_click(move |_, _, cx| {
-                                            cancel_editor.update(cx, |e, cx| {
-                                                e.cancel_export();
-                                                cx.notify();
-                                            });
-                                        }),
+                            this.child(
+                                Label::new(format!(
+                                    "{} {pct:.0}%",
+                                    editor.t(vicut_text::StrKey::Exporting)
+                                ))
+                                .muted(),
+                            )
+                            .child(
+                                Button::new(
+                                    "shell-export-cancel",
+                                    editor.t(vicut_text::StrKey::Cancel),
                                 )
+                                .size(ButtonSize::XSmall)
+                                .variant(ButtonVariant::Destructive)
+                                .on_click(move |_, _, cx| {
+                                    cancel_editor.update(cx, |e, cx| {
+                                        e.cancel_export();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
                         })
                         .child(
                             div()
                                 .id("settings-tooltip")
-                                .tooltip(tooltip("Settings"))
+                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Settings)))
                                 .child(
                                     IconButton::new(
                                         "shell-settings",
                                         IconName::Settings,
-                                        "Settings",
+                                        editor.t(vicut_text::StrKey::Settings),
                                     )
                                     .on_click(
                                         move |_, _, cx| {
@@ -1293,7 +1407,7 @@ impl Render for Shell {
                                 ),
                         )
                         .child(
-                            Button::new("shell-export", "Export")
+                            Button::new("shell-export", editor.t(vicut_text::StrKey::Export))
                                 .size(ButtonSize::Small)
                                 .on_click(move |_, _, cx| {
                                     dialogs::open_export_modal(export_editor.clone(), cx);
@@ -1301,7 +1415,11 @@ impl Render for Shell {
                         ),
                 )
                 .when(ffmpeg_banner_visible, |this| {
-                    this.child(ffmpeg_banner(self.editor.clone(), colors))
+                    this.child(ffmpeg_banner(
+                        self.editor.clone(),
+                        colors,
+                        editor.settings.locale(),
+                    ))
                 })
                 .child(
                     div()
@@ -1355,9 +1473,9 @@ impl Render for Shell {
                                     div()
                                         .id("timeline-toggle-tooltip")
                                         .tooltip(tooltip(if timeline_collapsed {
-                                            "Expand Timeline"
+                                            editor.t(vicut_text::StrKey::ExpandTimeline)
                                         } else {
-                                            "Collapse Timeline"
+                                            editor.t(vicut_text::StrKey::CollapseTimeline)
                                         }))
                                         .child(
                                             IconButton::new(
@@ -1367,7 +1485,7 @@ impl Render for Shell {
                                                 } else {
                                                     IconName::ChevronDown
                                                 },
-                                                "Toggle Timeline",
+                                                editor.t(vicut_text::StrKey::ToggleTimeline),
                                             )
                                             .size(12.0)
                                             .on_click(
@@ -1380,11 +1498,11 @@ impl Render for Shell {
                                             ),
                                         ),
                                 )
-                                .child(Label::new("Timeline").muted())
+                                .child(Label::new(editor.t(vicut_text::StrKey::Timeline)).muted())
                                 .child(div().flex_1())
                                 .child(
                                     Label::new(if timeline_collapsed {
-                                        "Hidden".to_string()
+                                        editor.t(vicut_text::StrKey::Hidden).to_string()
                                     } else {
                                         format!("{:.0} px", editor.settings.timeline_h)
                                     })
@@ -1427,11 +1545,19 @@ impl Render for Shell {
                 )
             })
             .when(!on_editor_screen && ffmpeg_banner_visible, |this| {
-                this.child(ffmpeg_banner(self.editor.clone(), colors))
+                this.child(ffmpeg_banner(
+                    self.editor.clone(),
+                    colors,
+                    editor.settings.locale(),
+                ))
             })
             .when_some(home, |this, home| this.child(home))
             .when(true, |this| match &editor.context_menu {
-                Some(menu) => this.child(context_menu_panel(self.editor.clone(), menu)),
+                Some(menu) => this.child(context_menu_panel(
+                    self.editor.clone(),
+                    menu,
+                    editor.settings.locale(),
+                )),
                 None => this,
             })
             .when(editor.show_palette, |this| {
@@ -1582,13 +1708,13 @@ impl Render for Shell {
                                         .flex_none()
                                         .items_center()
                                         .gap_2()
-                                        .child(Label::new("Settings"))
+                                        .child(Label::new(editor.t(vicut_text::StrKey::Settings)))
                                         .child(div().flex_1())
                                         .child(
                                             IconButton::new(
                                                 "settings-close",
                                                 IconName::Close,
-                                                "Close Settings",
+                                                editor.t(vicut_text::StrKey::CloseSettings),
                                             )
                                             .on_click(
                                                 move |_, _, cx| {
@@ -1604,11 +1730,11 @@ impl Render for Shell {
                                     TabStrip::new(
                                         "settings-tabs",
                                         [
-                                            "General",
-                                            "Performance",
-                                            "Engine",
-                                            "Appearance",
-                                            "Interface",
+                                            editor.t(vicut_text::StrKey::General),
+                                            editor.t(vicut_text::StrKey::Performance),
+                                            editor.t(vicut_text::StrKey::Engine),
+                                            editor.t(vicut_text::StrKey::Appearance),
+                                            editor.t(vicut_text::StrKey::Interface),
                                         ],
                                         editor.settings_tab,
                                     )

@@ -55,6 +55,7 @@ pub(crate) struct SelectedClip {
 pub(crate) struct SectionHost {
     pub(crate) editor: Entity<EditorState>,
     pub(crate) theme: Theme,
+    pub(crate) locale: vicut_text::Locale,
     weak: WeakEntity<Inspector>,
     expanded: HashSet<&'static str>,
 }
@@ -65,10 +66,12 @@ impl SectionHost {
         theme: Theme,
         weak: WeakEntity<Inspector>,
         expanded: HashSet<&'static str>,
+        locale: vicut_text::Locale,
     ) -> Self {
         Self {
             editor,
             theme,
+            locale,
             weak,
             expanded,
         }
@@ -126,7 +129,7 @@ pub(crate) fn scrub_input_row(state: &EditorState) -> Option<Div> {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(Label::new("Value").muted())
+                .child(Label::new(state.t(vicut_text::StrKey::Value)).muted())
                 .child(div().w(px(140.0)).child(state.scrub_input())),
         )
     } else {
@@ -197,11 +200,12 @@ pub(crate) fn kind_icon(kind: vicut_core::TrackKind) -> IconName {
 }
 
 /// Short human label for a track kind.
-pub(crate) fn kind_label(kind: vicut_core::TrackKind) -> &'static str {
+pub(crate) fn kind_label(kind: vicut_core::TrackKind, locale: vicut_text::Locale) -> &'static str {
+    use vicut_text::StrKey;
     match kind {
-        vicut_core::TrackKind::Audio => "Audio",
-        vicut_core::TrackKind::Overlay => "Overlay",
-        vicut_core::TrackKind::Main => "Video",
+        vicut_core::TrackKind::Audio => vicut_text::translate(StrKey::AudioTab, locale),
+        vicut_core::TrackKind::Overlay => vicut_text::translate(StrKey::Overlay, locale),
+        vicut_core::TrackKind::Main => vicut_text::translate(StrKey::VideoTab, locale),
     }
 }
 
@@ -209,7 +213,7 @@ pub(crate) fn kind_label(kind: vicut_core::TrackKind) -> &'static str {
 /// refusal (locked track, core validation) in the status line.
 pub(crate) fn insp_button(
     id: String,
-    label: &'static str,
+    label: impl Into<SharedString>,
     editor: Entity<EditorState>,
     track_id: String,
     clip_id: String,
@@ -232,7 +236,7 @@ pub(crate) fn insp_button(
 pub(crate) fn insp_icon(
     id: String,
     icon: IconName,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     editor: Entity<EditorState>,
     apply: impl Fn(&mut EditorState) -> Result<(), String> + 'static,

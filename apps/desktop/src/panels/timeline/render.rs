@@ -6,9 +6,11 @@ use vicut_core::MediaTime;
 use crate::components::{EmptyState, Icon, IconName};
 use crate::dialogs;
 use crate::theme::ActiveTheme;
-use crate::timeline_state;
+use crate::timeline_state::{self, AssetDrag};
 
-use super::{HEADER_W, RULER_H, TICKS, TimelinePanel, interactions, lanes, toolbar};
+use super::{
+    HEADER_W, RULER_H, TICKS, TimelinePanel, asset_drop, interactions, lanes, toolbar, track_height,
+};
 
 pub(crate) fn render_panel(
     panel: &mut TimelinePanel,
@@ -19,12 +21,23 @@ pub(crate) fn render_panel(
     let colors = theme.colors;
     let radii = theme.radii;
     let state = panel.editor.read(cx);
+    let locale = state.settings.locale();
     let duration = state.duration_ticks().max(1);
     let px_per_second = state.timeline.px_per_second;
     let track_width = (duration as f64 / TICKS * px_per_second).max(600.0);
     let playhead_px =
         timeline_state::ticks_to_px(state.timeline.playhead_ticks, px_per_second).max(0.0) as f32;
     let selected: Vec<String> = state.timeline.selection.clone();
+
+    // Library-drag hover feedback: the lane column's `can_drop` predicate
+    // refreshes the cell during prepaint, so this frame paints the previous
+    // refresh; once the drag ends the stale value is dropped here.
+    let drop_preview = if cx.has_active_drag() {
+        panel.asset_drop_preview.get()
+    } else {
+        panel.asset_drop_preview.set(None);
+        None
+    };
 
     // Follow the playhead during playback (Settings > follow_playhead):
     // scroll only when it leaves the viewport, and let a manual scroll
@@ -37,8 +50,16 @@ pub(crate) fn render_panel(
         panel.follow_suspended = false;
     }
 
-    let (headers, lanes) =
-        lanes::track_columns(panel, state, colors, radii, px_per_second, &selected, cx);
+    let (headers, lanes) = lanes::track_columns(
+        panel,
+        state,
+        colors,
+        radii,
+        px_per_second,
+        &selected,
+        drop_preview,
+        cx,
+    );
     // Lanes scroll vertically under the fixed header column; shift the
     // headers by the same offset (clipped) so rows stay aligned.
     let scroll_y: f32 = panel.scroll_handle.offset().y.into();
@@ -178,6 +199,18 @@ pub(crate) fn render_panel(
                             }
                         }),
                     )
+                    // Library card drops (Browser -> timeline). The predicate
+                    // accepts every drag so the drop handler can report a
+                    // kind mismatch; it also refreshes the hover cell.
+                    .can_drop(asset_drop::preview_predicate(
+                        &panel.scroll_handle,
+                        &panel.editor,
+                        &panel.asset_drop_preview,
+                    ))
+                    .on_drop::<AssetDrag>(asset_drop::drop_listener(
+                        &panel.scroll_handle,
+                        &panel.editor,
+                    ))
                     .child(
                         div()
                             .relative()
@@ -189,11 +222,40 @@ pub(crate) fn render_panel(
                             .child(lanes)
                             .when(!has_clips, |this| {
                                 this.child(
-                                    EmptyState::new("Timeline is empty").icon(
-                                        Icon::new(IconName::Media).size(24.0),
-                                    ).description(
-                                        "Import media from the Browser, or drop files here, then place them on a track.",
+                                    EmptyState::new(vicut_text::translate(
+                                        vicut_text::StrKey::TimelineIsEmpty,
+                                        locale,
+                                    ))
+                                    .icon(Icon::new(IconName::Media).size(24.0))
+                                    .description(
+                                        vicut_text::translate(
+                                            vicut_text::StrKey::TimelineEmptyHint,
+                                            locale,
+                                        ),
                                     ),
+                                )
+                            })
+                            // Library-drop insertion line: the snapped tick
+                            // (accent when the payload fits the hovered
+                            // lane, warning when the lane kind rejects it).
+                            .when_some(drop_preview, |this, preview| {
+                                let row_h = track_height(&state.settings);
+                                let left =
+                                    timeline_state::ticks_to_px(preview.tick, px_per_second) as f32;
+                                let top = RULER_H + preview.lane as f32 * row_h;
+                                let color = if preview.compatible {
+                                    colors.accent
+                                } else {
+                                    colors.warning
+                                };
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(top))
+                                        .left(px(left))
+                                        .h(px(row_h))
+                                        .w(px(2.0))
+                                        .bg(color),
                                 )
                             })
                             .when_some(snap_line, |this, tick| {
@@ -202,8 +264,9 @@ pub(crate) fn render_panel(
                                         .absolute()
                                         .top(px(0.0))
                                         .bottom(px(0.0))
-                                        .left(px(timeline_state::ticks_to_px(tick, px_per_second)
-                                            as f32))
+                                        .left(px(
+                                            timeline_state::ticks_to_px(tick, px_per_second) as f32
+                                        ))
                                         .w(px(1.0))
                                         .bg(colors.snap_indicator),
                                 )

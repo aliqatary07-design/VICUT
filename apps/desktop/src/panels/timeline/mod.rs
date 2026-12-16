@@ -10,6 +10,7 @@
 //!   Drag math uses window-coordinate deltas, so it is scroll-independent;
 //!   click-to-seek converts through the scroll handle's bounds + offset.
 
+mod asset_drop;
 mod drag;
 mod headers;
 mod interactions;
@@ -17,10 +18,14 @@ mod lanes;
 mod render;
 mod toolbar;
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{Context, Entity, ScrollHandle, Subscription, Window, prelude::*};
 
 use crate::editor::EditorState;
 use crate::settings::AppSettings;
+use crate::timeline_state::AssetDropPreview;
 
 use drag::DragState;
 
@@ -60,6 +65,10 @@ pub(crate) struct TimelinePanel {
     /// Auto-follow paused by a manual scroll during playback; cleared when
     /// the transport stops (Settings → follow_playhead).
     follow_suspended: bool,
+    /// Hover preview for library drags over the lanes, refreshed by the lane
+    /// column's `can_drop` predicate during prepaint and painted on the
+    /// next frame.
+    asset_drop_preview: Rc<Cell<Option<AssetDropPreview>>>,
 }
 
 impl TimelinePanel {
@@ -74,6 +83,7 @@ impl TimelinePanel {
             rubber_start: None,
             rubber_end: None,
             follow_suspended: false,
+            asset_drop_preview: Rc::new(Cell::new(None)),
         }
     }
 }

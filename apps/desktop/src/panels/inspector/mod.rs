@@ -66,13 +66,16 @@ impl Render for Inspector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *window.theme();
         let colors = theme.colors;
+        let state = self.editor.read(cx);
+        let locale = state.settings.locale();
+        let t = |key| vicut_text::translate(key, locale);
         let host = SectionHost::new(
             self.editor.clone(),
             theme,
             cx.weak_entity(),
             self.expanded.clone(),
+            locale,
         );
-        let state = self.editor.read(cx);
         let project = &state.project;
         let tab = state.inspector_tab;
         let selected = clip::snapshot(state);
@@ -81,16 +84,20 @@ impl Render for Inspector {
             (
                 IconName::Grid,
                 project.name.clone(),
-                Some("Project".to_string()),
+                Some(t(vicut_text::StrKey::ProjectTab).to_string()),
             )
         } else if let Some(sel) = selected.as_ref() {
             (
                 kind_icon(sel.track_kind),
                 sel.name.clone(),
-                Some(kind_label(sel.track_kind).to_string()),
+                Some(kind_label(sel.track_kind, locale).to_string()),
             )
         } else {
-            (IconName::Media, "Inspector".to_string(), None)
+            (
+                IconName::Media,
+                t(vicut_text::StrKey::Inspector).to_string(),
+                None,
+            )
         };
 
         let content = match tab {
@@ -144,7 +151,12 @@ impl Render for Inspector {
                     .child(
                         TabStrip::new(
                             ("inspector-tabs", 0usize),
-                            ["Video", "Audio", "Effects", "Project"],
+                            [
+                                t(vicut_text::StrKey::VideoTab),
+                                t(vicut_text::StrKey::AudioTab),
+                                t(vicut_text::StrKey::EffectsTab),
+                                t(vicut_text::StrKey::ProjectTab),
+                            ],
                             tab,
                         )
                         .on_select({

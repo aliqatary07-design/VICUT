@@ -2,6 +2,7 @@
 //! transition (video), plus volume and fades (audio).
 
 use gpui::{AnyElement, Div, Entity, SharedString, div, prelude::*};
+use vicut_text::{Locale, StrKey, translate};
 
 use crate::components::{EmptyState, Icon, IconName, Label, scrub_number};
 use crate::editor::{EditorState, ScrubTarget, TransformField};
@@ -15,11 +16,11 @@ use super::tracks;
 /// Text-content color presets written into the project model. These are
 /// clip content (the rendered caption color), not UI chrome, so they stay
 /// fixed instead of following the theme.
-const TEXT_COLORS: [(&'static str, &'static str, &'static str); 4] = [
-    ("indigo", "Indigo", "#4F46E5"),
-    ("ice", "Ice", "#F8FAFC"),
-    ("amber", "Amber", "#F59E0B"),
-    ("black", "Black", "#000000"),
+const TEXT_COLORS: [(&'static str, StrKey, &'static str); 4] = [
+    ("indigo", StrKey::ColorIndigo, "#4F46E5"),
+    ("ice", StrKey::ColorIce, "#F8FAFC"),
+    ("amber", StrKey::ColorAmber, "#F59E0B"),
+    ("black", StrKey::ColorBlack, "#000000"),
 ];
 
 /// Default caption box fill (clip content, see [`TEXT_COLORS`]).
@@ -100,11 +101,12 @@ pub(crate) fn video_tab(
     selected: Option<&SelectedClip>,
 ) -> AnyElement {
     let Some(sel) = selected else {
-        return EmptyState::new("No clip selected")
+        return EmptyState::new(translate(StrKey::NoClipSelected, host.locale))
             .icon(Icon::new(IconName::Media).size(24.0))
-            .description("Select a clip in the timeline to edit its properties.")
+            .description(translate(StrKey::SelectClipVideoHint, host.locale))
             .into_any_element();
     };
+    let locale = host.locale;
     let theme = host.theme;
     let editor = host.editor.clone();
     let track_id = sel.track_id.clone();
@@ -119,7 +121,7 @@ pub(crate) fn video_tab(
     column = column.child(
         host.section(
             "clip",
-            "Clip",
+            translate(StrKey::Clip, locale),
             div()
                 .flex()
                 .flex_wrap()
@@ -128,7 +130,7 @@ pub(crate) fn video_tab(
                 .child(insp_icon(
                     format!("insp-split-{clip_id}"),
                     IconName::Split,
-                    "Split at playhead",
+                    translate(StrKey::SplitAtPlayhead, locale),
                     false,
                     editor.clone(),
                     {
@@ -140,7 +142,7 @@ pub(crate) fn video_tab(
                 .child(insp_icon(
                     format!("insp-delete-{clip_id}"),
                     IconName::Delete,
-                    "Delete clip",
+                    translate(StrKey::DeleteClip, locale),
                     false,
                     editor.clone(),
                     {
@@ -152,14 +154,14 @@ pub(crate) fn video_tab(
                 .child(insp_icon(
                     format!("insp-link-{clip_id}"),
                     IconName::Link,
-                    "Link selected clips",
+                    translate(StrKey::LinkSelectedClips, locale),
                     false,
                     editor.clone(),
                     move |e| e.link_selected_clips(),
                 ))
                 .child(insp_button(
                     format!("insp-unlink-{clip_id}"),
-                    "Unlink",
+                    translate(StrKey::Unlink, locale),
                     editor.clone(),
                     track_id.clone(),
                     clip_id.clone(),
@@ -170,16 +172,19 @@ pub(crate) fn video_tab(
 
     column = column.child(host.section(
         "transform",
-        "Transform",
-        transform_section(&theme, sel, editor.clone()),
+        translate(StrKey::Transform, locale),
+        transform_section(&theme, sel, editor.clone(), locale),
     ));
-    column =
-        column.child(host.section("speed", "Speed", speed_section(&theme, sel, editor.clone())));
+    column = column.child(host.section(
+        "speed",
+        translate(StrKey::Speed, locale),
+        speed_section(&theme, sel, editor.clone(), locale),
+    ));
 
     if let Some(style) = sel.text.clone() {
         column = column.child(host.section(
             "text",
-            "Text",
+            translate(StrKey::TextTab, locale),
             text_section(state, &theme, &style, editor.clone(), &track_id, &clip_id),
         ));
     }
@@ -187,7 +192,11 @@ pub(crate) fn video_tab(
     if let Some(transition) =
         transition_section(state, project, &theme, editor, &track_id, &clip_id)
     {
-        column = column.child(host.section("transition", "Transition", transition));
+        column = column.child(host.section(
+            "transition",
+            translate(StrKey::Transition, locale),
+            transition,
+        ));
     }
 
     column.into_any_element()
@@ -197,18 +206,19 @@ fn transform_section(
     theme: &crate::theme::Theme,
     sel: &SelectedClip,
     editor: Entity<EditorState>,
+    locale: Locale,
 ) -> Div {
     let mut body = div().flex().flex_col().gap_1();
 
     for (index, (field, label, text)) in [
         (
             TransformField::X,
-            "Position X",
+            translate(StrKey::PositionX, locale),
             format!("{:.0}", sel.transform_x),
         ),
         (
             TransformField::Y,
-            "Position Y",
+            translate(StrKey::PositionY, locale),
             format!("{:.0}", sel.transform_y),
         ),
     ]
@@ -238,7 +248,7 @@ fn transform_section(
     };
     body = body.child(
         insp_row(theme)
-            .child(field_label("Scale"))
+            .child(field_label(translate(StrKey::Scale, locale)))
             .child(div().flex_1().min_w_0().child(scrub_slider(
                 "insp-scale-slider",
                 editor.clone(),
@@ -264,7 +274,7 @@ fn transform_section(
     };
     body = body.child(
         insp_row(theme)
-            .child(field_label("Rotation"))
+            .child(field_label(translate(StrKey::Rotation, locale)))
             .child(div().flex_1().min_w_0().child(scrub_slider(
                 "insp-rotation-slider",
                 editor.clone(),
@@ -290,7 +300,7 @@ fn transform_section(
     };
     body = body.child(
         insp_row(theme)
-            .child(field_label("Opacity"))
+            .child(field_label(translate(StrKey::Opacity, locale)))
             .child(div().flex_1().min_w_0().child(scrub_slider(
                 "insp-opacity-slider",
                 editor.clone(),
@@ -316,11 +326,12 @@ fn speed_section(
     theme: &crate::theme::Theme,
     sel: &SelectedClip,
     editor: Entity<EditorState>,
+    locale: Locale,
 ) -> Div {
     let mut body = div().flex().flex_col().gap_1();
     body = body.child(
         insp_row(theme)
-            .child(field_label("Speed"))
+            .child(field_label(translate(StrKey::Speed, locale)))
             .child(scrub_number(
                 ("insp-speed", 0),
                 editor.clone(),
@@ -361,6 +372,7 @@ fn text_section(
     track_id: &str,
     clip_id: &str,
 ) -> Div {
+    let locale = state.settings.locale();
     let mut body = div().flex().flex_col().gap_1();
     let shown: String = style.text.chars().take(28).collect();
     body = body.child(
@@ -370,11 +382,14 @@ fn text_section(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(Label::new(format!("Text: {shown}"))),
+                    .child(Label::new(format!(
+                        "{}: {shown}",
+                        translate(StrKey::TextContent, locale)
+                    ))),
             )
             .child(insp_button(
                 format!("insp-text-cycle-{clip_id}"),
-                "Cycle",
+                translate(StrKey::Cycle, locale),
                 editor.clone(),
                 track_id.to_string(),
                 clip_id.to_string(),
@@ -406,7 +421,7 @@ fn text_section(
     let size_plus = style.clone();
     body = body.child(
         insp_row(theme)
-            .child(field_label("Size"))
+            .child(field_label(translate(StrKey::Size, locale)))
             .child(Label::new(format!("{}px", style.font_size_px.round() as i64)).muted())
             .child(insp_button(
                 format!("insp-text-size-m-{clip_id}"),
@@ -435,12 +450,12 @@ fn text_section(
     );
 
     let mut color_row = div().flex().flex_wrap().items_center().gap_1();
-    color_row = color_row.child(field_label("Color"));
+    color_row = color_row.child(field_label(translate(StrKey::Color, locale)));
     for (key, label, hex) in TEXT_COLORS {
         let base = style.clone();
         color_row = color_row.child(insp_button(
             format!("insp-text-color-{key}-{clip_id}"),
-            label,
+            translate(label, locale),
             editor.clone(),
             track_id.to_string(),
             clip_id.to_string(),
@@ -481,7 +496,11 @@ fn text_section(
     let box_on = style.background.is_some();
     body = body.child(div().flex().items_center().gap_1().child(insp_button(
         format!("insp-text-box-{clip_id}"),
-        if box_on { "Box: On" } else { "Box: Off" },
+        format!(
+            "{}: {}",
+            translate(StrKey::Box, locale),
+            translate(if box_on { StrKey::On } else { StrKey::Off }, locale)
+        ),
         editor,
         track_id.to_string(),
         clip_id.to_string(),
@@ -511,6 +530,7 @@ fn transition_section(
     track_id: &str,
     clip_id: &str,
 ) -> Option<Div> {
+    let locale = state.settings.locale();
     let (transition_id, duration_ticks) = state.transition_at_playhead()?;
     let at_ticks = project
         .transitions
@@ -522,7 +542,7 @@ fn transition_section(
     let remove_id = transition_id.clone();
 
     let mut row = insp_row(theme)
-        .child(field_label("Duration"))
+        .child(field_label(translate(StrKey::Duration, locale)))
         .child(Label::new(format!("{:.2}s", duration_ticks as f64 / 120_000.0)).muted())
         .child(insp_button(
             format!("insp-transition-m-{transition_id}"),
@@ -543,7 +563,7 @@ fn transition_section(
         .child(insp_icon(
             format!("insp-transition-x-{transition_id}"),
             IconName::Close,
-            "Remove transition",
+            translate(StrKey::RemoveTransition, locale),
             false,
             editor.clone(),
             move |e| e.remove_transition_by_id(&remove_id),
@@ -570,13 +590,18 @@ pub(crate) fn audio_tab(
     selected: Option<&SelectedClip>,
 ) -> AnyElement {
     let theme = host.theme;
+    let locale = host.locale;
     let editor = host.editor.clone();
     let mut column = div().flex().flex_col().gap_2();
-    column = column.child(host.section("audio-tracks", "Tracks", tracks::lane_rows(host, project)));
+    column = column.child(host.section(
+        "audio-tracks",
+        translate(StrKey::Tracks, locale),
+        tracks::lane_rows(host, project),
+    ));
 
     let Some(sel) = selected else {
         return column
-            .child(Label::new("Select a clip to edit volume and fades.").muted())
+            .child(Label::new(translate(StrKey::SelectClipAudioHint, locale)).muted())
             .into_any_element();
     };
 
@@ -587,7 +612,7 @@ pub(crate) fn audio_tab(
     let mut volume = div().flex().flex_col().gap_1();
     volume = volume.child(
         insp_row(&theme)
-            .child(field_label("Volume"))
+            .child(field_label(translate(StrKey::Volume, locale)))
             .child(div().flex_1().min_w_0().child(scrub_slider(
                 "insp-volume-slider",
                 editor.clone(),
@@ -632,16 +657,26 @@ pub(crate) fn audio_tab(
         ));
     }
     volume = volume.child(presets);
-    column = column.child(host.section("audio-volume", "Volume", volume));
+    column = column.child(host.section("audio-volume", translate(StrKey::Volume, locale), volume));
 
     let mut fades = div().flex().flex_col().gap_1();
     if sel.compound {
         // Core gives compound parents no fades of their own.
-        fades = fades.child(Label::new("Compound clip - fades live on its children.").muted());
+        fades = fades.child(Label::new(translate(StrKey::CompoundFadesHint, locale)).muted());
     } else {
         for (key, label, current, other) in [
-            ("in", "Fade In", sel.fade_in, sel.fade_out),
-            ("out", "Fade Out", sel.fade_out, sel.fade_in),
+            (
+                "in",
+                translate(StrKey::FadeIn, locale),
+                sel.fade_in,
+                sel.fade_out,
+            ),
+            (
+                "out",
+                translate(StrKey::FadeOut, locale),
+                sel.fade_out,
+                sel.fade_in,
+            ),
         ] {
             let mut row = insp_row(&theme)
                 .child(field_label(label))
@@ -664,7 +699,7 @@ pub(crate) fn audio_tab(
             fades = fades.child(row);
         }
     }
-    column = column.child(host.section("audio-fades", "Fades", fades));
+    column = column.child(host.section("audio-fades", translate(StrKey::Fades, locale), fades));
 
     column.into_any_element()
 }

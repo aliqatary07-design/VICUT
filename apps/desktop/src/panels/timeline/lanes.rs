@@ -7,7 +7,7 @@ use gpui::{
 use crate::components::{Icon, IconButton, IconName, tooltip};
 use crate::editor::EditorState;
 use crate::theme::{Radii, SemanticColors};
-use crate::timeline_state::{self, TimelineTool};
+use crate::timeline_state::{self, AssetDropPreview, TimelineTool};
 
 use super::drag::{DragKind, DragState};
 use super::headers::{
@@ -18,6 +18,7 @@ use super::{HEADER_W, RULER_H, TRIM_HANDLE_W, TimelinePanel, track_height};
 
 /// Fixed header column plus the scrollable lane column, one row per track
 /// in deterministic paint order (main, overlays, audio).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_columns(
     panel: &TimelinePanel,
     state: &EditorState,
@@ -25,9 +26,11 @@ pub(crate) fn track_columns(
     radii: Radii,
     px_per_second: f64,
     selected: &[String],
+    drop_preview: Option<AssetDropPreview>,
     cx: &Context<TimelinePanel>,
 ) -> (Div, Div) {
     let row_h = track_height(&state.settings);
+    let locale = state.settings.locale();
     let mut headers = div().flex().flex_col().flex_none().w(px(HEADER_W)).child(
         div()
             .flex_none()
@@ -65,6 +68,7 @@ pub(crate) fn track_columns(
             row_h,
             &colors,
             &main_id,
+            locale,
             cx,
         ));
         lanes = lanes.child(track_lane(
@@ -75,6 +79,7 @@ pub(crate) fn track_columns(
             row_h,
             px_per_second,
             selected,
+            drop_preview,
             &colors,
             radii,
             cx,
@@ -94,6 +99,7 @@ fn track_header(
     row_h: f32,
     colors: &SemanticColors,
     main_id: &str,
+    locale: vicut_text::Locale,
     cx: &Context<TimelinePanel>,
 ) -> Div {
     let dim = if track.muted { 0.55 } else { 1.0 };
@@ -125,27 +131,24 @@ fn track_header(
     if track.id != main_id {
         let remove_editor = panel.editor.clone();
         let remove_id = track.id.clone();
+        let remove_label = vicut_text::translate(vicut_text::StrKey::RemoveTrack, locale);
         title = title.child(
             div()
                 .id(("track-remove-wrap", track_index))
                 .flex_none()
-                .tooltip(tooltip("Remove track"))
+                .tooltip(tooltip(remove_label))
                 .child(
-                    IconButton::new(
-                        ("track-remove", track_index),
-                        IconName::Close,
-                        "Remove track",
-                    )
-                    .size(10.0)
-                    .on_click(move |_, _, cx| {
-                        let id = remove_id.clone();
-                        remove_editor.update(cx, |e, cx| {
-                            if let Err(message) = e.remove_track(&id) {
-                                e.status = message;
-                            }
-                            cx.notify();
-                        });
-                    }),
+                    IconButton::new(("track-remove", track_index), IconName::Close, remove_label)
+                        .size(10.0)
+                        .on_click(move |_, _, cx| {
+                            let id = remove_id.clone();
+                            remove_editor.update(cx, |e, cx| {
+                                if let Err(message) = e.remove_track(&id) {
+                                    e.status = message;
+                                }
+                                cx.notify();
+                            });
+                        }),
                 ),
         );
     }
@@ -153,7 +156,7 @@ fn track_header(
     let mut controls = div().flex().items_center().child(track_flag_button(
         ("track-lock", track_index),
         IconName::Lock,
-        "Lock track",
+        vicut_text::translate(vicut_text::StrKey::Lock, locale),
         track.locked,
         panel.editor.clone(),
         track.id.clone(),
@@ -163,7 +166,7 @@ fn track_header(
         .child(track_flag_button(
             ("track-mute", track_index),
             IconName::Volume,
-            "Mute track",
+            vicut_text::translate(vicut_text::StrKey::Mute, locale),
             track.muted,
             panel.editor.clone(),
             track.id.clone(),
@@ -184,9 +187,9 @@ fn track_header(
                 IconName::EyeOff
             },
             if track.visible {
-                "Hide track"
+                vicut_text::translate(vicut_text::StrKey::HideTrack, locale)
             } else {
-                "Show track"
+                vicut_text::translate(vicut_text::StrKey::ShowTrack, locale)
             },
             !track.visible,
             panel.editor.clone(),
@@ -232,7 +235,9 @@ fn track_header(
     )
 }
 
-/// One track lane: alternating surface, clips positioned by time.
+/// One track lane: alternating surface, clips positioned by time, and the
+/// library-drop hover tint.
+#[allow(clippy::too_many_arguments)]
 fn track_lane(
     panel: &TimelinePanel,
     state: &EditorState,
@@ -241,15 +246,17 @@ fn track_lane(
     row_h: f32,
     px_per_second: f64,
     selected: &[String],
+    drop_preview: Option<AssetDropPreview>,
     colors: &SemanticColors,
     radii: Radii,
     cx: &Context<TimelinePanel>,
 ) -> impl IntoElement {
     let dim = if track.muted { 0.55 } else { 1.0 };
-    let lane_bg = if track_index % 2 == 0 {
-        colors.timeline
-    } else {
-        colors.lane_alt
+    let lane_bg = match drop_preview.filter(|preview| preview.lane == track_index) {
+        Some(preview) if preview.compatible => colors.accent_tint,
+        Some(_) => colors.warning.opacity(0.14),
+        None if track_index % 2 == 0 => colors.timeline,
+        None => colors.lane_alt,
     };
     let mut lane = div()
         .id(SharedString::from(format!("lane-{}", track.id)))

@@ -176,7 +176,9 @@ fn main() {
                         let dirty = close_editor.read(cx).dirty;
                         if dirty {
                             close_editor.update(cx, |editor, cx| {
-                                editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                                editor.status =
+                                    dialogs::unsaved_changes_msg(editor.settings.locale())
+                                        .to_string();
                                 cx.notify();
                             });
                         }
@@ -216,8 +218,6 @@ fn main() {
 
 /// Native menus for a locale code ("en"/"ar"; unknown falls back to
 /// English). Rebuilt live from `apply_settings` on language switch.
-/// Labels without a StrKey yet stay literal English (documented
-/// partial coverage; the palette/inspector/settings chrome is full).
 pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
     use vicut_text::StrKey;
     let loc = vicut_text::Locale::from_code(locale);
@@ -226,7 +226,7 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
         Menu {
             name: t(StrKey::File).into(),
             items: vec![
-                MenuItem::action("Home", GoHome),
+                MenuItem::action(t(StrKey::Home), GoHome),
                 MenuItem::separator(),
                 MenuItem::action(t(StrKey::OpenProject), OpenProject),
                 MenuItem::action(t(StrKey::Save), SaveProject),
@@ -234,10 +234,10 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t(StrKey::ImportMedia), ImportMedia),
                 MenuItem::separator(),
-                MenuItem::action("Export EDL…", ExportEdl),
-                MenuItem::action("Export Render Plan…", ExportPlanJson),
-                MenuItem::action("Export MP4…", ExportMp4),
-                MenuItem::action("Cancel MP4 Export", CancelExport),
+                MenuItem::action(t(StrKey::ExportEdl), ExportEdl),
+                MenuItem::action(t(StrKey::ExportRenderPlan), ExportPlanJson),
+                MenuItem::action(t(StrKey::ExportMp4), ExportMp4),
+                MenuItem::action(t(StrKey::CancelMp4Export), CancelExport),
             ],
         },
         Menu {
@@ -253,16 +253,16 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
             ],
         },
         Menu {
-            name: "Transport".into(),
+            name: t(StrKey::Transport).into(),
             items: vec![
                 MenuItem::action(t(StrKey::Play), PlayPause),
-                MenuItem::action("Pause", PausePlayback),
-                MenuItem::action("Stop", Stop),
+                MenuItem::action(t(StrKey::Pause), PausePlayback),
+                MenuItem::action(t(StrKey::Stop), Stop),
                 MenuItem::separator(),
-                MenuItem::action("Previous Edit", PrevEdit),
-                MenuItem::action("Next Edit", NextEdit),
-                MenuItem::action("Go to Start", SeekStart),
-                MenuItem::action("Go to End", SeekEnd),
+                MenuItem::action(t(StrKey::PrevEdit), PrevEdit),
+                MenuItem::action(t(StrKey::NextEdit), NextEdit),
+                MenuItem::action(t(StrKey::GoToStart), SeekStart),
+                MenuItem::action(t(StrKey::GoToEnd), SeekEnd),
                 MenuItem::action(t(StrKey::AddMarker), AddMarker),
                 MenuItem::action(t(StrKey::NextMarker), NextMarker),
                 MenuItem::action(t(StrKey::PrevMarker), PrevMarker),
@@ -277,9 +277,9 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t(StrKey::ToggleCommandPalette), ToggleCommandPalette),
                 MenuItem::separator(),
-                MenuItem::action("Toggle Inspector", ToggleInspectorPanel),
-                MenuItem::action("Toggle Timeline", ToggleTimelineDock),
-                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action(t(StrKey::ToggleInspector), ToggleInspectorPanel),
+                MenuItem::action(t(StrKey::ToggleTimeline), ToggleTimelineDock),
+                MenuItem::action(t(StrKey::Settings), OpenSettings),
             ],
         },
     ]

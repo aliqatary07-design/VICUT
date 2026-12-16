@@ -1,6 +1,7 @@
 //! Track lanes and the project tab.
 
 use gpui::{AnyElement, Div, SharedString, div, prelude::*, px};
+use vicut_text::{StrKey, translate};
 
 use crate::components::{Badge, BadgeVariant, Icon, IconName, Label, Segmented};
 
@@ -8,6 +9,7 @@ use super::helpers::{SectionHost, insp_icon, insp_row, kind_icon};
 
 pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Div {
     let theme = host.theme;
+    let locale = host.locale;
     let colors = theme.colors;
     let mut lanes = div().flex().flex_col().gap_1();
 
@@ -41,7 +43,7 @@ pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Di
             .child(insp_icon(
                 format!("track-mute-{track_id}"),
                 IconName::Volume,
-                "Mute track",
+                translate(StrKey::Mute, locale),
                 muted,
                 editor.clone(),
                 {
@@ -52,7 +54,7 @@ pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Di
             .child(insp_icon(
                 format!("track-lock-{track_id}"),
                 IconName::Lock,
-                "Lock track",
+                translate(StrKey::Lock, locale),
                 locked,
                 editor.clone(),
                 {
@@ -69,7 +71,7 @@ pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Di
                 } else {
                     IconName::EyeOff
                 },
-                "Toggle track visibility",
+                translate(StrKey::ToggleTrackVisibility, locale),
                 !visible,
                 editor,
                 move |e| e.set_track_flags(&track_id, None, None, Some(!visible), None),
@@ -98,6 +100,7 @@ fn fmt_seconds(ticks: i64) -> String {
 
 pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> AnyElement {
     let theme = host.theme;
+    let locale = host.locale;
     let editor = host.editor.clone();
 
     // Segmented canvas presets: the active index is the detected preset,
@@ -146,12 +149,19 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
         .child(
             Label::new(match &project.background {
                 Some(vicut_core::Background::Color(color)) => {
-                    format!("Background: {color}")
+                    format!("{}: {color}", translate(StrKey::Background, locale))
                 }
                 Some(vicut_core::Background::Gradient { from, to, angle }) => {
-                    format!("Gradient {from} → {to} ({angle:.0}°)")
+                    format!(
+                        "{} {from} → {to} ({angle:.0}°)",
+                        translate(StrKey::Gradient, locale)
+                    )
                 }
-                None => "Background: default".to_string(),
+                None => format!(
+                    "{}: {}",
+                    translate(StrKey::Background, locale),
+                    translate(StrKey::DefaultValue, locale)
+                ),
             })
             .muted(),
         );
@@ -160,25 +170,32 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
         .flex()
         .flex_col()
         .gap_1()
-        .child(info_row(&theme, "Name", project.name.clone()))
         .child(info_row(
             &theme,
-            "Tracks",
+            translate(StrKey::Name, locale),
+            project.name.clone(),
+        ))
+        .child(info_row(
+            &theme,
+            translate(StrKey::Tracks, locale),
             format!(
-                "{} video · {} overlay · {} audio",
+                "{} {} · {} {} · {} {}",
                 project.tracks.main.clips.len(),
+                translate(StrKey::VideoTab, locale),
                 project.tracks.overlay.len(),
-                project.tracks.audio.len()
+                translate(StrKey::Overlay, locale),
+                project.tracks.audio.len(),
+                translate(StrKey::AudioTab, locale)
             ),
         ))
         .child(info_row(
             &theme,
-            "Captions",
+            translate(StrKey::Captions, locale),
             project.captions.len().to_string(),
         ))
         .child(info_row(
             &theme,
-            "Transitions",
+            translate(StrKey::Transitions, locale),
             project.transitions.len().to_string(),
         ));
 
@@ -188,11 +205,18 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
             .flex()
             .items_center()
             .gap_2()
-            .child(Label::new(format!("{} marker(s)", project.markers.len())).muted())
+            .child(
+                Label::new(format!(
+                    "{}: {}",
+                    translate(StrKey::Markers, locale),
+                    project.markers.len()
+                ))
+                .muted(),
+            )
             .child(insp_icon(
                 "inspector-marker-add".to_string(),
                 IconName::Plus,
-                "Add marker at playhead",
+                translate(StrKey::AddMarkerAtPlayhead, locale),
                 false,
                 editor,
                 |e| {
@@ -219,15 +243,19 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
         );
     }
     if project.markers.is_empty() {
-        markers = markers.child(Label::new("No markers yet.").muted());
+        markers = markers.child(Label::new(translate(StrKey::NoMarkersYet, locale)).muted());
     }
 
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(host.section("project-canvas", "Canvas", canvas))
-        .child(host.section("project-info", "Project", info))
-        .child(host.section("project-markers", "Markers", markers))
+        .child(host.section("project-canvas", translate(StrKey::Canvas, locale), canvas))
+        .child(host.section("project-info", translate(StrKey::ProjectTab, locale), info))
+        .child(host.section(
+            "project-markers",
+            translate(StrKey::Markers, locale),
+            markers,
+        ))
         .into_any_element()
 }

@@ -42,6 +42,7 @@ pub(crate) struct HomeScreen {
     has_project: bool,
     dirty: bool,
     status: SharedString,
+    locale: vicut_text::Locale,
     on_action: ActionHandler,
 }
 
@@ -51,6 +52,7 @@ impl HomeScreen {
         has_project: bool,
         dirty: bool,
         status: impl Into<SharedString>,
+        locale: vicut_text::Locale,
         on_action: impl Fn(HomeAction, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
@@ -58,6 +60,7 @@ impl HomeScreen {
             has_project,
             dirty,
             status: status.into(),
+            locale,
             on_action: Rc::new(on_action),
         }
     }
@@ -141,6 +144,8 @@ impl RenderOnce for HomeScreen {
         let theme = window.theme();
         let colors = theme.colors;
         let radii = theme.radii;
+        let locale = self.locale;
+        let t = |key: vicut_text::StrKey| vicut_text::translate(key, locale);
         let show_continue = self.has_project || self.dirty;
         // One shared handler; each control clones the Rc and names its action.
         let action = {
@@ -201,12 +206,12 @@ impl RenderOnce for HomeScreen {
                                     .child(
                                         div()
                                             .id("home-settings-tooltip")
-                                            .tooltip(tooltip("Settings"))
+                                            .tooltip(tooltip(t(vicut_text::StrKey::Settings)))
                                             .child(
                                                 IconButton::new(
                                                     "home-settings",
                                                     IconName::Settings,
-                                                    "Settings",
+                                                    t(vicut_text::StrKey::Settings),
                                                 )
                                                 .on_click(action(HomeAction::OpenSettings)),
                                             ),
@@ -224,7 +229,7 @@ impl RenderOnce for HomeScreen {
                                 div()
                                     .text_sm()
                                     .text_color(colors.muted_foreground)
-                                    .child("Native video editor"),
+                                    .child(t(vicut_text::StrKey::NativeVideoEditor)),
                             ),
                     )
                     // Main row: project actions beside the Recent area.
@@ -265,15 +270,13 @@ impl RenderOnce for HomeScreen {
                                         div()
                                             .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Start a project"),
+                                            .child(t(vicut_text::StrKey::StartAProject)),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
                                             .text_color(colors.muted_foreground)
-                                            .child(
-                                                "Create a new edit or open an existing .vicut project.",
-                                            ),
+                                            .child(t(vicut_text::StrKey::StartProjectHint)),
                                     )
                                     .child(
                                         div()
@@ -282,31 +285,36 @@ impl RenderOnce for HomeScreen {
                                             .items_start()
                                             .gap_2()
                                             .child(
-                                                Button::new("home-new-project", "New Project")
-                                                    .size(ButtonSize::Default)
-                                                    .on_click(action(HomeAction::NewProject)),
+                                                Button::new(
+                                                    "home-new-project",
+                                                    t(vicut_text::StrKey::NewProject),
+                                                )
+                                                .size(ButtonSize::Default)
+                                                .on_click(action(HomeAction::NewProject)),
                                             )
                                             .child(
-                                                Button::new("home-open-project", "Open Project…")
-                                                    .size(ButtonSize::Default)
-                                                    .variant(ButtonVariant::Secondary)
-                                                    .on_click(action(HomeAction::OpenProject)),
+                                                Button::new(
+                                                    "home-open-project",
+                                                    t(vicut_text::StrKey::OpenProject),
+                                                )
+                                                .size(ButtonSize::Default)
+                                                .variant(ButtonVariant::Secondary)
+                                                .on_click(action(HomeAction::OpenProject)),
                                             )
                                             .when(show_continue, |this| {
                                                 this.child(
                                                     Button::new(
                                                         "home-continue",
-                                                        "Continue Editing",
+                                                        t(vicut_text::StrKey::ContinueEditing),
                                                     )
                                                     .size(ButtonSize::Default)
                                                     .variant(ButtonVariant::Ghost)
-                                                    .on_click(action(
-                                                        HomeAction::ContinueEditing,
-                                                    )),
+                                                    .on_click(action(HomeAction::ContinueEditing)),
                                                 )
                                                 .child(
                                                     Label::new(format!(
-                                                        "In progress: {}",
+                                                        "{}: {}",
+                                                        t(vicut_text::StrKey::InProgress),
                                                         self.project_name
                                                     ))
                                                     .muted(),
@@ -330,14 +338,12 @@ impl RenderOnce for HomeScreen {
                                         div()
                                             .text_lg()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Recent"),
+                                            .child(t(vicut_text::StrKey::Recent)),
                                     )
                                     .child(
-                                        EmptyState::new("No recent projects")
+                                        EmptyState::new(t(vicut_text::StrKey::NoRecentProjects))
                                             .icon(Icon::new(IconName::FolderOpen).size(24.0))
-                                            .description(
-                                                "Nothing to resume yet - open a project to start editing.",
-                                            ),
+                                            .description(t(vicut_text::StrKey::NoRecentHint)),
                                     ),
                             ),
                     )
@@ -351,7 +357,7 @@ impl RenderOnce for HomeScreen {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Quick actions"),
+                                    .child(t(vicut_text::StrKey::QuickActions)),
                             )
                             .child(
                                 div()
@@ -361,17 +367,15 @@ impl RenderOnce for HomeScreen {
                                     .child(QuickCard {
                                         id: "home-import",
                                         icon: IconName::Import,
-                                        title: "Import media",
-                                        description:
-                                            "Bring video, audio, or images into the media bin.",
+                                        title: t(vicut_text::StrKey::ImportMedia),
+                                        description: t(vicut_text::StrKey::ImportMediaHint),
                                         on_click: Box::new(action(HomeAction::ImportMedia)),
                                     })
                                     .child(QuickCard {
                                         id: "home-settings-card",
                                         icon: IconName::Settings,
-                                        title: "Settings",
-                                        description:
-                                            "Theme, language, engine path, and performance.",
+                                        title: t(vicut_text::StrKey::Settings),
+                                        description: t(vicut_text::StrKey::SettingsCardHint),
                                         on_click: Box::new(action(HomeAction::OpenSettings)),
                                     }),
                             ),

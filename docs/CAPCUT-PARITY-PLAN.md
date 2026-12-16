@@ -765,3 +765,57 @@ Workflow:
 
 Recommended defaults are marked above; the plan can proceed on them
 unless the product direction says otherwise.
+
+---
+
+## 8. Implementation status (2026-12-16)
+
+Phases 0-6 are implemented and committed; Phase 7 is partially complete.
+
+Done:
+
+- Foundation: theme token/Radii extension, flat component set (icon,
+  tooltip, tabs, segmented, slider, section, menu, toast, empty state,
+  button/badge/label restyle), 41 SVG icons with an embedded asset source.
+- Shell: 48px top bar, 24px status bar, icon-rail browser column,
+  collapsible/resizable timeline dock, inspector toggle, toast queue,
+  settings controls for every new preference, MenuList context menu.
+- Panels: CapCut-style browser (rail, search, grid/list, thumbnails),
+  zoom-aware preview monitor with transport, sectioned inspector with
+  sliders, timeline toolbar/track headers/clip cards/playhead/snap
+  indicator.
+- Launcher home screen with in-place project routing; export sheet with
+  real presets, path picker, progress/success/error states.
+- Drag from browser to timeline (lane highlight, kind compatibility,
+  snap indicator).
+- Full EN/AR i18n: 344 `StrKey` entries, parity test green.
+- Desktop test target repaired: 62 tests pass.
+
+Verification:
+
+- `cargo check -p vicut-desktop` - zero warnings.
+- `cargo test -p vicut-desktop` - 62 passed; `cargo test -p vicut-text` -
+  7 passed; `cargo test -p vicut-core -p vicut-media -p vicut-cli` - 199
+  passed.
+- `rustfmt --edition 2024 --check` clean on all changed files.
+
+Explicitly deferred:
+
+- Desktop release binary must be built by CI (`build-desktop.yml`):
+  gpui's release build script requires `fxc.exe` from the Windows SDK,
+  which is not installed on this machine. The artifact is produced on
+  push to `main`.
+- Headless verification cannot cover the 60 fps playback target, 100+
+  clip scroll smoothness, or the visual QA matrix (1280x720/1920x1080/
+  2560x1440, dark/light, UI scale 1.0/1.25/1.5) - needs a human pass on
+  the running app.
+- Arabic pluralization for count summaries needs an ICU-style plural
+  contract.
+- Asset drops insert through the existing place-asset API, so they land
+  at the end of the target lane rather than the exact pointer tick (no
+  place-at(track, tick) editor API yet).
+- Track flag buttons hide below 46px track height; the track context
+  menu still exposes them.
+- Open Project switches to the editor before the native picker resolves
+  (dialog API has no completion callback).
+- Engine error text and technical value codes remain English by design.
