@@ -1,3 +1,8 @@
+// GUI subsystem on Windows: launching the app (double-click or shortcut)
+// must never open a console window. Panics are captured to crash.log next
+// to settings.json (see `install_panic_log`) instead of printing anywhere.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, SharedString,
     TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -69,6 +74,60 @@ fn with_editor_enabled(cx: &mut App, f: impl FnMut(&mut EditorState)) {
     with_editor(cx, f);
 }
 
+/// Record every panic (message, location, backtrace, thread) to
+/// `crash.log` beside `settings.json`, so crash reports survive the
+/// windowless GUI subsystem and can be attached to bug reports.
+fn install_panic_log() {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let dir = settings::AppSettings::settings_path()
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from(".vicut"));
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = dir.join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let payload: String = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut report = String::new();
+        let _ = writeln!(
+            report,
+            "--- VICUT panic (unix {elapsed}, thread {thread_name}) ---"
+        );
+        let _ = writeln!(report, "{payload}");
+        if let Some(location) = info.location() {
+            let _ = writeln!(
+                report,
+                "at {}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            );
+        }
+        let _ = writeln!(report, "{}", std::backtrace::Backtrace::force_capture());
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let _ = file.write_all(report.as_bytes());
+        }
+        eprintln!("{report}");
+    }));
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     {
@@ -88,6 +147,8 @@ fn main() {
             }
         }
     }
+
+    install_panic_log();
 
     let application = Application::new().with_assets(assets::VicutAssets);
     application.run(|cx: &mut App| {

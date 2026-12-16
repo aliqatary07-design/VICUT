@@ -640,39 +640,17 @@ impl Render for Shell {
             )
         };
         // Phase 3 global drag forwarding: scrub/gizmo/pane drags started
-        // in panels report every move/up here (registered each render —
-        // GPUI clears window listeners after the next frame). Capture
-        // phase also dismisses the context menu on outside clicks. Only
-        // needed while the workspace is the visible surface.
-        if on_editor_screen {
-            let drag_editor = self.editor.clone();
-            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _window, cx| {
-                let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
-                drag_editor.update(cx, |e, _cx| e.drag_mouse_move(x, y, event.modifiers.shift));
-            });
-            let up_editor = self.editor.clone();
-            window.on_mouse_event(move |_event: &gpui::MouseUpEvent, _phase, _window, cx| {
-                up_editor.update(cx, |e, cx| e.drag_mouse_up(cx));
-            });
-            let click_editor = self.editor.clone();
-            window.on_mouse_event(move |_event: &gpui::MouseDownEvent, phase, _window, cx| {
-                if phase == gpui::DispatchPhase::Capture
-                    && click_editor.read(cx).context_menu.is_some()
-                {
-                    click_editor.update(cx, |e, cx| {
-                        e.context_menu = None;
-                        cx.notify();
-                    });
-                }
-            });
-            if editor.show_palette && !editor.palette_input_focused {
-                let focus_editor = self.editor.clone();
-                window.on_next_frame(move |window, cx| {
-                    focus_editor.update(cx, |e, cx| {
-                        e.focus_palette_input(window, cx);
-                    });
+        // in panels report every move/up on the root div below (bubble
+        // handlers on the full-window element). Window-level listeners
+        // cannot be registered here: `window.on_mouse_event` is
+        // paint-phase-only in GPUI 0.2.2 and panics from `render`.
+        if on_editor_screen && editor.show_palette && !editor.palette_input_focused {
+            let focus_editor = self.editor.clone();
+            window.on_next_frame(move |window, cx| {
+                focus_editor.update(cx, |e, cx| {
+                    e.focus_palette_input(window, cx);
                 });
-            }
+            });
         }
         // --- Settings modal body (per tab) ---
         let mut settings_body = div().flex().flex_col().gap_2();
@@ -1179,6 +1157,9 @@ impl Render for Shell {
             cx.notify();
         });
 
+        // Root-level drag forwarding handlers (see `.when` below).
+        let root_drag_editor = self.editor.clone();
+
         div()
             .flex()
             .flex_col()
@@ -1219,6 +1200,37 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &crate::GoHome, _window, cx| {
                 this.go_home(cx);
             }))
+            // Global drag forwarding + context-menu dismissal, on the
+            // full-window root so every descendant event bubbles/captures
+            // through here. (Window-level `on_mouse_event` registration is
+            // paint-phase-only and panics when called from `render`.)
+            .when(on_editor_screen, |this| {
+                let move_editor = root_drag_editor.clone();
+                let up_editor = move_editor.clone();
+                let up_out_editor = move_editor.clone();
+                let down_editor = move_editor.clone();
+                this.on_mouse_move(move |event: &gpui::MouseMoveEvent, _window, cx| {
+                    let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
+                    move_editor.update(cx, |e, _cx| {
+                        e.drag_mouse_move(x, y, event.modifiers.shift);
+                        _cx.notify();
+                    });
+                })
+                .on_mouse_up(gpui::MouseButton::Left, move |_event, _window, cx| {
+                    up_editor.update(cx, |e, cx| e.drag_mouse_up(cx));
+                })
+                .on_mouse_up_out(gpui::MouseButton::Left, move |_event, _window, cx| {
+                    up_out_editor.update(cx, |e, cx| e.drag_mouse_up(cx));
+                })
+                .capture_any_mouse_down(move |_event, _window, cx| {
+                    if down_editor.read(cx).context_menu.is_some() {
+                        down_editor.update(cx, |e, cx| {
+                            e.context_menu = None;
+                            cx.notify();
+                        });
+                    }
+                })
+            })
             .when(on_editor_screen, |this| {
                 this.child(
                     div()
