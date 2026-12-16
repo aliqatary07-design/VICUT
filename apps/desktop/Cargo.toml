@@ -28,3 +28,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Audio output is owned by vicut-audio (direct cpal + ringbuf behind the
 # MasterClock); rodio was removed in Phase 1.
+
+[dev-dependencies]
+# Unit tests build EditorState (which owns GPUI entities) inside a
+# headless GPUI test app, so the test target needs gpui's test support.
+gpui = { workspace = true, features = ["test-support"] }

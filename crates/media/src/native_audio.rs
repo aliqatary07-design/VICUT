@@ -466,8 +466,13 @@ mod tests {
         wav
     }
 
-    fn write_temp_wav() -> PathBuf {
-        let path = std::env::temp_dir().join("vicut-phase1-symphonia-test.wav");
+    /// Unique per test: tests run in parallel and must not share (or
+    /// delete) each other's temp file.
+    fn write_temp_wav(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vicut-phase1-symphonia-{tag}-{}.wav",
+            std::process::id()
+        ));
         let mut file = File::create(&path).unwrap();
         file.write_all(&sine_wav_bytes()).unwrap();
         path
@@ -475,7 +480,7 @@ mod tests {
 
     #[test]
     fn symphonia_decodes_wav_to_normalized_48k_stereo() {
-        let path = write_temp_wav();
+        let path = write_temp_wav("decode");
         let decoder = SymphoniaAudioDecoder::new(&path);
         let buf = decoder
             .decode_range(MediaTime::ZERO, MediaTime(120_000))
@@ -497,7 +502,7 @@ mod tests {
 
     #[test]
     fn symphonia_seek_is_sample_accurate() {
-        let path = write_temp_wav();
+        let path = write_temp_wav("seek");
         let decoder = SymphoniaAudioDecoder::new(&path);
         // Second half-second of the sine (lasts 1 s).
         let buf = decoder

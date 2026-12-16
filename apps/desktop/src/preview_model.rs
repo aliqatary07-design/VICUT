@@ -812,9 +812,12 @@ mod tests {
     #[test]
     fn text_clips_become_texts_not_layers() {
         let mut project = demo_project();
-        let mut title = leaf_clip("title", "main", 0, 120_000);
+        project
+            .add_track("overlay_text", TrackKind::Overlay, "Text")
+            .expect("overlay track");
+        let mut title = leaf_clip("title", "overlay_text", 0, 120_000);
         title.text = Some(vicut_core::lower_third_preset("Hello VICUT"));
-        project.tracks.main.clips.push(title);
+        project.tracks.overlay[0].clips.push(title);
         let frame = compose_preview(&project, &session_asset(), MediaTime::from_ticks(10_000));
         assert_eq!(frame.layers.len(), 1, "only the media clip is a layer");
         assert_eq!(frame.texts.len(), 1);
