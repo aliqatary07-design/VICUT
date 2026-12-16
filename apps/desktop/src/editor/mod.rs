@@ -561,6 +561,50 @@ impl EditorState {
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Start a fresh untitled project in this session (Home → New Project).
+    ///
+    /// The caller guards unsaved work first: this replaces the document
+    /// without a prompt, exactly like [`Self::open_json`]. The media bin,
+    /// timeline view, history, and preview caches reset; engine handles,
+    /// settings, and the audio device survive. The crash-recovery journal of
+    /// the abandoned document is cleared only because callers never invoke
+    /// this while `dirty` (the journal is written only for dirty documents).
+    pub fn new_project(&mut self) {
+        let (width, height) = self.settings.default_dimensions();
+        let (fps_num, fps_den) = self.settings.default_frame_rate();
+        let project = Project::new(
+            "untitled-project",
+            "Untitled project",
+            width,
+            height,
+            FrameRate::new(fps_num, fps_den),
+            "main-track",
+        )
+        .expect("default project constants are valid");
+        self.stop();
+        self.project = project;
+        self.extras = DocExtras::default();
+        self.assets.clear();
+        self.timeline = TimelineState::default();
+        if let Some(old) = self.preview_image.take() {
+            self.prev_frames_to_drop.push(old.2);
+        }
+        self.preview_decode_pending = false;
+        self.preview_error = None;
+        self.past.clear();
+        self.future.clear();
+        self.file_path = None;
+        self.dirty = false;
+        self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
+        self.text_input_focused = false;
+        self.show_palette = false;
+        self.palette_input_focused = false;
+        self.context_menu = None;
+        self.bump_rev();
+        self.clear_recovery_journal();
+        self.status = "New project.".to_string();
+    }
+
     #[must_use]
     pub fn to_json(&self) -> String {
         let records: Vec<media::AssetRecord> = self.assets.iter().map(|a| a.record()).collect();

@@ -9,6 +9,7 @@ mod audio;
 mod components;
 mod dialogs;
 mod editor;
+mod home;
 mod media;
 mod panels;
 mod preview_model;
@@ -28,7 +29,12 @@ use shell::Shell;
 // declared here rather than in `actions.rs`.
 gpui::actions!(
     vicut_shell,
-    [ToggleInspectorPanel, ToggleTimelineDock, OpenSettings]
+    [
+        ToggleInspectorPanel,
+        ToggleTimelineDock,
+        OpenSettings,
+        GoHome
+    ]
 );
 
 /// Shared handle so global action handlers (menus + keymap) reach the same
@@ -125,6 +131,7 @@ fn main() {
             KeyBinding::new("secondary-shift-i", ToggleInspectorPanel, None),
             KeyBinding::new("secondary-t", ToggleTimelineDock, None),
             KeyBinding::new("secondary-,", OpenSettings, None),
+            KeyBinding::new("secondary-shift-h", GoHome, None),
         ]);
         // TextInput editing keys, scoped to the TextInput key context.
         cx.bind_keys([
@@ -219,6 +226,8 @@ pub(crate) fn build_menus(locale: &str) -> Vec<Menu> {
         Menu {
             name: t(StrKey::File).into(),
             items: vec![
+                MenuItem::action("Home", GoHome),
+                MenuItem::separator(),
                 MenuItem::action(t(StrKey::OpenProject), OpenProject),
                 MenuItem::action(t(StrKey::Save), SaveProject),
                 MenuItem::action(t(StrKey::SaveAs), SaveProjectAs),

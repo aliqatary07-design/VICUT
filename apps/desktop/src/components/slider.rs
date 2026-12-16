@@ -56,7 +56,6 @@ pub(crate) struct Slider {
     max: f64,
     value: f64,
     step: Option<f64>,
-    disabled: bool,
     on_change: Option<ChangeHandler>,
     format_value: Option<FormatHandler>,
 }
@@ -69,7 +68,6 @@ impl Slider {
             max: 1.0,
             value: 0.0,
             step: None,
-            disabled: false,
             on_change: None,
             format_value: None,
         }
@@ -92,11 +90,6 @@ impl Slider {
 
     pub(crate) fn step(mut self, step: f64) -> Self {
         self.step = Some(step);
-        self
-    }
-
-    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
         self
     }
 
@@ -155,41 +148,37 @@ impl RenderOnce for Slider {
             .border_1()
             .border_color(transparent_black());
 
-        if self.disabled {
-            root = root.opacity(0.5).cursor_not_allowed();
-        } else {
-            root = root
-                .tab_index(0)
-                .focus(|style| style.border_color(colors.focus_ring))
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    move |event: &MouseDownEvent, window, cx| {
-                        let bounds = click_bounds.borrow().as_ref().cloned();
-                        if let Some(bounds) = bounds {
-                            let value = value_at_x(event.position.x, &bounds, min, max, step);
-                            if let Some(handler) = click_change.as_ref() {
-                                handler(value, window, cx);
-                            }
+        root = root
+            .tab_index(0)
+            .focus(|style| style.border_color(colors.focus_ring))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    let bounds = click_bounds.borrow().as_ref().cloned();
+                    if let Some(bounds) = bounds {
+                        let value = value_at_x(event.position.x, &bounds, min, max, step);
+                        if let Some(handler) = click_change.as_ref() {
+                            handler(value, window, cx);
                         }
-                    },
-                )
-                .on_drag(
-                    SliderDrag {
-                        id: drag_id.clone(),
-                    },
-                    |_, _, _, cx: &mut App| cx.new(|_| Empty),
-                )
-                .on_drag_move::<SliderDrag>(move |event, window, cx| {
-                    if event.drag(cx).id != drag_id {
-                        return;
                     }
-                    let value = value_at_x(event.event.position.x, &event.bounds, min, max, step);
-                    if let Some(handler) = drag_change.as_ref() {
-                        handler(value, window, cx);
-                    }
-                });
-        }
+                },
+            )
+            .on_drag(
+                SliderDrag {
+                    id: drag_id.clone(),
+                },
+                |_, _, _, cx: &mut App| cx.new(|_| Empty),
+            )
+            .on_drag_move::<SliderDrag>(move |event, window, cx| {
+                if event.drag(cx).id != drag_id {
+                    return;
+                }
+                let value = value_at_x(event.event.position.x, &event.bounds, min, max, step);
+                if let Some(handler) = drag_change.as_ref() {
+                    handler(value, window, cx);
+                }
+            });
 
         let track = div()
             .relative()

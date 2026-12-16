@@ -10,7 +10,7 @@
 //! collapsible header), 24px status bar, toast overlay, and the Settings
 //! modal overlay.
 
-use gpui::{Entity, Subscription, Window, div, prelude::*, px, relative};
+use gpui::{AnyElement, Entity, Subscription, Window, div, prelude::*, px};
 use vicut_core::MediaTime;
 
 use crate::components::{
@@ -19,8 +19,19 @@ use crate::components::{
 };
 use crate::dialogs;
 use crate::editor::EditorState;
+use crate::home::{HomeAction, HomeScreen};
 use crate::panels::{Browser, Inspector, Preview, TimelinePanel};
-use crate::theme::ActiveTheme;
+use crate::theme::{ActiveTheme, SemanticColors};
+
+/// Which full-window surface the shell shows. The editor entity and every
+/// panel entity stay alive while Home is visible, so toggling preserves the
+/// document, undo history, playhead, selection, and decode state; the
+/// workspace is simply not rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Screen {
+    Home,
+    Editor,
+}
 
 pub(crate) struct Shell {
     browser: Entity<Browser>,
@@ -37,12 +48,21 @@ pub(crate) struct Shell {
     /// Timeline dock collapsed to its header (Shell-local view state; the
     /// timeline height itself stays persisted in `settings.timeline_h`).
     timeline_collapsed: bool,
+    /// Active full-window surface (Home launcher vs editor workspace).
+    screen: Screen,
     _editor_observer: Subscription,
 }
 
 impl Shell {
     pub(crate) fn new(editor: Entity<EditorState>, cx: &mut gpui::Context<Self>) -> Self {
         let last_status = editor.read(cx).status.clone();
+        // A session with a project file already open lands in the editor;
+        // the boot demo project has no file, so the launcher shows first.
+        let screen = if editor.read(cx).file_path.is_some() {
+            Screen::Editor
+        } else {
+            Screen::Home
+        };
         let editor_observer = cx.observe(&editor, |this, _, cx| {
             this.editor_status_changed(cx);
         });
@@ -56,6 +76,7 @@ impl Shell {
             last_status,
             next_toast_id: 0,
             timeline_collapsed: false,
+            screen,
             _editor_observer: editor_observer,
         }
     }
@@ -89,6 +110,133 @@ impl Shell {
         }
         cx.notify();
     }
+
+    /// Return to the Home surface. The transport stops and transient
+    /// workspace overlays close, but the document, history, panels, and
+    /// decode state are untouched.
+    fn go_home(&mut self, cx: &mut gpui::Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.stop();
+            editor.show_palette = false;
+            editor.palette_input_focused = false;
+            editor.context_menu = None;
+            cx.notify();
+        });
+        self.screen = Screen::Home;
+        cx.notify();
+    }
+
+    /// Home surface plus its action router. Navigation is Shell-local, so
+    /// the processor updates `screen` in place; project, media, and Settings
+    /// work goes through the same editor entity the workspace uses.
+    fn render_home(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
+        let (project_name, has_project, dirty, status) = {
+            let editor = self.editor.read(cx);
+            (
+                editor.project.name.clone(),
+                editor.file_path.is_some(),
+                editor.dirty,
+                editor.status.clone(),
+            )
+        };
+        let on_action = cx.processor(|this: &mut Shell, action: HomeAction, _window, cx| {
+            match action {
+                HomeAction::NewProject => {
+                    if this.editor.read(cx).dirty {
+                        // Same guard as Open: never discard unsaved work.
+                        this.editor.update(cx, |editor, cx| {
+                            editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                            cx.notify();
+                        });
+                    } else {
+                        this.editor.update(cx, |editor, cx| {
+                            editor.new_project();
+                            cx.notify();
+                        });
+                        this.screen = Screen::Editor;
+                    }
+                }
+                HomeAction::OpenProject => {
+                    if this.editor.read(cx).dirty {
+                        // Same guard as New: never discard unsaved work.
+                        this.editor.update(cx, |editor, cx| {
+                            editor.status = dialogs::UNSAVED_CHANGES_MSG.to_string();
+                            cx.notify();
+                        });
+                    } else {
+                        this.screen = Screen::Editor;
+                        dialogs::open_project_dialog(this.editor.clone(), cx);
+                    }
+                }
+                HomeAction::ContinueEditing => this.screen = Screen::Editor,
+                HomeAction::ImportMedia => {
+                    this.screen = Screen::Editor;
+                    dialogs::import_media_dialog(this.editor.clone(), cx);
+                }
+                HomeAction::OpenSettings => {
+                    this.editor.update(cx, |editor, cx| {
+                        editor.show_settings = true;
+                        cx.notify();
+                    });
+                }
+            }
+            cx.notify();
+        });
+        HomeScreen::new(project_name, has_project, dirty, status, on_action).into_any_element()
+    }
+}
+
+/// Missing-media-engine banner (dismissible): sits under the top bar in the
+/// editor and above the launcher on Home, so engine setup stays reachable
+/// from both screens.
+fn ffmpeg_banner(editor: Entity<EditorState>, colors: SemanticColors) -> impl IntoElement {
+    let banner_download = editor.clone();
+    let banner_settings = editor.clone();
+    let banner_dismiss = editor;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .border_b_1()
+        .border_color(colors.destructive)
+        .bg(colors.card)
+        .child(Label::new("FFmpeg media engine not found — import and export need it.").muted())
+        .child(div().flex_1())
+        .child(
+            Button::new("banner-download", "Download Engine")
+                .size(ButtonSize::XSmall)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    banner_download.update(cx, |e, cx| {
+                        e.download_ffmpeg(cx);
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            Button::new("banner-settings", "Settings")
+                .size(ButtonSize::XSmall)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    banner_settings.update(cx, |e, cx| {
+                        e.show_settings = true;
+                        cx.notify();
+                    });
+                }),
+        )
+        .child(
+            IconButton::new("banner-dismiss", IconName::Close, "Dismiss").on_click(
+                move |_, _, cx| {
+                    banner_dismiss.update(cx, |e, cx| {
+                        e.ffmpeg_banner_dismissed = true;
+                        cx.notify();
+                    });
+                },
+            ),
+        )
 }
 
 fn cycle_string(current: &str, options: &[&str]) -> String {
@@ -333,8 +481,8 @@ fn context_menu_panel(
                 clip: clip.clone(),
             },
             vec![
-                MenuItem::new("delete", "Delete"),
-                MenuItem::new("ripple-delete", "Ripple Delete"),
+                MenuItem::new("delete", "Delete").danger(true),
+                MenuItem::new("ripple-delete", "Ripple Delete").danger(true),
                 MenuItem::new("duplicate", "Duplicate"),
                 MenuItem::new("link", "Link Selection"),
                 MenuItem::new("unlink", "Unlink Selection"),
@@ -352,7 +500,7 @@ fn context_menu_panel(
                 MenuItem::new("hide", "Hide / Show"),
                 MenuItem::new("move-up", "Move Up"),
                 MenuItem::new("move-down", "Move Down"),
-                MenuItem::new("remove", "Remove Track"),
+                MenuItem::new("remove", "Remove Track").danger(true),
                 MenuItem::new("close", "Close"),
             ],
         ),
@@ -435,6 +583,11 @@ fn context_menu_panel(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let on_editor_screen = self.screen == Screen::Editor;
+        // The launcher replaces the workspace; the editor entity and every
+        // panel entity stay alive untouched, so switching back preserves
+        // document, history, and view state.
+        let home = (self.screen == Screen::Home).then(|| self.render_home(cx));
         let colors = window.theme().colors;
         let radii = window.theme().radii;
         let editor = self.editor.read(cx);
@@ -442,6 +595,8 @@ impl Render for Shell {
         let settings = &editor.settings;
         let inspector_open = settings.inspector_open;
         let timeline_collapsed = self.timeline_collapsed;
+        let ffmpeg_banner_visible =
+            editor.ffmpeg_status.contains("not found") && !editor.ffmpeg_banner_dismissed;
         // Status-bar summary (all reads, no extra editor state).
         let duration = editor
             .project
@@ -463,8 +618,9 @@ impl Render for Shell {
         // Phase 3 global drag forwarding: scrub/gizmo/pane drags started
         // in panels report every move/up here (registered each render —
         // GPUI clears window listeners after the next frame). Capture
-        // phase also dismisses the context menu on outside clicks.
-        {
+        // phase also dismisses the context menu on outside clicks. Only
+        // needed while the workspace is the visible surface.
+        if on_editor_screen {
             let drag_editor = self.editor.clone();
             window.on_mouse_event(move |event: &gpui::MouseMoveEvent, _phase, _window, cx| {
                 let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
@@ -984,319 +1140,296 @@ impl Render for Shell {
                     cx.notify();
                 });
             }))
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(48.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .bg(colors.panel)
-                    .child(Label::new("VICUT"))
-                    .child({
-                        let rename_editor = self.editor.clone();
-                        div()
-                            .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
-                                rename_editor.update(cx, |e, cx| {
-                                    e.focus_text_input(
-                                        &crate::editor::TextSubmitTarget::ProjectName,
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .when(renaming_project, |this| {
-                                        this.child(
-                                            div().w(px(220.0)).child(editor.project_name_input()),
-                                        )
-                                    })
-                                    .when(!renaming_project, |this| {
-                                        this.child(
-                                            Label::new(format!(
-                                                "{}{}",
-                                                editor.project.name,
-                                                if editor.dirty { " ●" } else { "" }
-                                            ))
-                                            .muted(),
-                                        )
-                                    }),
-                            )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        div().id("undo-tooltip").tooltip(tooltip("Undo")).child(
-                            IconButton::new("shell-undo", IconName::Undo, "Undo")
-                                .disabled(!editor.can_undo())
-                                .on_click(move |_, _, cx| {
-                                    undo_editor.update(cx, |e, cx| {
-                                        e.undo();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                    )
-                    .child(
-                        div().id("redo-tooltip").tooltip(tooltip("Redo")).child(
-                            IconButton::new("shell-redo", IconName::Redo, "Redo")
-                                .disabled(!editor.can_redo())
-                                .on_click(move |_, _, cx| {
-                                    redo_editor.update(cx, |e, cx| {
-                                        e.redo();
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .id("inspector-tooltip")
-                            .tooltip(tooltip(if inspector_open {
-                                "Hide Inspector"
-                            } else {
-                                "Show Inspector"
-                            }))
-                            .child(
-                                IconButton::new(
-                                    "shell-inspector",
-                                    IconName::List,
-                                    "Toggle Inspector",
-                                )
-                                .active(inspector_open)
-                                .on_click(move |_, _, cx| {
-                                    inspector_editor.update(cx, |e, cx| {
-                                        e.settings.inspector_open = !e.settings.inspector_open;
-                                        if !e.settings.save() {
-                                            e.status =
-                                                "Settings could not be saved to disk.".to_string();
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
+            .on_action(cx.listener(|this, _: &crate::GoHome, _window, cx| {
+                this.go_home(cx);
+            }))
+            .when(on_editor_screen, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .h(px(48.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .bg(colors.panel)
+                        // Back to the launcher; the workspace state is preserved.
+                        .child(div().id("home-tooltip").tooltip(tooltip("Home")).child(
+                            IconButton::new("shell-home", IconName::Home, "Home").on_click(
+                                move |_, window, cx| {
+                                    window.dispatch_action(Box::new(crate::GoHome), cx);
+                                },
                             ),
-                    )
-                    .when(editor.export_state.is_some(), |this| {
-                        let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
-                        this.child(Label::new(format!("Exporting {pct:.0}%")).muted())
-                            .child(
-                                Button::new("shell-export-cancel", "Cancel")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Destructive)
-                                    .on_click(move |_, _, cx| {
-                                        cancel_editor.update(cx, |e, cx| {
-                                            e.cancel_export();
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                    })
-                    .child(
-                        div()
-                            .id("settings-tooltip")
-                            .tooltip(tooltip("Settings"))
-                            .child(
-                                IconButton::new("shell-settings", IconName::Settings, "Settings")
-                                    .on_click(move |_, _, cx| {
-                                        settings_editor.update(cx, |e, cx| {
-                                            e.show_settings = !e.show_settings;
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new("shell-export", "Export")
-                            .size(ButtonSize::Small)
-                            .on_click(move |_, _, cx| {
-                                dialogs::open_export_modal(export_editor.clone(), cx);
-                            }),
-                    ),
-            )
-            .when(
-                editor.ffmpeg_status.contains("not found") && !editor.ffmpeg_banner_dismissed,
-                |this| {
-                    let banner_download = self.editor.clone();
-                    let banner_settings = self.editor.clone();
-                    let banner_dismiss = self.editor.clone();
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1()
-                            .border_b_1()
-                            .border_color(colors.destructive)
-                            .bg(colors.card)
-                            .child(
-                                Label::new(
-                                    "FFmpeg media engine not found — import and export need it.",
-                                )
-                                .muted(),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("banner-download", "Download Engine")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Secondary)
-                                    .on_click(move |_, _, cx| {
-                                        banner_download.update(cx, |e, cx| {
-                                            e.download_ffmpeg(cx);
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("banner-settings", "Settings")
-                                    .size(ButtonSize::XSmall)
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_click(move |_, _, cx| {
-                                        banner_settings.update(cx, |e, cx| {
-                                            e.show_settings = true;
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                IconButton::new("banner-dismiss", IconName::Close, "Dismiss")
-                                    .on_click(move |_, _, cx| {
-                                        banner_dismiss.update(cx, |e, cx| {
-                                            e.ffmpeg_banner_dismissed = true;
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(editor.settings.browser_w))
-                            .flex()
-                            .child(self.browser.clone()),
-                    )
-                    .child(pane_divider(
-                        self.editor.clone(),
-                        crate::editor::PaneKind::Browser,
-                        ("pane-divider", 0),
-                    ))
-                    .child(self.preview.clone())
-                    .when(inspector_open, |this| {
-                        this.child(pane_divider(
-                            self.editor.clone(),
-                            crate::editor::PaneKind::Inspector,
-                            ("pane-divider", 1),
                         ))
+                        .child(Label::new("VICUT"))
+                        .child({
+                            let rename_editor = self.editor.clone();
+                            div()
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    move |_event, window, cx| {
+                                        rename_editor.update(cx, |e, cx| {
+                                            e.focus_text_input(
+                                                &crate::editor::TextSubmitTarget::ProjectName,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .when(renaming_project, |this| {
+                                            this.child(
+                                                div()
+                                                    .w(px(220.0))
+                                                    .child(editor.project_name_input()),
+                                            )
+                                        })
+                                        .when(!renaming_project, |this| {
+                                            this.child(
+                                                Label::new(format!(
+                                                    "{}{}",
+                                                    editor.project.name,
+                                                    if editor.dirty { " ●" } else { "" }
+                                                ))
+                                                .muted(),
+                                            )
+                                        }),
+                                )
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            div().id("undo-tooltip").tooltip(tooltip("Undo")).child(
+                                IconButton::new("shell-undo", IconName::Undo, "Undo")
+                                    .disabled(!editor.can_undo())
+                                    .on_click(move |_, _, cx| {
+                                        undo_editor.update(cx, |e, cx| {
+                                            e.undo();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div().id("redo-tooltip").tooltip(tooltip("Redo")).child(
+                                IconButton::new("shell-redo", IconName::Redo, "Redo")
+                                    .disabled(!editor.can_redo())
+                                    .on_click(move |_, _, cx| {
+                                        redo_editor.update(cx, |e, cx| {
+                                            e.redo();
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-tooltip")
+                                .tooltip(tooltip(if inspector_open {
+                                    "Hide Inspector"
+                                } else {
+                                    "Show Inspector"
+                                }))
+                                .child(
+                                    IconButton::new(
+                                        "shell-inspector",
+                                        IconName::List,
+                                        "Toggle Inspector",
+                                    )
+                                    .active(inspector_open)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            inspector_editor.update(cx, |e, cx| {
+                                                e.settings.inspector_open =
+                                                    !e.settings.inspector_open;
+                                                if !e.settings.save() {
+                                                    e.status =
+                                                        "Settings could not be saved to disk."
+                                                            .to_string();
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
+                        )
+                        .when(editor.export_state.is_some(), |this| {
+                            let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
+                            this.child(Label::new(format!("Exporting {pct:.0}%")).muted())
+                                .child(
+                                    Button::new("shell-export-cancel", "Cancel")
+                                        .size(ButtonSize::XSmall)
+                                        .variant(ButtonVariant::Destructive)
+                                        .on_click(move |_, _, cx| {
+                                            cancel_editor.update(cx, |e, cx| {
+                                                e.cancel_export();
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                        })
+                        .child(
+                            div()
+                                .id("settings-tooltip")
+                                .tooltip(tooltip("Settings"))
+                                .child(
+                                    IconButton::new(
+                                        "shell-settings",
+                                        IconName::Settings,
+                                        "Settings",
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            settings_editor.update(cx, |e, cx| {
+                                                e.show_settings = !e.show_settings;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(
+                            Button::new("shell-export", "Export")
+                                .size(ButtonSize::Small)
+                                .on_click(move |_, _, cx| {
+                                    dialogs::open_export_modal(export_editor.clone(), cx);
+                                }),
+                        ),
+                )
+                .when(ffmpeg_banner_visible, |this| {
+                    this.child(ffmpeg_banner(self.editor.clone(), colors))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .border_b_1()
+                        .border_color(colors.border)
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(editor.settings.inspector_w))
+                                .w(px(editor.settings.browser_w))
                                 .flex()
-                                .child(self.inspector.clone()),
+                                .child(self.browser.clone()),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .h(px(32.0))
-                            .px_2()
-                            .bg(colors.panel)
+                        .child(pane_divider(
+                            self.editor.clone(),
+                            crate::editor::PaneKind::Browser,
+                            ("pane-divider", 0),
+                        ))
+                        .child(self.preview.clone())
+                        .when(inspector_open, |this| {
+                            this.child(pane_divider(
+                                self.editor.clone(),
+                                crate::editor::PaneKind::Inspector,
+                                ("pane-divider", 1),
+                            ))
                             .child(
                                 div()
-                                    .id("timeline-toggle-tooltip")
-                                    .tooltip(tooltip(if timeline_collapsed {
-                                        "Expand Timeline"
-                                    } else {
-                                        "Collapse Timeline"
-                                    }))
-                                    .child(
-                                        IconButton::new(
-                                            "timeline-toggle",
-                                            if timeline_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            },
-                                            "Toggle Timeline",
-                                        )
-                                        .size(12.0)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                window.dispatch_action(
-                                                    Box::new(crate::ToggleTimelineDock),
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    ),
+                                    .flex_none()
+                                    .w(px(editor.settings.inspector_w))
+                                    .flex()
+                                    .child(self.inspector.clone()),
                             )
-                            .child(Label::new("Timeline").muted())
-                            .child(div().flex_1())
-                            .child(
-                                Label::new(if timeline_collapsed {
-                                    "Hidden".to_string()
-                                } else {
-                                    format!("{:.0} px", editor.settings.timeline_h)
-                                })
-                                .muted(),
-                            ),
-                    )
-                    .when(!timeline_collapsed, |this| {
-                        this.child(self.timeline.clone())
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(24.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .bg(colors.panel)
-                    .text_color(colors.muted_foreground)
-                    .text_size(px(11.0))
-                    .child(div().flex_1().min_w_0().truncate().child(status))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(duration)
-                            .child("·")
-                            .child(format!(
-                                "{}×{} · {}",
-                                editor.project.width, editor.project.height, fps
-                            ))
-                            .child("·")
-                            .child(autosave),
-                    ),
-            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .h(px(32.0))
+                                .px_2()
+                                .bg(colors.panel)
+                                .child(
+                                    div()
+                                        .id("timeline-toggle-tooltip")
+                                        .tooltip(tooltip(if timeline_collapsed {
+                                            "Expand Timeline"
+                                        } else {
+                                            "Collapse Timeline"
+                                        }))
+                                        .child(
+                                            IconButton::new(
+                                                "timeline-toggle",
+                                                if timeline_collapsed {
+                                                    IconName::ChevronRight
+                                                } else {
+                                                    IconName::ChevronDown
+                                                },
+                                                "Toggle Timeline",
+                                            )
+                                            .size(12.0)
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    window.dispatch_action(
+                                                        Box::new(crate::ToggleTimelineDock),
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .child(Label::new("Timeline").muted())
+                                .child(div().flex_1())
+                                .child(
+                                    Label::new(if timeline_collapsed {
+                                        "Hidden".to_string()
+                                    } else {
+                                        format!("{:.0} px", editor.settings.timeline_h)
+                                    })
+                                    .muted(),
+                                ),
+                        )
+                        .when(!timeline_collapsed, |this| {
+                            this.child(self.timeline.clone())
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .bg(colors.panel)
+                        .text_color(colors.muted_foreground)
+                        .text_size(px(11.0))
+                        .child(div().flex_1().min_w_0().truncate().child(status))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(duration)
+                                .child("·")
+                                .child(format!(
+                                    "{}×{} · {}",
+                                    editor.project.width, editor.project.height, fps
+                                ))
+                                .child("·")
+                                .child(autosave),
+                        ),
+                )
+            })
+            .when(!on_editor_screen && ffmpeg_banner_visible, |this| {
+                this.child(ffmpeg_banner(self.editor.clone(), colors))
+            })
+            .when_some(home, |this, home| this.child(home))
             .when(true, |this| match &editor.context_menu {
                 Some(menu) => this.child(context_menu_panel(self.editor.clone(), menu)),
                 None => this,
@@ -1426,6 +1559,11 @@ impl Render for Shell {
                         .items_center()
                         .justify_center()
                         .bg(colors.overlay_scrim)
+                        // A modal scrim must own the pointer: clicks outside
+                        // the card never reach the surface behind it.
+                        .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                            window.prevent_default()
+                        })
                         .child(
                             div()
                                 .flex()
@@ -1495,291 +1633,7 @@ impl Render for Shell {
                 )
             })
             .when(editor.show_export_modal, |this| {
-                let header_close_editor = self.editor.clone();
-                let done_close_editor = self.editor.clone();
-                let failed_close_editor = self.editor.clone();
-                let idle_close_editor = self.editor.clone();
-                let cancel_run_editor = self.editor.clone();
-                let change_path_editor = self.editor.clone();
-                let start_editor = self.editor.clone();
-                let open_folder_editor = self.editor.clone();
-                let exporting = editor.export_state.is_some();
-                let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
-                let base_settings = vicut_media::ExportSettings {
-                    width: editor.project.width,
-                    height: editor.project.height,
-                    fps_num: editor.project.fps.numerator,
-                    fps_den: editor.project.fps.denominator.max(1),
-                    ..vicut_media::ExportSettings::default()
-                };
-                let effective = editor.export_preset.apply(base_settings);
-                let body = if exporting {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(Label::new(format!("Exporting… {pct:.0}%")))
-                        .child(
-                            div()
-                                .flex_none()
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(colors.muted)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(colors.primary)
-                                        .w(relative((pct / 100.0) as f32)),
-                                ),
-                        )
-                        .child(
-                            Label::new(format!(
-                                "to {}",
-                                editor.default_export_output_path().display()
-                            ))
-                            .muted(),
-                        )
-                        .child(
-                            div().flex().flex_none().items_center().gap_1().child(
-                                Button::new("export-cancel-run", "Cancel Export")
-                                    .size(ButtonSize::Small)
-                                    .variant(ButtonVariant::Destructive)
-                                    .on_click(move |_, _, cx| {
-                                        cancel_run_editor.update(cx, |e, cx| {
-                                            e.cancel_export();
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                        )
-                        .into_any_element()
-                } else {
-                    match &editor.export_outcome {
-                        Some(Ok(path)) => div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(Label::new("Export complete."))
-                            .child(Label::new(path.display().to_string()).muted())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("export-open-folder", "Open Output Folder")
-                                            .size(ButtonSize::Small)
-                                            .on_click({
-                                                let path = path.clone();
-                                                move |_, _, cx| {
-                                                    dialogs::open_output_folder(
-                                                        open_folder_editor.clone(),
-                                                        path.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("export-done-close", "Close")
-                                            .size(ButtonSize::Small)
-                                            .variant(ButtonVariant::Ghost)
-                                            .on_click(move |_, _, cx| {
-                                                done_close_editor.update(cx, |e, cx| {
-                                                    e.show_export_modal = false;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                            )
-                            .into_any_element(),
-                        Some(Err(message)) => div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_color(colors.destructive).child(
-                                if message == "cancelled" {
-                                    "Export cancelled.".to_string()
-                                } else {
-                                    format!("Export failed: {message}")
-                                },
-                            ))
-                            .child(
-                                div().flex().flex_none().items_center().gap_1().child(
-                                    Button::new("export-failed-close", "Close")
-                                        .size(ButtonSize::Small)
-                                        .variant(ButtonVariant::Ghost)
-                                        .on_click(move |_, _, cx| {
-                                            failed_close_editor.update(cx, |e, cx| {
-                                                e.show_export_modal = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                            )
-                            .into_any_element(),
-                        None => div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(
-                                        vicut_media::ExportPreset::all()
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(index, preset)| {
-                                                let preset_editor = self.editor.clone();
-                                                let active = editor.export_preset == preset;
-                                                Button::new(
-                                                    ("export-preset", index),
-                                                    preset.label(),
-                                                )
-                                                .size(ButtonSize::Small)
-                                                .variant(if active {
-                                                    ButtonVariant::Default
-                                                } else {
-                                                    ButtonVariant::Secondary
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    preset_editor.update(cx, |e, cx| {
-                                                        e.export_preset = preset;
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .into_any_element()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "{}×{} · {}/{} fps · {} · AAC {}k · CRF {}",
-                                    effective.width,
-                                    effective.height,
-                                    effective.fps_num,
-                                    effective.fps_den,
-                                    effective.video_codec,
-                                    effective.audio_bitrate_kbps,
-                                    effective.crf
-                                ))
-                                .muted(),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Label::new(
-                                            editor
-                                                .default_export_output_path()
-                                                .display()
-                                                .to_string(),
-                                        )
-                                        .muted(),
-                                    )
-                                    .child(
-                                        Button::new("export-change-path", "Change Path…")
-                                            .size(ButtonSize::Small)
-                                            .variant(ButtonVariant::Secondary)
-                                            .on_click(move |_, _, cx| {
-                                                dialogs::pick_export_path(
-                                                    change_path_editor.clone(),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("export-start", "Start Export")
-                                            .size(ButtonSize::Small)
-                                            .on_click(move |_, _, cx| {
-                                                start_editor.update(cx, |e, cx| {
-                                                    let path = e.default_export_output_path();
-                                                    if let Err(message) =
-                                                        e.start_mp4_export(&path, cx)
-                                                    {
-                                                        e.status = message;
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("export-close", "Cancel")
-                                            .size(ButtonSize::Small)
-                                            .variant(ButtonVariant::Ghost)
-                                            .on_click(move |_, _, cx| {
-                                                idle_close_editor.update(cx, |e, cx| {
-                                                    e.show_export_modal = false;
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                            )
-                            .into_any_element(),
-                    }
-                };
-                this.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(colors.overlay_scrim)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .w(px(520.0))
-                                .p_4()
-                                .rounded(radii.md)
-                                .border_1()
-                                .border_color(colors.border)
-                                .bg(colors.popover)
-                                .text_color(colors.popover_foreground)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Label::new("Export MP4"))
-                                        .child(div().flex_1())
-                                        .child(
-                                            Button::new("export-modal-close", "✕")
-                                                .size(ButtonSize::XSmall)
-                                                .variant(ButtonVariant::Ghost)
-                                                .on_click(move |_, _, cx| {
-                                                    header_close_editor.update(cx, |e, cx| {
-                                                        e.show_export_modal = false;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        ),
-                                )
-                                .child(body),
-                        ),
-                )
+                this.child(dialogs::ExportModal::new(self.editor.clone()))
             })
             .when(!self.toasts.is_empty() && settings.show_toasts, |this| {
                 this.child(

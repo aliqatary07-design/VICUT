@@ -1,17 +1,27 @@
-//! Native file dialogs — thin wrappers over GPUI platform prompts.
+//! Native file dialogs and the in-app Export sheet.
 //!
 //! Open/save/import/export all go through the OS picker
 //! ([`gpui::App::prompt_for_paths`] / `prompt_for_new_path`), so the
 //! desktop honors native favorites, network shares, and sandboxes. The pure
 //! helpers below (extensions, suggested names, sync read/write) stay
-//! UI-free and unit-tested.
+//! UI-free and unit-tested. [`ExportModal`] is the CapCut-style MP4 export
+//! sheet rendered by the shell; it exposes only real export options and
+//! writes through existing editor methods.
 
 use std::path::{Path, PathBuf};
 
-use gpui::{App, AsyncApp, Entity, PathPromptOptions};
+use gpui::{
+    AnyElement, App, AsyncApp, Entity, FontWeight, IntoElement, PathPromptOptions, RenderOnce,
+    SharedString, Window, div, prelude::*, px, relative,
+};
 
+use crate::components::{
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Icon, IconButton, IconName, Label,
+    Section, Segmented,
+};
 use crate::editor::EditorState;
 use crate::media::{DesktopAsset, MediaKind};
+use crate::theme::{ActiveTheme, SemanticColors};
 
 /// Project file extension (also the save-dialog default).
 pub const PROJECT_EXTENSION: &str = "vicut";
@@ -577,6 +587,621 @@ pub fn pick_export_path(editor: Entity<EditorState>, cx: &mut App) {
     .detach();
 }
 
+// ---------------------------------------------------------------------------
+// Export sheet (CapCut-style)
+// ---------------------------------------------------------------------------
+
+/// Short segment label for an export preset; the full preset name is shown
+/// under the control. Every preset maps 1:1 to the real
+/// [`vicut_media::ExportPreset`].
+fn preset_short_label(preset: vicut_media::ExportPreset) -> &'static str {
+    use vicut_media::ExportPreset;
+    match preset {
+        ExportPreset::YouTube1080p => "1080p",
+        ExportPreset::Reels916 => "9:16",
+        ExportPreset::Lightweight720p => "720p",
+        ExportPreset::MatchProject => "Project",
+    }
+}
+
+/// `mm:ss` (or `h:mm:ss`) for a tick duration, rounded to the nearest second.
+fn format_duration_ticks(ticks: i64) -> String {
+    let total = vicut_media::ticks_to_seconds(ticks.max(0)).round() as i64;
+    let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Close the Export sheet; a running export (if any) keeps going and its
+/// progress stays on the status line.
+fn close_export_modal(editor: Entity<EditorState>, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        editor.show_export_modal = false;
+        cx.notify();
+    });
+}
+
+/// Start the MP4 export at the path the sheet shows. A refusal (export
+/// already running, missing FFmpeg, empty timeline) lands on the status
+/// line, never silently.
+fn request_export_start(editor: Entity<EditorState>, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        let path = editor.default_export_output_path();
+        if let Err(message) = editor.start_mp4_export(&path, cx) {
+            editor.status = message;
+        }
+        cx.notify();
+    });
+}
+
+/// Ask the running export to stop; the poller reports the outcome and
+/// clears the running state.
+fn request_export_cancel(editor: Entity<EditorState>, cx: &mut App) {
+    editor.update(cx, |editor, cx| {
+        editor.cancel_export();
+        cx.notify();
+    });
+}
+
+fn export_value(colors: SemanticColors, text: impl Into<SharedString>) -> AnyElement {
+    div()
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.foreground)
+        .child(text.into())
+        .into_any_element()
+}
+
+fn export_meta_row(colors: SemanticColors, label: &'static str, value: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(colors.muted_foreground)
+                .child(label),
+        )
+        .child(value)
+        .into_any_element()
+}
+
+/// Everything the Export sheet reads from the editor for one frame,
+/// copied out of the entity so click handlers can capture owned values.
+struct ExportSnapshot {
+    exporting: bool,
+    fraction: f32,
+    outcome: Option<Result<PathBuf, String>>,
+    preset: vicut_media::ExportPreset,
+    output_path: PathBuf,
+    effective: vicut_media::ExportSettings,
+    duration_ticks: i64,
+}
+
+impl ExportSnapshot {
+    fn read(state: &EditorState) -> Self {
+        // Same base the export engine receives: the project canvas and
+        // frame rate, then the selected preset's overrides on top.
+        let base = vicut_media::ExportSettings {
+            width: state.project.width,
+            height: state.project.height,
+            fps_num: state.project.fps.numerator,
+            fps_den: state.project.fps.denominator.max(1),
+            ..vicut_media::ExportSettings::default()
+        };
+        let preset = state.export_preset;
+        Self {
+            exporting: state.export_state.is_some(),
+            fraction: state.export_progress_fraction().unwrap_or(0.0),
+            outcome: state.export_outcome.clone(),
+            preset,
+            output_path: state.default_export_output_path(),
+            effective: preset.apply(base),
+            duration_ticks: crate::timeline_state::project_duration_ticks(&state.project),
+        }
+    }
+}
+
+/// CapCut-style MP4 export sheet: a header with the export icon and close
+/// button, settings sections next to a live summary (two columns on wide
+/// viewports, one when narrow), running/success/error states, and a footer
+/// with the real export actions.
+#[derive(IntoElement)]
+pub(crate) struct ExportModal {
+    editor: Entity<EditorState>,
+}
+
+impl ExportModal {
+    pub(crate) fn new(editor: Entity<EditorState>) -> Self {
+        Self { editor }
+    }
+}
+
+impl RenderOnce for ExportModal {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = window.theme();
+        let colors = theme.colors;
+        let radii = theme.radii;
+        let viewport = window.viewport_size();
+        let viewport_width: f32 = viewport.width.into();
+        let viewport_height: f32 = viewport.height.into();
+        let modal_width = (viewport_width - 48.0).clamp(320.0, 760.0);
+        let modal_height = (viewport_height - 48.0).clamp(240.0, 720.0);
+        let wide = modal_width >= 600.0;
+
+        let editor = self.editor;
+        let snapshot = {
+            let state = editor.read(cx);
+            ExportSnapshot::read(&state)
+        };
+        let active_preset = vicut_media::ExportPreset::all()
+            .iter()
+            .position(|preset| *preset == snapshot.preset)
+            .unwrap_or(0);
+        let success_path = match &snapshot.outcome {
+            Some(Ok(path)) => Some(path.clone()),
+            _ => None,
+        };
+
+        // ---- header ----
+        let header_close = editor.clone();
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(48.0))
+            .px_4()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(Icon::new(IconName::Export).size(16.0).color(colors.primary))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Export"),
+            )
+            .child(Badge::new("MP4").variant(BadgeVariant::Outline))
+            .child(div().flex_1())
+            .child(
+                IconButton::new("export-modal-close", IconName::Close, "Close export")
+                    .on_click(move |_, _, cx| close_export_modal(header_close.clone(), cx)),
+            );
+
+        // ---- settings sections (left column) ----
+        let preset_editor = editor.clone();
+        let preset_control = Segmented::new(
+            "export-preset",
+            vicut_media::ExportPreset::all().map(preset_short_label),
+            active_preset,
+        )
+        .on_select(move |index, _, cx| {
+            if let Some(preset) = vicut_media::ExportPreset::all().get(index).copied() {
+                preset_editor.update(cx, |editor, cx| {
+                    editor.export_preset = preset;
+                    cx.notify();
+                });
+            }
+        });
+
+        let format_section = Section::new("export-section-format", "Format")
+            .child(export_meta_row(
+                colors,
+                "Container",
+                Badge::new("MP4")
+                    .variant(BadgeVariant::Outline)
+                    .into_any_element(),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Video",
+                export_value(colors, snapshot.effective.video_codec.clone()),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Audio",
+                export_value(colors, snapshot.effective.audio_codec.to_uppercase()),
+            ));
+
+        let resolution_section = Section::new("export-section-resolution", "Resolution")
+            .child(preset_control)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Badge::new(format!(
+                            "{}×{}",
+                            snapshot.effective.width, snapshot.effective.height
+                        ))
+                        .variant(BadgeVariant::Secondary),
+                    )
+                    .child(Label::new(snapshot.preset.label()).muted()),
+            );
+
+        let quality_section = Section::new("export-section-quality", "Quality")
+            .child(export_meta_row(
+                colors,
+                "Rate control",
+                export_value(colors, format!("CRF {}", snapshot.effective.crf)),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Encoder preset",
+                export_value(colors, snapshot.effective.preset.clone()),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Audio bitrate",
+                export_value(
+                    colors,
+                    format!("{} kbps", snapshot.effective.audio_bitrate_kbps),
+                ),
+            ))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(colors.muted_foreground)
+                    .child("Constant-quality encoding: file size depends on content."),
+            );
+
+        let change_path_editor = editor.clone();
+        let output_section = Section::new("export-section-output", "Output").child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(radii.sm)
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.muted)
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .size(14.0)
+                                .color(colors.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(colors.foreground)
+                                .child(snapshot.output_path.display().to_string()),
+                        ),
+                )
+                .child(
+                    Button::new("export-change-path", "Change Path…")
+                        .size(ButtonSize::Small)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            pick_export_path(change_path_editor.clone(), cx);
+                        }),
+                ),
+        );
+
+        // ---- summary (right column) ----
+        let status = if snapshot.exporting {
+            (
+                format!("Exporting {:.0}%", snapshot.fraction * 100.0),
+                colors.info,
+            )
+        } else {
+            match &snapshot.outcome {
+                Some(Ok(_)) => ("Completed".to_string(), colors.success),
+                Some(Err(message)) if message == "cancelled" => {
+                    ("Cancelled".to_string(), colors.muted_foreground)
+                }
+                Some(Err(_)) => ("Failed".to_string(), colors.destructive),
+                None => ("Ready".to_string(), colors.muted_foreground),
+            }
+        };
+        let summary = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(wide, |this| this.w(px(224.0)).flex_none())
+            .when(!wide, |this| this.w_full())
+            .rounded(radii.md)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.panel)
+            .p_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Summary"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status.1)
+                            .child(status.0),
+                    ),
+            )
+            .child(export_meta_row(
+                colors,
+                "Resolution",
+                export_value(
+                    colors,
+                    format!("{}×{}", snapshot.effective.width, snapshot.effective.height),
+                ),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Frame rate",
+                export_value(
+                    colors,
+                    format!(
+                        "{}/{} fps",
+                        snapshot.effective.fps_num, snapshot.effective.fps_den
+                    ),
+                ),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Duration",
+                export_value(colors, format_duration_ticks(snapshot.duration_ticks)),
+            ))
+            .child(export_meta_row(
+                colors,
+                "Output",
+                export_value(
+                    colors,
+                    snapshot
+                        .output_path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| snapshot.output_path.display().to_string()),
+                ),
+            ));
+
+        // ---- running state ----
+        let progress_body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Exporting MP4"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.primary)
+                            .child(format!("{:.0}%", snapshot.fraction * 100.0)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(6.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(colors.muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(colors.primary)
+                            .w(relative(snapshot.fraction)),
+                    ),
+            )
+            .child(Label::new(format!("Writing {}", snapshot.output_path.display())).muted())
+            .child(
+                Label::new(format!(
+                    "Timeline duration {}",
+                    format_duration_ticks(snapshot.duration_ticks)
+                ))
+                .muted(),
+            )
+            .into_any_element();
+
+        // ---- finished states ----
+        let outcome_body = match &snapshot.outcome {
+            Some(Ok(path)) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.success)
+                            .child("Export complete"),
+                    )
+                    .child(Label::new(path.display().to_string()).muted())
+                    .into_any_element(),
+            ),
+            Some(Err(message)) if message == "cancelled" => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Export cancelled."),
+                    )
+                    .into_any_element(),
+            ),
+            Some(Err(message)) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(radii.md)
+                    .border_1()
+                    .border_color(colors.destructive.opacity(0.35))
+                    .bg(colors.destructive.opacity(0.08))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.destructive)
+                            .child("Export failed"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(colors.destructive)
+                            .child(message.clone()),
+                    )
+                    .into_any_element(),
+            ),
+            None => None,
+        };
+
+        // ---- body ----
+        let settings_column = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .when(wide, |this| this.flex_1())
+            .child(format_section)
+            .child(resolution_section)
+            .child(quality_section)
+            .child(output_section);
+        let body = if snapshot.exporting {
+            progress_body
+        } else if let Some(outcome) = outcome_body {
+            outcome
+        } else {
+            div()
+                .flex()
+                .when(wide, |this| this.flex_row().items_start().gap_4())
+                .when(!wide, |this| this.flex_col().gap_4())
+                .child(settings_column)
+                .child(summary)
+                .into_any_element()
+        };
+
+        // ---- footer ----
+        let close_footer = editor.clone();
+        let cancel_footer = editor.clone();
+        let start_footer = editor.clone();
+        let folder_footer = editor.clone();
+        let secondary_label = if snapshot.outcome.is_some() {
+            "Close"
+        } else {
+            "Cancel"
+        };
+        let footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(div().flex_1())
+            .child(if snapshot.exporting {
+                Button::new("export-cancel-run", "Cancel Export")
+                    .size(ButtonSize::Small)
+                    .variant(ButtonVariant::Destructive)
+                    .on_click(move |_, _, cx| request_export_cancel(cancel_footer.clone(), cx))
+            } else {
+                Button::new("export-cancel", secondary_label)
+                    .size(ButtonSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(move |_, _, cx| close_export_modal(close_footer.clone(), cx))
+            })
+            .when_some(success_path, |this, path| {
+                this.child(
+                    Button::new("export-open-folder", "Open Output Folder")
+                        .size(ButtonSize::Small)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            open_output_folder(folder_footer.clone(), path.clone(), cx);
+                        }),
+                )
+            })
+            .child(
+                Button::new("export-start", "Export")
+                    .size(ButtonSize::Small)
+                    .disabled(snapshot.exporting)
+                    .on_click(move |_, _, cx| request_export_start(start_footer.clone(), cx)),
+            );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(colors.overlay_scrim)
+            // A modal scrim must own the pointer: clicks outside the card
+            // never reach the surface behind it.
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .child(
+                div()
+                    .id("export-modal-card")
+                    .flex()
+                    .flex_col()
+                    .w(px(modal_width))
+                    .max_h(px(modal_height))
+                    .rounded(radii.lg)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.popover)
+                    .text_color(colors.popover_foreground)
+                    .overflow_hidden()
+                    .child(header)
+                    .child(
+                        div()
+                            .id("export-modal-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .child(body),
+                    )
+                    .child(footer),
+            )
+    }
+}
+
 /// "Load .cube…" from Inspector → Effects: native open picker; the file
 /// is read + parsed off the UI thread and lands as an undoable LUT
 /// effect on the clip. Every failure surfaces in the editor status line
@@ -729,6 +1354,26 @@ mod tests {
     fn dirty_guard_blocks_open_and_close() {
         assert!(dirty_blocks_open(true));
         assert!(!dirty_blocks_open(false));
+    }
+
+    #[test]
+    fn formats_export_durations() {
+        assert_eq!(format_duration_ticks(0), "00:00");
+        assert_eq!(format_duration_ticks(-5), "00:00");
+        assert_eq!(format_duration_ticks(240_000), "00:02");
+        assert_eq!(
+            format_duration_ticks(3 * 3600 * 120_000 + 61 * 120_000),
+            "3:01:01"
+        );
+    }
+
+    #[test]
+    fn preset_segment_labels_follow_preset_order() {
+        let labels: Vec<&str> = vicut_media::ExportPreset::all()
+            .into_iter()
+            .map(preset_short_label)
+            .collect();
+        assert_eq!(labels, ["1080p", "9:16", "720p", "Project"]);
     }
 
     #[test]

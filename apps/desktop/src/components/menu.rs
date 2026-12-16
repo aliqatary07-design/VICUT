@@ -12,8 +12,6 @@ use crate::theme::ActiveTheme;
 pub(crate) struct MenuItem {
     id: SharedString,
     label: SharedString,
-    shortcut: Option<SharedString>,
-    disabled: bool,
     danger: bool,
 }
 
@@ -22,20 +20,8 @@ impl MenuItem {
         Self {
             id: id.into(),
             label: label.into(),
-            shortcut: None,
-            disabled: false,
             danger: false,
         }
-    }
-
-    pub(crate) fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(shortcut.into());
-        self
-    }
-
-    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
     }
 
     pub(crate) fn danger(mut self, danger: bool) -> Self {
@@ -103,14 +89,12 @@ impl RenderOnce for MenuList {
                 let MenuItem {
                     id: item_id,
                     label,
-                    shortcut,
-                    disabled,
                     danger,
                 } = item;
                 let select = on_select.clone();
                 let click_id = item_id.clone();
 
-                let mut row = div()
+                div()
                     .id((id.clone(), item_id))
                     .flex()
                     .items_center()
@@ -132,31 +116,14 @@ impl RenderOnce for MenuList {
                             })
                             .child(label),
                     )
-                    .when_some(shortcut, |this, shortcut| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.0))
-                                .text_color(colors.muted_foreground)
-                                .child(shortcut),
-                        )
-                    });
-
-                if disabled {
-                    row = row.opacity(0.5).cursor_not_allowed();
-                } else {
-                    row = row
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(colors.accent_tint))
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            if let Some(select) = &select {
-                                select(click_id.clone(), window, cx);
-                            }
-                        });
-                }
-
-                row
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(colors.accent_tint))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(select) = &select {
+                            select(click_id.clone(), window, cx);
+                        }
+                    })
             }))
     }
 }
