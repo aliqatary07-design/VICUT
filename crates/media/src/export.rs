@@ -523,7 +523,8 @@ fn escape_filter_path(path: &Path) -> String {
 
 /// FFmpeg equivalent of [`crate::grade::apply_color_grade`]: exposure and
 /// brightness fold into `eq`'s additive brightness, contrast/saturation map
-/// 1:1, temperature rides mid-tone `colorbalance` (preview shifts +/-60).
+/// 1:1, temperature/tint/shadows/highlights ride `colorbalance`, whites/blacks
+/// ride `curves`, and vibrance uses FFmpeg's `vibrance` filter.
 fn grade_filters(grade: &ColorGrade) -> Vec<String> {
     let grade = grade.clamped();
     if grade.is_identity() {
@@ -537,14 +538,51 @@ fn grade_filters(grade: &ColorGrade) -> Vec<String> {
         fmt_num(grade.contrast as f64),
         fmt_num(grade.saturation as f64)
     )];
+
+    let mut cb_parts: Vec<String> = Vec::new();
     if grade.temperature.abs() > 1e-6 {
         let shift = (grade.temperature * 0.2) as f64;
+        cb_parts.push(format!("rm={}:bm={}", fmt_num(shift), fmt_num(-shift)));
+    }
+    if grade.tint.abs() > 1e-6 {
+        let shift = (-grade.tint * 0.2) as f64;
+        cb_parts.push(format!("gm={}", fmt_num(shift)));
+    }
+    if grade.shadows.abs() > 1e-6 {
+        let s = (grade.shadows * 0.35) as f64;
+        let v = fmt_num(s);
+        cb_parts.push(format!("rs={v}:gs={v}:bs={v}"));
+    }
+    if grade.highlights.abs() > 1e-6 {
+        let h = (grade.highlights * 0.35) as f64;
+        let v = fmt_num(h);
+        cb_parts.push(format!("rh={v}:gh={v}:bh={v}"));
+    }
+    if !cb_parts.is_empty() {
+        filters.push(format!("colorbalance={}", cb_parts.join(":")));
+    }
+
+    if grade.blacks.abs() > 1e-6 || grade.whites.abs() > 1e-6 {
+        let x0 = ((-grade.blacks * 0.15).max(0.0)).min(0.45) as f64;
+        let y0 = ((grade.blacks * 0.15).max(0.0)).min(0.45) as f64;
+        let x1 = ((1.0 - grade.whites * 0.15).min(1.0)).max(0.55) as f64;
+        let y1 = ((1.0 + grade.whites * 0.15).min(1.0)).max(0.55) as f64;
         filters.push(format!(
-            "colorbalance=rm={}:bm={}",
-            fmt_num(shift),
-            fmt_num(-shift)
+            "curves=master='{}/{} 0.5/0.5 {}/{}'",
+            fmt_num(x0),
+            fmt_num(y0),
+            fmt_num(x1),
+            fmt_num(y1)
         ));
     }
+
+    if grade.vibrance.abs() > 1e-6 {
+        filters.push(format!(
+            "vibrance=intensity={}",
+            fmt_num(grade.vibrance as f64)
+        ));
+    }
+
     filters
 }
 
@@ -1682,5 +1720,25 @@ mod tests {
         let drift = (info.duration_ticks - sec(4)).abs();
         assert!(drift <= sec(4) / 10, "duration drift {drift}: {info:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grade_filters_emits_tonal_and_vibrance_chains() {
+        let grade = ColorGrade {
+            tint: 0.5,
+            shadows: -0.4,
+            highlights: 0.4,
+            blacks: 0.2,
+            whites: -0.2,
+            vibrance: 0.6,
+            ..Default::default()
+        };
+        let joined = grade_filters(&grade).join(",");
+        assert!(joined.contains("colorbalance="), "{joined}");
+        assert!(joined.contains("gm=-0.1"), "{joined}");
+        assert!(joined.contains("rs=-0.14:gs=-0.14:bs=-0.14"), "{joined}");
+        assert!(joined.contains("rh=0.14:gh=0.14:bh=0.14"), "{joined}");
+        assert!(joined.contains("curves=master="), "{joined}");
+        assert!(joined.contains("vibrance=intensity=0.6"), "{joined}");
     }
 }

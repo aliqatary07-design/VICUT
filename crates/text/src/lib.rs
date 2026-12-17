@@ -20,6 +20,11 @@
 
 use vicut_core::{TextStyle, validate_text_style};
 
+pub mod plural;
+pub mod shaping;
+pub use plural::{CountNoun, PluralCategory, format_count, plural_category};
+pub use shaping::{is_arabic_mark, shape_arabic};
+
 /// Paragraph direction of a text run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextDirection {

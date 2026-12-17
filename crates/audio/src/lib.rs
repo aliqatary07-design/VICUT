@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use vicut_core::{MediaTime, TICKS_PER_SECOND};
 use vicut_engine_api::{EngineError, EngineResult};
 
+pub mod dsp;
+
 /// Convert a played sample-frame count to timeline ticks at `sample_rate`,
 /// rounded to the nearest tick. Positions must be derived from absolute
 /// sample counts through this function — summing per-block rounded
