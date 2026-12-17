@@ -259,6 +259,9 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
             })
             .clone()
     };
+    let ed_fcpxml = host.editor.clone();
+    let ed_otio = host.editor.clone();
+    let ed_pack = host.editor.clone();
     let diagnostics = div()
         .flex()
         .flex_col()
@@ -272,6 +275,38 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
             insp_row(&theme)
                 .child(field_label("Engine"))
                 .child(Label::new("MF + Symphonia + wgpu").muted()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .pt_1()
+                .child(
+                    crate::components::Button::new("export-fcpxml-btn", "FCPXML")
+                        .size(crate::components::ButtonSize::XSmall)
+                        .variant(crate::components::ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            crate::dialogs::export_dialog(ed_fcpxml.clone(), "fcpxml", cx);
+                        }),
+                )
+                .child(
+                    crate::components::Button::new("export-otio-btn", "OTIO")
+                        .size(crate::components::ButtonSize::XSmall)
+                        .variant(crate::components::ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            crate::dialogs::export_dialog(ed_otio.clone(), "otio", cx);
+                        }),
+                )
+                .child(
+                    crate::components::Button::new("export-pack-btn", ".vicutpack")
+                        .size(crate::components::ButtonSize::XSmall)
+                        .variant(crate::components::ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            crate::dialogs::bundle_vicutpack_dialog(ed_pack.clone(), cx);
+                        }),
+                ),
         );
 
     div()

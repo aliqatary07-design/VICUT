@@ -228,6 +228,16 @@ pub struct EditorState {
     pub audio_lufs: Option<f32>,
     /// Running K-weighted loudness meter reset on stop/seek.
     pub lufs_meter: vicut_audio::dsp::LufsMeter,
+    /// Master 3-band EQ gains `[low, mid, high]` in dB (`-12.0..=12.0`).
+    pub master_eq_gains: [f32; 3],
+    /// Master compressor toggle.
+    pub master_comp_enabled: bool,
+    /// Master noise gate toggle.
+    pub master_gate_enabled: bool,
+    /// Real-time 3-band biquad EQ applied to mixed playback audio.
+    pub master_eq: vicut_audio::dsp::ThreeBandEq,
+    /// Real-time compressor/gate applied to mixed playback audio.
+    pub master_dynamics: vicut_audio::dsp::DynamicsProcessor,
     /// Decoded-PCM memo shared with background mix tasks.
     pub audio_cache: Arc<Mutex<AudioCache>>,
     /// Playback generation: bumped on every stop/restart so mixes decoded
@@ -392,6 +402,14 @@ impl EditorState {
             audio_engine: DesktopAudioEngine::new(),
             audio_lufs: None,
             lufs_meter: vicut_audio::dsp::LufsMeter::new(48_000.0),
+            master_eq_gains: [0.0, 0.0, 0.0],
+            master_comp_enabled: false,
+            master_gate_enabled: false,
+            master_eq: vicut_audio::dsp::ThreeBandEq::new(48_000.0),
+            master_dynamics: vicut_audio::dsp::DynamicsProcessor::new(
+                48_000.0,
+                vicut_audio::dsp::DynamicsParams::default(),
+            ),
             audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
             audio_gen: 0,
             audio_chunk_start: i64::MIN,
@@ -451,6 +469,34 @@ impl EditorState {
             ids.insert(asset.id.clone());
         }
         ids
+    }
+
+    /// Set master 3-band EQ gains `[low, mid, high]` in dB and update the live DSP filter.
+    pub fn set_master_eq_gains(&mut self, gains: [f32; 3]) {
+        self.master_eq_gains = [
+            gains[0].clamp(-12.0, 12.0),
+            gains[1].clamp(-12.0, 12.0),
+            gains[2].clamp(-12.0, 12.0),
+        ];
+        self.master_eq.set_gains(
+            self.master_eq_gains[0],
+            self.master_eq_gains[1],
+            self.master_eq_gains[2],
+        );
+    }
+
+    /// Toggle master compressor or noise gate and rebuild the live dynamics processor.
+    pub fn toggle_master_dynamics(&mut self, comp: bool, gate: bool) {
+        self.master_comp_enabled = comp;
+        self.master_gate_enabled = gate;
+        self.master_dynamics = vicut_audio::dsp::DynamicsProcessor::new(
+            48_000.0,
+            vicut_audio::dsp::DynamicsParams {
+                comp_enabled: self.master_comp_enabled,
+                gate_enabled: self.master_gate_enabled,
+                ..Default::default()
+            },
+        );
     }
 
     fn next_id(&mut self, prefix: &str) -> String {

@@ -188,7 +188,7 @@ pub fn build_export_spec(
                     .clone()
                     .unwrap_or(vicut_core::TextPosition { x: 0.5, y: 0.5 });
                 text_overlays.push(vicut_media::ExportTextOverlay {
-                    text: style.text.clone(),
+                    text: vicut_text::shape_caption_text(&style.text),
                     font_file: font_file.to_path_buf(),
                     // Styles are authored against a 1920-wide reference
                     // canvas; scale to the actual export width.

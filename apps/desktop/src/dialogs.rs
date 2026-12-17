@@ -555,13 +555,15 @@ pub fn relink_asset_dialog(editor: Entity<EditorState>, asset_id: String, cx: &m
     .detach();
 }
 
-/// Export flow (`kind`: `"edl"` or `"plan"`): snapshot the artifacts first
-/// (pure), then ask where to write them.
+/// Export flow (`kind`: `"edl"`, `"plan"`, `"fcpxml"`, or `"otio"`): snapshot
+/// the artifacts first (pure), then ask where to write them.
 pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
     let (text, suggested, dir) = {
         let state = editor.read(cx);
         let text = match kind {
             "edl" => state.export_edl(),
+            "fcpxml" => vicut_export::to_fcpxml(&state.project),
+            "otio" => vicut_export::to_otio_json(&state.project),
             _ => state.export_plan_json(),
         };
         (
@@ -571,7 +573,13 @@ pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
         )
     };
     let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
-    let kind_label = if kind == "edl" { "EDL" } else { "render plan" }.to_string();
+    let kind_label = match kind {
+        "edl" => "EDL",
+        "fcpxml" => "FCPXML",
+        "otio" => "OTIO",
+        _ => "render plan",
+    }
+    .to_string();
     cx.spawn(async move |cx| {
         let Ok(Ok(Some(path))) = receiver.await else {
             return;
@@ -582,6 +590,50 @@ pub fn export_dialog(editor: Entity<EditorState>, kind: &str, cx: &mut App) {
                 editor.status = match outcome {
                     Ok(()) => format!("Exported {kind_label} to {}.", path.display()),
                     Err(message) => message,
+                };
+                cx.notify();
+            })
+            .ok();
+    })
+    .detach();
+}
+
+/// Bundle the active project and all present media assets into a portable
+/// `.vicutpack` directory.
+pub fn bundle_vicutpack_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    let (project_json, media_paths, suggested, dir) = {
+        let state = editor.read(cx);
+        let json = state.to_json();
+        let paths: Vec<PathBuf> = state
+            .assets
+            .iter()
+            .filter(|a| !a.missing && a.path.is_file())
+            .map(|a| a.path.clone())
+            .collect();
+        let name = format!("{}.vicutpack", suggested_project_name(&state.project.name));
+        (json, paths, name, default_dir(state.file_path.as_deref()))
+    };
+    let receiver = cx.prompt_for_new_path(&dir, Some(suggested.as_str()));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(pack_dir))) = receiver.await else {
+            return;
+        };
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let refs: Vec<&Path> = media_paths.iter().map(PathBuf::as_path).collect();
+                vicut_export::bundle_vicutpack(&pack_dir, &project_json, &refs)
+            })
+            .await;
+        editor
+            .update(cx, |editor, cx| {
+                editor.status = match result {
+                    Ok(manifest) => format!(
+                        "Bundled {} asset(s) into {}.",
+                        manifest.copied_assets,
+                        manifest.pack_dir.display()
+                    ),
+                    Err(err) => format!(".vicutpack failed: {err}"),
                 };
                 cx.notify();
             })

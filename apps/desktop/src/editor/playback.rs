@@ -415,6 +415,8 @@ impl EditorState {
                                 if skip_samples > 0 {
                                     samples.drain(..skip_samples);
                                 }
+                                editor.master_eq.process_stereo(&mut samples);
+                                editor.master_dynamics.process_stereo(&mut samples);
                                 editor.lufs_meter.push_stereo(&samples);
                                 editor.audio_lufs = Some(editor.lufs_meter.integrated_lufs());
                                 if editor.audio_engine.play_samples_at(
@@ -448,7 +450,9 @@ impl EditorState {
                             return;
                         }
                         match result {
-                            Ok(samples) if !samples.is_empty() => {
+                            Ok(mut samples) if !samples.is_empty() => {
+                                editor.master_eq.process_stereo(&mut samples);
+                                editor.master_dynamics.process_stereo(&mut samples);
                                 editor.lufs_meter.push_stereo(&samples);
                                 editor.audio_lufs = Some(editor.lufs_meter.integrated_lufs());
                                 if editor

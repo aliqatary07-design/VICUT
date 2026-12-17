@@ -607,19 +607,89 @@ pub(crate) fn audio_tab(
                 .child(Label::new(lufs_text).muted()),
         ),
     );
-    let lufs_text = match state.audio_lufs {
-        Some(v) => format!("{v:.1} LUFS"),
-        None => "-- LUFS".to_string(),
-    };
-    column = column.child(
-        host.section(
-            "audio-loudness",
-            "Loudness (BS.1770)",
-            insp_row(&theme)
-                .child(field_label("Integrated"))
-                .child(Label::new(lufs_text).muted()),
+    let eq_gains = state.master_eq_gains;
+    let comp_on = state.master_comp_enabled;
+    let gate_on = state.master_gate_enabled;
+    let mut dsp_box = div().flex().flex_col().gap_1();
+    dsp_box = dsp_box.child(
+        insp_row(&theme).child(field_label("EQ (L/M/H)")).child(
+            Label::new(format!(
+                "{:+.0} / {:+.0} / {:+.0} dB",
+                eq_gains[0], eq_gains[1], eq_gains[2]
+            ))
+            .muted(),
         ),
     );
+    let mut eq_presets = div().flex().flex_wrap().items_center().gap_1();
+    for (id, label, gains) in [
+        ("eq-flat", "Flat", [0.0_f32, 0.0, 0.0]),
+        ("eq-voice", "Voice", [-3.0, 4.0, 2.0]),
+        ("eq-warm", "Warm", [4.0, 0.0, -2.0]),
+        ("eq-bright", "Bright", [-1.0, 1.0, 5.0]),
+    ] {
+        let ed = editor.clone();
+        eq_presets = eq_presets.child(
+            crate::components::Button::new(id, label)
+                .size(crate::components::ButtonSize::XSmall)
+                .variant(if eq_gains == gains {
+                    crate::components::ButtonVariant::Default
+                } else {
+                    crate::components::ButtonVariant::Secondary
+                })
+                .on_click(move |_, _, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_master_eq_gains(gains);
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    dsp_box = dsp_box.child(eq_presets);
+    dsp_box = dsp_box.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child({
+                let ed = editor.clone();
+                crate::components::Button::new(
+                    "dsp-comp-toggle",
+                    if comp_on { "Comp: ON" } else { "Comp: OFF" },
+                )
+                .size(crate::components::ButtonSize::XSmall)
+                .variant(if comp_on {
+                    crate::components::ButtonVariant::Default
+                } else {
+                    crate::components::ButtonVariant::Secondary
+                })
+                .on_click(move |_, _, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.toggle_master_dynamics(!comp_on, gate_on);
+                        cx.notify();
+                    });
+                })
+            })
+            .child({
+                let ed = editor.clone();
+                crate::components::Button::new(
+                    "dsp-gate-toggle",
+                    if gate_on { "Gate: ON" } else { "Gate: OFF" },
+                )
+                .size(crate::components::ButtonSize::XSmall)
+                .variant(if gate_on {
+                    crate::components::ButtonVariant::Default
+                } else {
+                    crate::components::ButtonVariant::Secondary
+                })
+                .on_click(move |_, _, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.toggle_master_dynamics(comp_on, !gate_on);
+                        cx.notify();
+                    });
+                })
+            }),
+    );
+    column = column.child(host.section("audio-master-dsp", "Master DSP", dsp_box));
     column = column.child(host.section(
         "audio-tracks",
         translate(StrKey::Tracks, locale),
