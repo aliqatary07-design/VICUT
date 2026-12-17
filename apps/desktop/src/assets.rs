@@ -91,8 +91,13 @@ const ICONS: &[(&str, &[u8])] = &[
     ("import.svg", include_bytes!("../assets/icons/import.svg")),
 ];
 
+const BRAND_MAIN_ICON: &[u8] = include_bytes!("../assets/marks/vicut-main-icon.png");
+
 impl AssetSource for VicutAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "marks/vicut-main-icon.png" {
+            return Ok(Some(Cow::Borrowed(BRAND_MAIN_ICON)));
+        }
         let Some(name) = path.strip_prefix("icons/") else {
             return Ok(None);
         };

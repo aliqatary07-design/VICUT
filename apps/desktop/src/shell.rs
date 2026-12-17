@@ -1509,7 +1509,46 @@ impl Render for Shell {
                                     ),
                                 ),
                         )
-                        .child(Label::new("VICUT"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    gpui::img("marks/vicut-main-icon.png")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(6.0)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .child(div().text_color(colors.foreground).child("VI"))
+                                        .child(div().text_color(colors.warning).child("CUT")),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .border_color(colors.warning)
+                                        .text_size(px(9.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(colors.warning)
+                                        .child("PRO"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(3.0))
+                                        .bg(colors.destructive),
+                                ),
+                        )
                         .child({
                             let rename_editor = self.editor.clone();
                             div()

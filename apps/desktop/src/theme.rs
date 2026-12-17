@@ -157,65 +157,66 @@ impl Theme {
     }
 
     fn light() -> Self {
-        // Ice White Light: bright ice surfaces, indigo accent, slate text.
+        // Brand Identity Light: pure #FFFFFF contrast, #09090B Obsidian text,
+        // #4F46E5 Indigo primary, #F59E0B Gold pro accent, #EF4444 Red REC/cut.
         let radii = Radii::default();
         Self {
             colors: SemanticColors {
-                background: hex(0xEEF2F9),
-                foreground: hex(0x111827),
+                background: hex(0xFFFFFF),
+                foreground: hex(0x09090B),
                 card: hex(0xFFFFFF),
-                card_foreground: hex(0x111827),
+                card_foreground: hex(0x09090B),
                 popover: hex(0xFFFFFF),
-                popover_foreground: hex(0x111827),
+                popover_foreground: hex(0x09090B),
                 primary: hex(0x4F46E5),
                 primary_foreground: hex(0xFFFFFF),
-                secondary: hex(0xE2E8F5),
-                secondary_foreground: hex(0x111827),
-                muted: hex(0xF8FAFC),
-                muted_foreground: hex(0x64748B),
+                secondary: hex(0xF4F4F5),
+                secondary_foreground: hex(0x09090B),
+                muted: hex(0xFAFAFA),
+                muted_foreground: hex(0x71717A),
                 accent: hex(0x4F46E5),
                 accent_foreground: hex(0xFFFFFF),
-                destructive: hex(0xE11D48),
-                border: hex(0xD8E0F0),
-                input: hex(0xD8E0F0),
+                destructive: hex(0xEF4444),
+                border: hex(0xE4E4E7),
+                input: hex(0xE4E4E7),
                 ring: hex(0x4F46E5),
-                chart_1: hex(0x6366F1),
+                chart_1: hex(0x4F46E5),
                 chart_2: hex(0x10B981),
                 chart_3: hex(0xF59E0B),
                 chart_4: hex(0x06B6D4),
-                chart_5: hex(0x22C55E),
-                sidebar: hex(0xF8FAFC),
-                sidebar_foreground: hex(0x111827),
+                chart_5: hex(0xEF4444),
+                sidebar: hex(0xFAFAFA),
+                sidebar_foreground: hex(0x09090B),
                 sidebar_primary: hex(0x4F46E5),
                 sidebar_primary_foreground: hex(0xFFFFFF),
                 sidebar_accent: hex(0xEEF2FF),
-                sidebar_accent_foreground: hex(0x111827),
-                sidebar_border: hex(0xD8E0F0),
+                sidebar_accent_foreground: hex(0x09090B),
+                sidebar_border: hex(0xE4E4E7),
                 sidebar_ring: hex(0x4F46E5),
                 accent_hover: hex(0x6366F1),
                 accent_pressed: hex(0x4338CA),
                 accent_tint: rgba_hex(0x4F46E5, 0.12),
                 selection: hex(0x4F46E5),
                 focus_ring: hex(0x6366F1),
-                window: hex(0xEEF2F9),
-                panel: hex(0xF8FAFC),
+                window: hex(0xFFFFFF),
+                panel: hex(0xFAFAFA),
                 panel_elevated: hex(0xFFFFFF),
-                overlay_scrim: rgba_hex(0x0F172A, 0.35),
-                monitor: hex(0x000000),
-                timeline: hex(0xF1F4F9),
-                track_header: hex(0xF8FAFC),
-                ruler: hex(0xEDF1F7),
-                lane_alt: hex(0xF5F7FB),
-                playhead: hex(0xE11D48),
-                snap_indicator: hex(0xD97706),
+                overlay_scrim: rgba_hex(0x09090B, 0.35),
+                monitor: hex(0x09090B),
+                timeline: hex(0xF4F4F5),
+                track_header: hex(0xFAFAFA),
+                ruler: hex(0xF4F4F5),
+                lane_alt: hex(0xFAFAFA),
+                playhead: hex(0xEF4444),
+                snap_indicator: hex(0xF59E0B),
                 clip_video: hex(0x4F46E5),
                 clip_audio: hex(0x059669),
-                clip_text: hex(0xD97706),
+                clip_text: hex(0xF59E0B),
                 clip_effect: hex(0x0891B2),
                 clip_transition: hex(0x7C3AED),
                 clip_caption: hex(0xEA580C),
                 success: hex(0x16A34A),
-                warning: hex(0xD97706),
+                warning: hex(0xF59E0B),
                 info: hex(0x0891B2),
             },
             radii,
@@ -224,57 +225,57 @@ impl Theme {
     }
 
     fn dark() -> Self {
-        // Indigo Studio Dark (default): CapCut-like neutral graphite surface
-        // ladder with the VICUT Indigo accent kept for primary actions.
+        // Brand Identity Dark (default): Obsidian #09090B base, #111114 panels,
+        // #FFFFFF contrast, #4F46E5 Indigo primary, #F59E0B Gold pro, #EF4444 Red REC.
         let radii = Radii::default();
         Self {
             colors: SemanticColors {
-                background: hex(0x0C0D12),
-                foreground: hex(0xF2F4F7),
-                card: hex(0x1A1D24),
-                card_foreground: hex(0xF4F7FB),
-                popover: hex(0x1E2129),
-                popover_foreground: hex(0xF4F7FB),
+                background: hex(0x09090B),
+                foreground: hex(0xFFFFFF),
+                card: hex(0x111114),
+                card_foreground: hex(0xFFFFFF),
+                popover: hex(0x18181B),
+                popover_foreground: hex(0xFFFFFF),
                 primary: hex(0x4F46E5),
                 primary_foreground: hex(0xFFFFFF),
-                secondary: hex(0x1D243B),
-                secondary_foreground: hex(0xF4F7FB),
-                muted: hex(0x121726),
-                muted_foreground: hex(0x8A93A3),
+                secondary: hex(0x18181B),
+                secondary_foreground: hex(0xFFFFFF),
+                muted: hex(0x111114),
+                muted_foreground: hex(0xA1A1AA),
                 accent: hex(0x4F46E5),
                 accent_foreground: hex(0xFFFFFF),
-                destructive: hex(0xF43F5E),
-                border: hex(0x262A33),
-                input: hex(0x262A33),
+                destructive: hex(0xEF4444),
+                border: hex(0x27272A),
+                input: hex(0x27272A),
                 ring: hex(0x4F46E5),
-                chart_1: hex(0x6366F1),
+                chart_1: hex(0x4F46E5),
                 chart_2: hex(0x10B981),
                 chart_3: hex(0xF59E0B),
                 chart_4: hex(0x06B6D4),
-                chart_5: hex(0x22C55E),
-                sidebar: hex(0x121726),
-                sidebar_foreground: hex(0xF4F7FB),
+                chart_5: hex(0xEF4444),
+                sidebar: hex(0x111114),
+                sidebar_foreground: hex(0xFFFFFF),
                 sidebar_primary: hex(0x4F46E5),
                 sidebar_primary_foreground: hex(0xFFFFFF),
-                sidebar_accent: hex(0x1A2136),
-                sidebar_accent_foreground: hex(0xF4F7FB),
-                sidebar_border: hex(0x263152),
+                sidebar_accent: hex(0x18181B),
+                sidebar_accent_foreground: hex(0xFFFFFF),
+                sidebar_border: hex(0x27272A),
                 sidebar_ring: hex(0x4F46E5),
                 accent_hover: hex(0x6366F1),
                 accent_pressed: hex(0x4338CA),
-                accent_tint: rgba_hex(0x6366F1, 0.16),
-                selection: hex(0x6366F1),
-                focus_ring: hex(0x818CF8),
-                window: hex(0x0C0D12),
-                panel: hex(0x13151B),
-                panel_elevated: hex(0x1A1D24),
-                overlay_scrim: rgba_hex(0x000000, 0.55),
+                accent_tint: rgba_hex(0x4F46E5, 0.16),
+                selection: hex(0x4F46E5),
+                focus_ring: hex(0x6366F1),
+                window: hex(0x09090B),
+                panel: hex(0x111114),
+                panel_elevated: hex(0x111114),
+                overlay_scrim: rgba_hex(0x09090B, 0.65),
                 monitor: hex(0x000000),
-                timeline: hex(0x101218),
-                track_header: hex(0x161920),
-                ruler: hex(0x0D0F14),
-                lane_alt: hex(0x14161D),
-                playhead: hex(0xF43F5E),
+                timeline: hex(0x09090B),
+                track_header: hex(0x111114),
+                ruler: hex(0x09090B),
+                lane_alt: hex(0x0D0D10),
+                playhead: hex(0xEF4444),
                 snap_indicator: hex(0xF59E0B),
                 clip_video: hex(0x4F46E5),
                 clip_audio: hex(0x10B981),
@@ -365,14 +366,15 @@ mod tests {
     #[test]
     fn dark_theme_uses_graphite_ladder_with_indigo_accent() {
         let dark = Theme::dark();
-        assert_eq!(dark.colors.background, hex(0x0C0D12));
-        assert_eq!(dark.colors.border, hex(0x262A33));
+        assert_eq!(dark.colors.background, hex(0x09090B));
+        assert_eq!(dark.colors.border, hex(0x27272A));
         assert_eq!(dark.colors.primary, hex(0x4F46E5));
-        assert_eq!(dark.colors.window, hex(0x0C0D12));
-        assert_eq!(dark.colors.panel, hex(0x13151B));
-        assert_eq!(dark.colors.panel_elevated, hex(0x1A1D24));
-        assert_eq!(dark.colors.timeline, hex(0x101218));
-        assert_eq!(dark.colors.playhead, hex(0xF43F5E));
+        assert_eq!(dark.colors.window, hex(0x09090B));
+        assert_eq!(dark.colors.panel, hex(0x111114));
+        assert_eq!(dark.colors.panel_elevated, hex(0x111114));
+        assert_eq!(dark.colors.timeline, hex(0x09090B));
+        assert_eq!(dark.colors.playhead, hex(0xEF4444));
+        assert_eq!(dark.colors.warning, hex(0xF59E0B));
         assert_eq!(dark.colors.clip_audio, hex(0x10B981));
         assert_ne!(dark.colors.background, oklch(0.0, 0.0, 0.0));
     }
@@ -392,15 +394,15 @@ mod tests {
     fn translucent_tokens_keep_their_alpha() {
         let dark = Theme::dark();
         assert!((dark.colors.accent_tint.a - 0.16).abs() < 1e-6);
-        assert!((dark.colors.overlay_scrim.a - 0.55).abs() < 1e-6);
+        assert!((dark.colors.overlay_scrim.a - 0.65).abs() < 1e-6);
     }
 
     #[test]
     fn light_theme_uses_ice_white_palette() {
         let light = Theme::light();
-        assert_eq!(light.colors.background, hex(0xEEF2F9));
+        assert_eq!(light.colors.background, hex(0xFFFFFF));
         assert_eq!(light.colors.card, hex(0xFFFFFF));
-        assert_eq!(light.colors.border, hex(0xD8E0F0));
+        assert_eq!(light.colors.border, hex(0xE4E4E7));
     }
 
     #[test]

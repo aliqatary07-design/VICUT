@@ -203,10 +203,39 @@ impl RenderOnce for HomeScreen {
                                     .items_center()
                                     .gap_3()
                                     .child(
+                                        gpui::img("marks/vicut-main-icon.png")
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .rounded(px(10.0)),
+                                    )
+                                    .child(
                                         div()
+                                            .flex()
+                                            .items_center()
                                             .text_3xl()
                                             .font_weight(FontWeight::BOLD)
-                                            .child("VICUT"),
+                                            .child(
+                                                div()
+                                                    .text_color(colors.foreground)
+                                                    .child("VI"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(colors.warning)
+                                                    .child("CUT"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .border_1()
+                                            .border_color(colors.warning)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(colors.warning)
+                                            .child("PRO"),
                                     )
                                     .child(
                                         Badge::new(format!("v{}", env!("CARGO_PKG_VERSION")))
