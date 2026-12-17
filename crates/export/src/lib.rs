@@ -15,8 +15,12 @@
 use vicut_engine_api::{CanvasSize, EngineError, EngineResult, Revision};
 
 pub mod interchange;
+pub mod mf_encoder;
+pub mod pack;
 pub mod queue;
 pub use interchange::{to_fcpxml, to_otio_json};
+pub use mf_encoder::{EncoderInfo, HardwareEncoderKind, MfSinkWriterEncoder, probe_h264_encoders};
+pub use pack::{PackManifest, bundle_vicutpack};
 pub use queue::{QueuedExport, RenderQueue};
 
 /// Lifecycle of one export job.

@@ -5,7 +5,7 @@ use vicut_text::{StrKey, translate};
 
 use crate::components::{Badge, BadgeVariant, Icon, IconName, Label, Segmented};
 
-use super::helpers::{SectionHost, insp_icon, insp_row, kind_icon};
+use super::helpers::{SectionHost, field_label, insp_icon, insp_row, kind_icon};
 
 pub(crate) fn lane_rows(host: &SectionHost, project: &vicut_core::Project) -> Div {
     let theme = host.theme;
@@ -246,6 +246,34 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
         markers = markers.child(Label::new(translate(StrKey::NoMarkersYet, locale)).muted());
     }
 
+    let diag_encoders = {
+        static ENCODERS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        ENCODERS
+            .get_or_init(|| match vicut_export::probe_h264_encoders() {
+                Ok(list) if !list.is_empty() => {
+                    let hw_count = list.iter().filter(|e| e.hardware).count();
+                    format!("{} ({} HW)", list[0].name, hw_count)
+                }
+                Ok(_) => "None".to_string(),
+                Err(e) => format!("Err: {e}"),
+            })
+            .clone()
+    };
+    let diagnostics = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            insp_row(&theme)
+                .child(field_label("H.264 MFT"))
+                .child(Label::new(diag_encoders).muted()),
+        )
+        .child(
+            insp_row(&theme)
+                .child(field_label("Engine"))
+                .child(Label::new("MF + Symphonia + wgpu").muted()),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -257,5 +285,6 @@ pub(crate) fn project_tab(project: &vicut_core::Project, host: &SectionHost) -> 
             translate(StrKey::Markers, locale),
             markers,
         ))
+        .child(host.section("project-diagnostics", "Diagnostics", diagnostics))
         .into_any_element()
 }

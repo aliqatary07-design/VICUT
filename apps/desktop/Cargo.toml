@@ -22,6 +22,7 @@ vicut-audio = { path = "../../crates/audio" }
 vicut-engine-api = { path = "../../crates/engine-api" }
 vicut-gpu = { path = "../../crates/gpu" }
 vicut-text = { path = "../../crates/text" }
+vicut-export = { path = "../../crates/export" }
 unicode-segmentation = "1"
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }

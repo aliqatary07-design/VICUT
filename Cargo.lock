@@ -7088,6 +7088,7 @@ dependencies = [
  "vicut-audio",
  "vicut-core",
  "vicut-engine-api",
+ "vicut-export",
  "vicut-gpu",
  "vicut-media",
  "vicut-text",
@@ -7107,6 +7108,7 @@ version = "0.1.0"
 dependencies = [
  "vicut-core",
  "vicut-engine-api",
+ "windows 0.61.3",
 ]
 
 [[package]]
