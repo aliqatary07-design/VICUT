@@ -36,14 +36,14 @@ impl Render for Tooltip {
         let colors = theme.colors;
 
         div()
-            .py(px(6.0))
-            .px(px(8.0))
+            .py(px(5.0))
+            .px(px(10.0))
             .rounded(theme.radii.sm)
             .border_1()
             .border_color(colors.border)
             .bg(colors.popover)
             .text_color(colors.popover_foreground)
-            .shadow_sm()
+            .shadow_md()
             .text_size(px(11.0))
             .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap()

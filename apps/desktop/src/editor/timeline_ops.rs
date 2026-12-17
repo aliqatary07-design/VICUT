@@ -226,19 +226,58 @@ impl EditorState {
     /// Place the asset on the timeline: picture lanes for video/stills,
     /// audio lanes for audio (creating one when needed), at the lane end.
     pub fn add_clip_for_asset(&mut self, asset_id: &str) -> Result<String, String> {
+        self.place_asset_clip(asset_id, None, None)
+    }
+
+    /// Place the asset on a specific `track_id` at `start_ticks`. Rejects
+    /// incompatible track kinds, locked tracks, and overlaps without journaling.
+    pub fn add_clip_for_asset_at(
+        &mut self,
+        asset_id: &str,
+        track_id: &str,
+        start_ticks: i64,
+    ) -> Result<String, String> {
+        self.place_asset_clip(asset_id, Some(track_id), Some(start_ticks))
+    }
+
+    fn place_asset_clip(
+        &mut self,
+        asset_id: &str,
+        target_track_id: Option<&str>,
+        start_ticks: Option<i64>,
+    ) -> Result<String, String> {
         let asset = self
             .asset(asset_id)
             .ok_or_else(|| format!("unknown asset: {asset_id}"))?
             .clone();
-        let track_id = match asset.kind {
-            MediaKind::Video | MediaKind::Image => self.project.tracks.main.id.clone(),
-            MediaKind::Audio => self
+        let track_id = if let Some(tid) = target_track_id {
+            let track = self
                 .project
                 .tracks
-                .audio
-                .first()
-                .map(|t| t.id.clone())
-                .unwrap_or_default(),
+                .find_track(tid)
+                .ok_or_else(|| format!("unknown track: {tid}"))?;
+            let compatible = match asset.kind {
+                MediaKind::Audio => track.kind == TrackKind::Audio,
+                MediaKind::Video | MediaKind::Image => track.kind != TrackKind::Audio,
+            };
+            if !compatible {
+                return Err(format!(
+                    "{} cannot be placed on {}.",
+                    asset.name, track.name
+                ));
+            }
+            tid.to_string()
+        } else {
+            match asset.kind {
+                MediaKind::Video | MediaKind::Image => self.project.tracks.main.id.clone(),
+                MediaKind::Audio => self
+                    .project
+                    .tracks
+                    .audio
+                    .first()
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default(),
+            }
         };
         let saved_future = self.checkpoint();
         // Both fallible steps run inside one outcome so any failure rolls
@@ -254,12 +293,15 @@ impl EditorState {
             } else {
                 track_id
             };
-            let start = self
-                .project
-                .tracks
-                .find_track(&track_id)
-                .map(|t| t.duration().as_ticks())
-                .unwrap_or(0);
+            let start = match start_ticks {
+                Some(t) => t.max(0),
+                None => self
+                    .project
+                    .tracks
+                    .find_track(&track_id)
+                    .map(|t| t.duration().as_ticks())
+                    .unwrap_or(0),
+            };
             let clip_id = self.next_id("clip");
             let clip = vicut_core::Clip {
                 id: clip_id.clone(),
@@ -285,7 +327,7 @@ impl EditorState {
                 link_group_id: None,
                 color_label: None,
             };
-            // add_clip validates (overlap can only happen on corrupt lanes).
+            // add_clip validates (overlap can only happen on corrupt lanes or occupied drops).
             self.project
                 .add_clip(clip)
                 .map_err(Self::validation_message)?;
@@ -438,6 +480,68 @@ impl EditorState {
                 self.dirty = true;
                 self.status = "Moved clip.".to_string();
                 Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Move a clip across compatible tracks at `new_start_ticks` (one undo step).
+    pub fn move_clip_to_track(
+        &mut self,
+        from_track_id: &str,
+        clip_id: &str,
+        to_track_id: &str,
+        new_start_ticks: i64,
+    ) -> Result<(), String> {
+        if from_track_id == to_track_id {
+            return self.move_clip(from_track_id, clip_id, new_start_ticks);
+        }
+        let saved_future = self.checkpoint();
+        match self.project.move_clip_to_track(
+            from_track_id,
+            clip_id,
+            to_track_id,
+            Some(MediaTime::from_ticks(new_start_ticks)),
+        ) {
+            Ok(()) => {
+                self.dirty = true;
+                self.status = "Moved clip to track.".to_string();
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback(saved_future);
+                Err(Self::validation_message(err))
+            }
+        }
+    }
+
+    /// Duplicate `clip_id` onto `target_track_id` at `start_ticks` (`Alt+Drag`).
+    pub fn duplicate_clip_at(
+        &mut self,
+        source_track_id: &str,
+        clip_id: &str,
+        target_track_id: &str,
+        start_ticks: i64,
+    ) -> Result<String, String> {
+        let Some(orig) = self.clip_ref(source_track_id, clip_id).cloned() else {
+            return Err(format!("unknown clip: {clip_id}"));
+        };
+        let new_id = self.next_id("clip");
+        let mut copy = orig;
+        copy.id = new_id.clone();
+        copy.track_id = target_track_id.to_string();
+        copy.start = MediaTime::from_ticks(start_ticks.max(0));
+        let saved_future = self.checkpoint();
+        match self.project.add_clip(copy) {
+            Ok(()) => {
+                self.extras.fork_clip(clip_id, &new_id);
+                self.timeline.select(&new_id);
+                self.dirty = true;
+                self.status = "Duplicated clip.".to_string();
+                Ok(new_id)
             }
             Err(err) => {
                 self.rollback(saved_future);
@@ -916,6 +1020,324 @@ impl EditorState {
             Err(err) => {
                 self.rollback(saved_future);
                 self.status = Self::validation_message(err);
+            }
+        }
+    }
+
+    // -- CapCut-style quick editing shortcuts --------------------------------
+
+    /// Resolve a clip strictly covering the playhead: selected clip first,
+    /// otherwise any clip on main/overlay/audio covering `playhead_ticks`.
+    fn clip_covering_playhead(&self) -> Option<(String, String, i64, i64)> {
+        let t = self.timeline.playhead_ticks;
+        for clip_id in &self.timeline.selection {
+            if let Some((track_id, start, end)) = self.clip_location(clip_id)
+                && t > start
+                && t < end
+            {
+                return Some((track_id, clip_id.clone(), start, end));
+            }
+        }
+        for track in std::iter::once(&self.project.tracks.main)
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+        {
+            for clip in &track.clips {
+                let start = clip.start.as_ticks();
+                let end = clip.end().as_ticks();
+                if t > start && t < end {
+                    return Some((track.id.clone(), clip.id.clone(), start, end));
+                }
+            }
+        }
+        None
+    }
+
+    /// CapCut `Q`: trim the start of the clip under the playhead to the playhead.
+    pub fn trim_left_to_playhead(&mut self) -> Result<(), String> {
+        let Some((track_id, clip_id, _, _)) = self.clip_covering_playhead() else {
+            return Err("no clip under playhead to trim left".to_string());
+        };
+        let t = self.timeline.playhead_ticks;
+        self.trim_clip_start(&track_id, &clip_id, t)?;
+        self.status = "Trimmed clip start to playhead.".to_string();
+        Ok(())
+    }
+
+    /// CapCut `W`: trim the end of the clip under the playhead to the playhead.
+    pub fn trim_right_to_playhead(&mut self) -> Result<(), String> {
+        let Some((track_id, clip_id, _, _)) = self.clip_covering_playhead() else {
+            return Err("no clip under playhead to trim right".to_string());
+        };
+        let t = self.timeline.playhead_ticks;
+        self.trim_clip_end(&track_id, &clip_id, t)?;
+        self.status = "Trimmed clip end to playhead.".to_string();
+        Ok(())
+    }
+
+    /// Select every clip across all tracks (`Ctrl+A`).
+    pub fn select_all_clips(&mut self) {
+        let ids: Vec<String> = std::iter::once(&self.project.tracks.main)
+            .chain(self.project.tracks.overlay.iter())
+            .chain(self.project.tracks.audio.iter())
+            .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+            .collect();
+        let count = ids.len();
+        self.timeline.selection = ids;
+        self.status = format!("Selected {count} clip(s).");
+    }
+
+    /// Clear timeline selection (`Escape`).
+    pub fn clear_selection(&mut self) {
+        if !self.timeline.selection.is_empty() {
+            self.timeline.clear_selection();
+            self.status = "Selection cleared.".to_string();
+        }
+    }
+
+    /// Select the clip under the playhead (`D`).
+    pub fn select_clip_at_playhead(&mut self) -> Result<(), String> {
+        let t = self.timeline.playhead_ticks;
+        for track in self
+            .project
+            .tracks
+            .overlay
+            .iter()
+            .rev()
+            .chain(std::iter::once(&self.project.tracks.main))
+            .chain(self.project.tracks.audio.iter())
+        {
+            for clip in &track.clips {
+                let start = clip.start.as_ticks();
+                let end = clip.end().as_ticks();
+                if t >= start && t <= end {
+                    self.timeline.select(&clip.id);
+                    self.status = format!("Selected {}.", clip.name);
+                    return Ok(());
+                }
+            }
+        }
+        Err("no clip at playhead".to_string())
+    }
+
+    /// Nudge selected clip(s) horizontally by `delta_ticks` (one undo step).
+    pub fn nudge_selected(&mut self, delta_ticks: i64) -> Result<(), String> {
+        let targets = self.resolve_selection_targets()?;
+        let saved_future = self.checkpoint();
+        for (track_id, clip_id) in &targets {
+            let Some((_, start, _)) = self.clip_location(clip_id) else {
+                continue;
+            };
+            let target_start = (start + delta_ticks).max(0);
+            if let Err(err) =
+                self.project
+                    .move_clip(track_id, clip_id, MediaTime::from_ticks(target_start))
+            {
+                self.rollback(saved_future);
+                return Err(Self::validation_message(err));
+            }
+        }
+        self.dirty = true;
+        self.status = "Nudged selection.".to_string();
+        Ok(())
+    }
+
+    /// Toggle mute (`volume` 0.0 <-> 1.0) on selected clip(s) (`U`).
+    pub fn toggle_selected_mute(&mut self) -> Result<(), String> {
+        let targets = self.resolve_selection_targets()?;
+        let mut muted_any = false;
+        for (track_id, clip_id) in &targets {
+            let current_vol = self.clip_ref(track_id, clip_id).map_or(1.0, |c| c.volume);
+            let next = if current_vol <= 0.001 { 1.0 } else { 0.0 };
+            if next == 0.0 {
+                muted_any = true;
+            }
+            self.set_clip_volume(track_id, clip_id, next)?;
+        }
+        self.status = if muted_any {
+            "Muted selected clip(s).".to_string()
+        } else {
+            "Unmuted selected clip(s).".to_string()
+        };
+        Ok(())
+    }
+
+    /// Step playback speed on selected clip(s) through `[0.25, 0.5, 1.0, 1.5, 2.0, 4.0]`.
+    pub fn step_selected_speed(&mut self, faster: bool) -> Result<(), String> {
+        const STEPS: [f32; 6] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
+        let targets = self.resolve_selection_targets()?;
+        let mut applied_speed = 1.0;
+        for (track_id, clip_id) in &targets {
+            let current = self.clip_ref(track_id, clip_id).map_or(1.0, |c| c.speed);
+            let next = if faster {
+                STEPS
+                    .iter()
+                    .copied()
+                    .find(|&s| s > current + 0.01)
+                    .unwrap_or(4.0)
+            } else {
+                STEPS
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&s| s < current - 0.01)
+                    .unwrap_or(0.25)
+            };
+            applied_speed = next;
+            self.set_clip_speed(track_id, clip_id, next)?;
+        }
+        self.status = format!("Clip speed: {applied_speed:.2}x.");
+        Ok(())
+    }
+
+    /// Reset spatial transform on the selected clip to default (`Alt+R`).
+    pub fn reset_selected_transform(&mut self) -> Result<(), String> {
+        let targets = self.resolve_selection_targets()?;
+        for (track_id, clip_id) in &targets {
+            self.mutate_clip(
+                track_id,
+                clip_id,
+                "Reset clip transform.".to_string(),
+                |clip| {
+                    let blend = clip.transform.blend;
+                    let mut next = vicut_core::ClipTransform::default();
+                    next.blend = blend;
+                    let changed = clip.transform != next;
+                    clip.transform = next;
+                    changed
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Toggle a flag (`"lock"`, `"mute"`, `"solo"`, `"visible"`) on the host
+    /// track of the first selected clip (or the main track).
+    pub fn toggle_active_track_flag(&mut self, flag: &str) -> Result<(), String> {
+        let track_id = self
+            .timeline
+            .selection
+            .first()
+            .and_then(|id| self.clip_location(id))
+            .map(|(t, _, _)| t)
+            .unwrap_or_else(|| self.project.tracks.main.id.clone());
+        let Some(track) = self.project.tracks.find_track(&track_id) else {
+            return Err("track not found".to_string());
+        };
+        let (muted, locked, visible, solo) = match flag {
+            "lock" => (None, Some(!track.locked), None, None),
+            "mute" => (Some(!track.muted), None, None, None),
+            "solo" => (None, None, None, Some(!track.solo)),
+            "visible" => (None, None, Some(!track.visible), None),
+            _ => return Ok(()),
+        };
+        self.set_track_flags(&track_id, muted, locked, visible, solo)?;
+        self.status = format!("Toggled track {flag}.");
+        Ok(())
+    }
+
+    /// Detach audio from the selected video clip onto an audio track as a
+    /// linked clip and mute the video clip (`Alt+D`). One undoable step.
+    pub fn detach_audio_from_selected(&mut self) -> Result<String, String> {
+        let targets = self.resolve_selection_targets()?;
+        let (track_id, clip_id) = targets[0].clone();
+        let track_kind = self
+            .project
+            .tracks
+            .find_track(&track_id)
+            .map(|t| t.kind)
+            .ok_or_else(|| "track not found".to_string())?;
+        if track_kind == TrackKind::Audio {
+            return Err("selected clip is already on an audio track".to_string());
+        }
+        let clip = self
+            .clip_ref(&track_id, &clip_id)
+            .ok_or_else(|| "clip not found".to_string())?
+            .clone();
+        let asset_id = clip
+            .asset_id
+            .as_deref()
+            .ok_or_else(|| "selected clip has no media asset".to_string())?;
+        let has_audio = self
+            .asset(asset_id)
+            .is_some_and(|a| !a.missing && a.has_audio && a.kind != MediaKind::Image);
+        if !has_audio {
+            return Err("selected clip has no audio stream to detach".to_string());
+        }
+
+        let saved_future = self.checkpoint();
+        let outcome = (|| -> Result<String, String> {
+            let audio_track_id = if let Some(t) = self.project.tracks.audio.first() {
+                t.id.clone()
+            } else {
+                let id = self.next_id("track");
+                self.project
+                    .add_track(id.clone(), TrackKind::Audio, "Audio 1")
+                    .map_err(Self::validation_message)?;
+                id
+            };
+            let group_id = clip
+                .link_group_id
+                .clone()
+                .unwrap_or_else(|| self.next_id("link"));
+            if clip.link_group_id.is_none() {
+                self.project
+                    .set_clip_link_group(&track_id, &clip_id, Some(group_id.clone()))
+                    .map_err(Self::validation_message)?;
+            }
+            let audio_clip_id = self.next_id("clip");
+            let audio_clip = vicut_core::Clip {
+                id: audio_clip_id.clone(),
+                track_id: audio_track_id,
+                name: format!("{} (Audio)", clip.name),
+                start: clip.start,
+                duration: clip.duration,
+                source_in: clip.source_in,
+                speed: clip.speed,
+                volume: if clip.volume > 0.001 {
+                    clip.volume
+                } else {
+                    1.0
+                },
+                fade_in: clip.fade_in,
+                fade_out: clip.fade_out,
+                asset_id: clip.asset_id.clone(),
+                keyframes: Vec::new(),
+                effects: Vec::new(),
+                transform: vicut_core::ClipTransform::default(),
+                time_map: clip.time_map.clone(),
+                text: None,
+                compound: None,
+                adjustment: None,
+                tracking: None,
+                multicam: None,
+                link_group_id: Some(group_id),
+                color_label: clip.color_label,
+            };
+            self.project
+                .add_clip(audio_clip)
+                .map_err(Self::validation_message)?;
+            if let Some(video_clip) = self
+                .project
+                .tracks
+                .find_track_mut(&track_id)
+                .and_then(|t| t.clips.iter_mut().find(|c| c.id == clip_id))
+            {
+                video_clip.volume = 0.0;
+            }
+            Ok(audio_clip_id)
+        })();
+
+        match outcome {
+            Ok(audio_clip_id) => {
+                self.timeline.select(&audio_clip_id);
+                self.dirty = true;
+                self.status = "Detached audio to audio track.".to_string();
+                Ok(audio_clip_id)
+            }
+            Err(message) => {
+                self.rollback(saved_future);
+                Err(message)
             }
         }
     }

@@ -193,6 +193,10 @@ fn main() {
             KeyBinding::new("secondary-t", ToggleTimelineDock, None),
             KeyBinding::new("secondary-,", OpenSettings, None),
             KeyBinding::new("secondary-shift-h", GoHome, None),
+            KeyBinding::new("delete", DeleteSelected, None),
+            KeyBinding::new("secondary-/", ToggleCommandPalette, None),
+            KeyBinding::new("g", LinkSelected, None),
+            KeyBinding::new("shift-g", UnlinkSelected, None),
         ]);
         // TextInput editing keys, scoped to the TextInput key context.
         cx.bind_keys([
@@ -392,6 +396,44 @@ pub(crate) fn apply_shortcut_preset(cx: &mut App, code: &str) {
                 "toggle_snap" => KeyBinding::new(keys, ToggleSnap, None),
                 "link_selection" => KeyBinding::new(keys, LinkSelected, None),
                 "unlink_selection" => KeyBinding::new(keys, UnlinkSelected, None),
+                "trim_left_to_playhead" => KeyBinding::new(keys, TrimLeftToPlayhead, None),
+                "trim_right_to_playhead" => KeyBinding::new(keys, TrimRightToPlayhead, None),
+                "select_at_playhead" => KeyBinding::new(keys, SelectAtPlayhead, None),
+                "toggle_mute_clip" => KeyBinding::new(keys, ToggleMuteClip, None),
+                "toggle_follow_playhead" => KeyBinding::new(keys, ToggleFollowPlayhead, None),
+                "tool_ripple" => KeyBinding::new(keys, ToolRipple, None),
+                "zoom_reset" => KeyBinding::new(keys, ZoomReset, None),
+                "zoom_fit" => KeyBinding::new(keys, ZoomFit, None),
+                "slow_down_clip" => KeyBinding::new(keys, SlowDownClip, None),
+                "speed_up_clip" => KeyBinding::new(keys, SpeedUpClip, None),
+                "select_all" => KeyBinding::new(keys, SelectAllClips, None),
+                "clear_selection" => KeyBinding::new(keys, ClearSelection, None),
+                "nudge_left" => KeyBinding::new(keys, NudgeLeft, None),
+                "nudge_right" => KeyBinding::new(keys, NudgeRight, None),
+                "nudge_left_second" => KeyBinding::new(keys, NudgeLeftSecond, None),
+                "nudge_right_second" => KeyBinding::new(keys, NudgeRightSecond, None),
+                "seek_back_5s" => KeyBinding::new(keys, SeekBack5s, None),
+                "seek_forward_5s" => KeyBinding::new(keys, SeekForward5s, None),
+                "toggle_loop" => KeyBinding::new(keys, ToggleLoop, None),
+                "insert_text_title" => KeyBinding::new(keys, InsertTextTitle, None),
+                "apply_cross_dissolve" => KeyBinding::new(keys, ApplyCrossDissolve, None),
+                "reset_transform" => KeyBinding::new(keys, ResetTransform, None),
+                "add_video_track" => KeyBinding::new(keys, AddVideoTrack, None),
+                "add_audio_track" => KeyBinding::new(keys, AddAudioTrack, None),
+                "toggle_track_lock" => KeyBinding::new(keys, ToggleTrackLock, None),
+                "toggle_track_solo" => KeyBinding::new(keys, ToggleTrackSolo, None),
+                "toggle_track_visible" => KeyBinding::new(keys, ToggleTrackVisible, None),
+                "toggle_track_mute" => KeyBinding::new(keys, ToggleTrackMute, None),
+                "browser_media" => KeyBinding::new(keys, BrowserMedia, None),
+                "browser_text" => KeyBinding::new(keys, BrowserText, None),
+                "browser_transitions" => KeyBinding::new(keys, BrowserTransitions, None),
+                "browser_effects" => KeyBinding::new(keys, BrowserEffects, None),
+                "browser_audio" => KeyBinding::new(keys, BrowserAudio, None),
+                "inspector_video" => KeyBinding::new(keys, InspectorVideo, None),
+                "inspector_audio" => KeyBinding::new(keys, InspectorAudio, None),
+                "inspector_effects" => KeyBinding::new(keys, InspectorEffects, None),
+                "inspector_project" => KeyBinding::new(keys, InspectorProject, None),
+                "detach_audio" => KeyBinding::new(keys, DetachAudio, None),
                 _ => return None,
             })
         })
@@ -564,6 +606,262 @@ fn register_action_handlers(cx: &mut App) {
     cx.on_action::<UnlinkSelected>(|_, cx| {
         with_editor_enabled(cx, |e| {
             if let Err(message) = e.unlink_selected_clips() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<TrimLeftToPlayhead>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.trim_left_to_playhead() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<TrimRightToPlayhead>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.trim_right_to_playhead() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<SelectAtPlayhead>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.select_clip_at_playhead() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleMuteClip>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.toggle_selected_mute() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleFollowPlayhead>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.follow_playhead = !e.settings.follow_playhead;
+            let _ = e.settings.save();
+            e.status = if e.settings.follow_playhead {
+                "Follow playhead: On.".to_string()
+            } else {
+                "Follow playhead: Off.".to_string()
+            };
+        });
+    });
+    cx.on_action::<ZoomReset>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.timeline
+                .set_zoom(crate::timeline_state::DEFAULT_PX_PER_SECOND);
+        });
+    });
+    cx.on_action::<ZoomFit>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            let seconds = (e.duration_ticks() as f64 / 120_000.0).max(1.0);
+            e.timeline.set_zoom(800.0 / seconds);
+        });
+    });
+    cx.on_action::<SlowDownClip>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.step_selected_speed(false) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<SpeedUpClip>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.step_selected_speed(true) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<SelectAllClips>(|_, cx| {
+        with_editor_enabled(cx, |e| e.select_all_clips());
+    });
+    cx.on_action::<ClearSelection>(|_, cx| {
+        let editor = cx.global::<ActiveEditor>().0.clone();
+        if editor.read(cx).text_input_focused {
+            return;
+        }
+        with_editor(cx, |e| {
+            if e.show_palette {
+                e.show_palette = false;
+                e.palette_input_focused = false;
+            } else if e.context_menu.is_some() {
+                e.context_menu = None;
+            } else if e.show_settings {
+                e.show_settings = false;
+            } else if e.show_export_modal {
+                e.show_export_modal = false;
+            } else {
+                e.clear_selection();
+            }
+        });
+    });
+    cx.on_action::<NudgeLeft>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            let step = -e.project.fps.ticks_per_frame().max(1);
+            if let Err(message) = e.nudge_selected(step) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<NudgeRight>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            let step = e.project.fps.ticks_per_frame().max(1);
+            if let Err(message) = e.nudge_selected(step) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<NudgeLeftSecond>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.nudge_selected(-120_000) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<NudgeRightSecond>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.nudge_selected(120_000) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<SeekBack5s>(|_, cx| with_editor_enabled(cx, |e| e.seek_by_seconds(-5)));
+    cx.on_action::<SeekForward5s>(|_, cx| with_editor_enabled(cx, |e| e.seek_by_seconds(5)));
+    cx.on_action::<ToggleLoop>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.loop_playback = !e.loop_playback;
+            e.status = if e.loop_playback {
+                "Loop playback: On.".to_string()
+            } else {
+                "Loop playback: Off.".to_string()
+            };
+        });
+    });
+    cx.on_action::<InsertTextTitle>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.insert_text_preset(crate::editor::TextPresetKind::Title) {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ApplyCrossDissolve>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) =
+                e.apply_transition_to_nearest_cut(vicut_core::TransitionType::CrossDissolve)
+            {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ResetTransform>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.reset_selected_transform() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<AddVideoTrack>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.add_overlay_track() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<AddAudioTrack>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.add_audio_track() {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleTrackLock>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.toggle_active_track_flag("lock") {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleTrackSolo>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.toggle_active_track_flag("solo") {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleTrackVisible>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.toggle_active_track_flag("visible") {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<ToggleTrackMute>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.toggle_active_track_flag("mute") {
+                e.status = message;
+            }
+        });
+    });
+    cx.on_action::<BrowserMedia>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.left_rail_open = true;
+            e.left_tab = 0;
+        });
+    });
+    cx.on_action::<BrowserText>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.left_rail_open = true;
+            e.left_tab = 1;
+        });
+    });
+    cx.on_action::<BrowserTransitions>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.left_rail_open = true;
+            e.left_tab = 2;
+        });
+    });
+    cx.on_action::<BrowserEffects>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.left_rail_open = true;
+            e.left_tab = 3;
+        });
+    });
+    cx.on_action::<BrowserAudio>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.left_rail_open = true;
+            e.left_tab = 4;
+        });
+    });
+    cx.on_action::<InspectorVideo>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 0;
+        });
+    });
+    cx.on_action::<InspectorAudio>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 1;
+        });
+    });
+    cx.on_action::<InspectorEffects>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 2;
+        });
+    });
+    cx.on_action::<InspectorProject>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 3;
+        });
+    });
+    cx.on_action::<DetachAudio>(|_, cx| {
+        with_editor_enabled(cx, |e| {
+            if let Err(message) = e.detach_audio_from_selected() {
                 e.status = message;
             }
         });

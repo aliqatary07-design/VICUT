@@ -162,6 +162,196 @@ pub fn preset_bindings(preset: ShortcutPreset) -> Vec<ShortcutBinding> {
             keys: "secondary-shift-l",
             label: "Unlink Clips",
         },
+        ShortcutBinding {
+            action: "trim_left_to_playhead",
+            keys: "q",
+            label: "Trim Start to Playhead",
+        },
+        ShortcutBinding {
+            action: "trim_right_to_playhead",
+            keys: "w",
+            label: "Trim End to Playhead",
+        },
+        ShortcutBinding {
+            action: "select_at_playhead",
+            keys: "d",
+            label: "Select Clip at Playhead",
+        },
+        ShortcutBinding {
+            action: "toggle_mute_clip",
+            keys: "u",
+            label: "Mute / Unmute Clip",
+        },
+        ShortcutBinding {
+            action: "toggle_follow_playhead",
+            keys: "f",
+            label: "Toggle Follow Playhead",
+        },
+        ShortcutBinding {
+            action: "tool_ripple",
+            keys: "r",
+            label: "Ripple Trim Tool",
+        },
+        ShortcutBinding {
+            action: "zoom_reset",
+            keys: "0",
+            label: "Zoom 100%",
+        },
+        ShortcutBinding {
+            action: "zoom_fit",
+            keys: "shift-z",
+            label: "Zoom to Fit",
+        },
+        ShortcutBinding {
+            action: "slow_down_clip",
+            keys: "[",
+            label: "Slow Down Clip",
+        },
+        ShortcutBinding {
+            action: "speed_up_clip",
+            keys: "]",
+            label: "Speed Up Clip",
+        },
+        ShortcutBinding {
+            action: "select_all",
+            keys: "secondary-a",
+            label: "Select All Clips",
+        },
+        ShortcutBinding {
+            action: "clear_selection",
+            keys: "escape",
+            label: "Clear Selection",
+        },
+        ShortcutBinding {
+            action: "nudge_left",
+            keys: "alt-left",
+            label: "Nudge Clip Left (1 Frame)",
+        },
+        ShortcutBinding {
+            action: "nudge_right",
+            keys: "alt-right",
+            label: "Nudge Clip Right (1 Frame)",
+        },
+        ShortcutBinding {
+            action: "nudge_left_second",
+            keys: "alt-shift-left",
+            label: "Nudge Clip Left (1s)",
+        },
+        ShortcutBinding {
+            action: "nudge_right_second",
+            keys: "alt-shift-right",
+            label: "Nudge Clip Right (1s)",
+        },
+        ShortcutBinding {
+            action: "seek_back_5s",
+            keys: "secondary-left",
+            label: "Jump Back 5s",
+        },
+        ShortcutBinding {
+            action: "seek_forward_5s",
+            keys: "secondary-right",
+            label: "Jump Forward 5s",
+        },
+        ShortcutBinding {
+            action: "toggle_loop",
+            keys: "shift-space",
+            label: "Toggle Loop Playback",
+        },
+        ShortcutBinding {
+            action: "insert_text_title",
+            keys: "alt-t",
+            label: "Insert Title Text",
+        },
+        ShortcutBinding {
+            action: "apply_cross_dissolve",
+            keys: "secondary-shift-t",
+            label: "Apply Cross Dissolve",
+        },
+        ShortcutBinding {
+            action: "reset_transform",
+            keys: "alt-r",
+            label: "Reset Clip Transform",
+        },
+        ShortcutBinding {
+            action: "add_video_track",
+            keys: "secondary-shift-v",
+            label: "Add Video Track",
+        },
+        ShortcutBinding {
+            action: "add_audio_track",
+            keys: "secondary-shift-a",
+            label: "Add Audio Track",
+        },
+        ShortcutBinding {
+            action: "toggle_track_lock",
+            keys: "alt-l",
+            label: "Lock / Unlock Track",
+        },
+        ShortcutBinding {
+            action: "toggle_track_solo",
+            keys: "alt-s",
+            label: "Solo Track",
+        },
+        ShortcutBinding {
+            action: "toggle_track_visible",
+            keys: "alt-v",
+            label: "Hide / Show Track",
+        },
+        ShortcutBinding {
+            action: "toggle_track_mute",
+            keys: "alt-u",
+            label: "Mute / Unmute Track",
+        },
+        ShortcutBinding {
+            action: "browser_media",
+            keys: "secondary-1",
+            label: "Browser: Media",
+        },
+        ShortcutBinding {
+            action: "browser_text",
+            keys: "secondary-2",
+            label: "Browser: Text",
+        },
+        ShortcutBinding {
+            action: "browser_transitions",
+            keys: "secondary-3",
+            label: "Browser: Transitions",
+        },
+        ShortcutBinding {
+            action: "browser_effects",
+            keys: "secondary-4",
+            label: "Browser: Effects",
+        },
+        ShortcutBinding {
+            action: "browser_audio",
+            keys: "secondary-5",
+            label: "Browser: Audio",
+        },
+        ShortcutBinding {
+            action: "inspector_video",
+            keys: "alt-1",
+            label: "Inspector: Video",
+        },
+        ShortcutBinding {
+            action: "inspector_audio",
+            keys: "alt-2",
+            label: "Inspector: Audio",
+        },
+        ShortcutBinding {
+            action: "inspector_effects",
+            keys: "alt-3",
+            label: "Inspector: Effects",
+        },
+        ShortcutBinding {
+            action: "inspector_project",
+            keys: "alt-4",
+            label: "Inspector: Project",
+        },
+        ShortcutBinding {
+            action: "detach_audio",
+            keys: "alt-d",
+            label: "Detach Audio",
+        },
     ]
 }
 

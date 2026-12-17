@@ -123,6 +123,16 @@ pub fn dirty_blocks_open(dirty: bool) -> bool {
 /// in case edits happened while the picker was up) so work is never
 /// silently discarded.
 pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
+    open_project_dialog_with(editor, cx, |_| {});
+}
+
+/// Open-project flow with a completion hook called only when a project
+/// file actually loads (keeps the launcher open if the user cancels).
+pub fn open_project_dialog_with(
+    editor: Entity<EditorState>,
+    cx: &mut App,
+    on_opened: impl FnOnce(&mut AsyncApp) + 'static,
+) {
     let locale = editor.read(cx).settings.locale();
     if dirty_blocks_open(editor.read(cx).dirty) {
         editor.update(cx, |editor, cx| {
@@ -179,28 +189,70 @@ pub fn open_project_dialog(editor: Entity<EditorState>, cx: &mut App) {
                 .ok();
             return;
         }
-        // Reconnect the persisted bin: re-probe + thumbnail + waveform for
-        // every asset whose file is present, so preview/export work right
-        // after reopening. Missing files stay flagged for the relink flow.
-        let present: Vec<DesktopAsset> = restored
-            .into_iter()
-            .filter(|a| !a.missing)
-            .collect();
-        if !present.is_empty() {
-            hydrate_assets(editor.clone(), &mut cx, present);
-        }
-        if missing_count > 0 {
-            editor
-                .update(cx, |editor, cx| {
-                    editor.status = format!(
-                        "Opened project — {missing_count} media asset(s) missing; relink from the Browser panel."
-                    );
-                    cx.notify();
-                })
-                .ok();
-        }
+        on_opened(&mut cx);
+        hydrate_after_open(editor, restored, missing_count, &mut cx);
     })
     .detach();
+}
+
+/// Open a known `.vicut` path directly (e.g. from the Home recent list) and
+/// hydrate its present media assets. Returns `true` when the project opened.
+pub fn open_project_at(editor: Entity<EditorState>, path: PathBuf, cx: &mut App) -> bool {
+    let (result, restored, missing_count) = editor.update(cx, |editor, cx| {
+        if dirty_blocks_open(editor.dirty) {
+            let msg = unsaved_changes_msg(editor.settings.locale()).to_string();
+            editor.status = msg.clone();
+            cx.notify();
+            return (Err(msg), Vec::new(), 0);
+        }
+        let result = editor.load_file(&path);
+        let (assets, missing) = match &result {
+            Ok(()) => (
+                editor.assets.clone(),
+                editor.assets.iter().filter(|a| a.missing).count(),
+            ),
+            Err(_) => (Vec::new(), 0),
+        };
+        cx.notify();
+        (result, assets, missing)
+    });
+    if let Err(message) = result {
+        editor.update(cx, |editor, cx| {
+            editor.status = message;
+            cx.notify();
+        });
+        return false;
+    }
+    cx.spawn(async move |mut cx| {
+        hydrate_after_open(editor, restored, missing_count, &mut cx);
+    })
+    .detach();
+    true
+}
+
+fn hydrate_after_open(
+    editor: Entity<EditorState>,
+    restored: Vec<DesktopAsset>,
+    missing_count: usize,
+    cx: &mut AsyncApp,
+) {
+    // Reconnect the persisted bin: re-probe + thumbnail + waveform for
+    // every asset whose file is present, so preview/export work right
+    // after reopening. Missing files stay flagged for the relink flow.
+    let present: Vec<DesktopAsset> = restored.into_iter().filter(|a| !a.missing).collect();
+    if !present.is_empty() {
+        hydrate_assets(editor.clone(), cx, present);
+    }
+    if missing_count > 0 {
+        editor
+            .update(cx, |editor, cx| {
+                editor.status = format!(
+                    "Opened project — {missing_count} media asset(s) missing; relink from the Browser panel."
+                );
+                cx.notify();
+            })
+            .ok();
+    }
 }
 
 /// Save flow: known file + not Save-As writes directly, else native dialog.

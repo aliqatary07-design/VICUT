@@ -85,7 +85,7 @@ pub(crate) fn toolbar_row(
         .id("timeline-snap-wrap")
         .flex_none()
         .tooltip(tooltip(format!(
-            "{}: {}",
+            "{} (N): {}",
             translate(StrKey::Snapping, locale),
             translate(if snap { StrKey::On } else { StrKey::Off }, locale)
         )))
@@ -100,6 +100,33 @@ pub(crate) fn toolbar_row(
             .on_click(move |_, _, cx| {
                 snap_editor.update(cx, |e, cx| {
                     e.timeline.snap = !e.timeline.snap;
+                    cx.notify();
+                });
+            }),
+        );
+
+    let follow = state.settings.follow_playhead;
+    let follow_editor = panel.editor.clone();
+    let follow_button = div()
+        .id("timeline-follow-wrap")
+        .flex_none()
+        .tooltip(tooltip(format!(
+            "{}: {}",
+            translate(StrKey::FollowPlayhead, locale),
+            translate(if follow { StrKey::On } else { StrKey::Off }, locale)
+        )))
+        .child(
+            IconButton::new(
+                "timeline-follow",
+                IconName::Play,
+                translate(StrKey::FollowPlayhead, locale),
+            )
+            .size(14.0)
+            .active(follow)
+            .on_click(move |_, _, cx| {
+                follow_editor.update(cx, |e, cx| {
+                    e.settings.follow_playhead = !e.settings.follow_playhead;
+                    let _ = e.settings.save();
                     cx.notify();
                 });
             }),
@@ -251,6 +278,7 @@ pub(crate) fn toolbar_row(
         ))
         .child(separator(colors))
         .child(snap_button)
+        .child(follow_button)
         .child(separator(colors))
         .child(icon_action(
             "timeline-zoom-out",
@@ -268,13 +296,26 @@ pub(crate) fn toolbar_row(
             |e, _| e.timeline.set_zoom(e.timeline.px_per_second * 1.25),
         ))
         .child(fit_button)
-        .child(
-            Badge::new(format!(
-                "{:.0}%",
-                px_per_second / DEFAULT_PX_PER_SECOND * 100.0
-            ))
-            .variant(BadgeVariant::Secondary),
-        )
+        .child({
+            let reset_zoom_editor = panel.editor.clone();
+            div()
+                .id("timeline-zoom-reset")
+                .cursor_pointer()
+                .tooltip(tooltip("100%"))
+                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                    reset_zoom_editor.update(cx, |e, cx| {
+                        e.timeline.set_zoom(DEFAULT_PX_PER_SECOND);
+                        cx.notify();
+                    });
+                })
+                .child(
+                    Badge::new(format!(
+                        "{:.0}%",
+                        px_per_second / DEFAULT_PX_PER_SECOND * 100.0
+                    ))
+                    .variant(BadgeVariant::Secondary),
+                )
+        })
         .child(separator(colors))
         .child(add_video)
         .child(add_audio)

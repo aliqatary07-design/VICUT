@@ -303,9 +303,6 @@ impl EditorState {
         let window_duration = window_end - window_start;
         let segments = self.collect_audio_segments();
         if segments.is_empty() {
-            if mode == AudioQueueMode::Replace {
-                self.status = "No audible audio at the playhead.".to_string();
-            }
             self.audio_start_pending = false;
             self.audio_prefetch_pending = false;
             if mode == AudioQueueMode::Append {
@@ -616,8 +613,17 @@ impl EditorState {
             // Gap / multi-layer / retimed playback: no single 1:1 stream.
             self.video_stream = None;
             self.video_stream_key = None;
-            if self.preview_needs_frame() {
-                self.request_preview_decode(cx);
+            let has_ready_layer = frame
+                .layers
+                .iter()
+                .any(|l| l.status == LayerStatus::Ready && l.path.is_some());
+            if !has_ready_layer {
+                if let Some(old) = self.preview_image.take() {
+                    self.prev_frames_to_drop.push(old.2);
+                }
+                self.preview_error = None;
+            } else if self.preview_needs_frame() {
+                self.request_preview_decode_with(&frame, cx);
             }
             return;
         };
@@ -627,7 +633,7 @@ impl EditorState {
             self.video_stream = None;
             self.video_stream_key = None;
             if !self.preview_decode_pending {
-                self.request_preview_decode(cx);
+                self.request_preview_decode_with(&frame, cx);
             }
             return;
         }
@@ -688,7 +694,7 @@ impl EditorState {
             self.video_stream_key = None;
             // Start the replacement immediately instead of waiting a tick.
             if !self.preview_decode_pending {
-                self.request_preview_decode(cx);
+                self.request_preview_decode_with(&frame, cx);
             }
             return;
         }
@@ -702,7 +708,7 @@ impl EditorState {
             self.video_stream = None;
             self.video_stream_key = None;
             if !self.preview_decode_pending {
-                self.request_preview_decode(cx);
+                self.request_preview_decode_with(&frame, cx);
             }
             return;
         }
@@ -720,6 +726,15 @@ impl EditorState {
             (None, [0.0, 0.0], vicut_core::ColorGrade::default()),
             |layer| (layer.reveal, layer.offset, layer.grade),
         );
-        self.install_stream_frame(decoded, tick, opacity, reveal, offset, grade, frame.grade);
+        self.install_stream_frame(
+            decoded,
+            tick,
+            opacity,
+            reveal,
+            offset,
+            grade,
+            frame.grade,
+            cx,
+        );
     }
 }

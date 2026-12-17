@@ -11,7 +11,7 @@ use super::*;
 // against it.
 
 fn demo_editor(cx: &mut App) -> Entity<EditorState> {
-    cx.new(|cx| EditorState::with_demo(cx))
+    cx.new(|cx| EditorState::with_clean_demo(cx))
 }
 
 fn clip_editor(cx: &mut App) -> Entity<EditorState> {
@@ -389,4 +389,236 @@ fn stream_frame_index_maps_playhead_time_to_frames() {
     assert_eq!(stream_frame_index(0, 4_004, 4_004), 1);
     // Playhead before the open tick never maps backwards.
     assert_eq!(stream_frame_index(10_000, 0, 4_000), 0);
+}
+
+#[gpui::test]
+fn place_asset_at_targets_exact_track_and_tick(cx: &mut App) {
+    with_demo_editor(cx, |editor| {
+        let dir = std::env::temp_dir();
+        let path = dir.join("vicut_drop_test.mp4");
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        let (assets, failures) = editor.import_paths(&[path.clone()]);
+        assert!(failures.is_empty());
+        let asset_id = assets[0].id.clone();
+
+        let overlay_id = editor.add_overlay_track().expect("overlay");
+        let audio_id = editor.add_audio_track().expect("audio");
+        let history_before = editor.past.len();
+
+        // Incompatible track kind fails without journaling.
+        assert!(
+            editor
+                .add_clip_for_asset_at(&asset_id, &audio_id, 0)
+                .is_err()
+        );
+        assert_eq!(editor.past.len(), history_before);
+
+        // Compatible track places at exact tick.
+        let clip_id = editor
+            .add_clip_for_asset_at(&asset_id, &overlay_id, 240_000)
+            .expect("place at tick");
+        let overlay = editor.project.tracks.find_track(&overlay_id).unwrap();
+        assert_eq!(overlay.clips.len(), 1);
+        assert_eq!(overlay.clips[0].id, clip_id);
+        assert_eq!(overlay.clips[0].start.as_ticks(), 240_000);
+
+        // Overlapping drop on the same track is rejected without journaling.
+        let history_after_place = editor.past.len();
+        assert!(
+            editor
+                .add_clip_for_asset_at(&asset_id, &overlay_id, 240_000)
+                .is_err()
+        );
+        assert_eq!(editor.past.len(), history_after_place);
+
+        // Text preset at exact track and tick.
+        let text_id = editor
+            .insert_text_preset_at(TextPresetKind::Title, &overlay_id, 900_000)
+            .expect("insert text at tick");
+        let overlay = editor.project.tracks.find_track(&overlay_id).unwrap();
+        assert_eq!(overlay.clips.len(), 2);
+        assert_eq!(overlay.clips[1].id, text_id);
+        assert_eq!(overlay.clips[1].start.as_ticks(), 900_000);
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+#[gpui::test]
+fn stream_candidate_respects_transforms_and_blend(cx: &mut App) {
+    with_clip_editor(cx, |editor| {
+        editor.playing = true;
+        let frame = editor.preview_frame();
+        assert!(editor.stream_candidate(&frame).is_some());
+
+        // Non-default transform must bypass the fast stream so scale/crop/rotate render.
+        editor.project.tracks.main.clips[0].transform.scale_x = Some(0.5);
+        let frame = editor.preview_frame();
+        assert!(editor.stream_candidate(&frame).is_none());
+
+        // Reset transform, set blend mode != Normal -> must also bypass fast stream.
+        editor.project.tracks.main.clips[0].transform.scale_x = None;
+        editor.project.tracks.main.clips[0].transform.blend = vicut_core::BlendMode::Multiply;
+        let frame = editor.preview_frame();
+        assert!(editor.stream_candidate(&frame).is_none());
+    });
+}
+
+#[gpui::test]
+fn gap_clears_stale_preview_image(cx: &mut App) {
+    let editor = clip_editor(cx);
+    editor.update(cx, |editor, cx| {
+        let buffer = image::ImageBuffer::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        editor.preview_image = Some((0, editor.rev, img));
+
+        // Add a second clip later so there is an empty gap between them.
+        let asset_id = editor.assets[0].id.clone();
+        let main_id = editor.project.tracks.main.id.clone();
+        let gap_start = editor.project.tracks.main.clips[0].end().as_ticks() + 120_000;
+        editor
+            .add_clip_for_asset_at(&asset_id, &main_id, gap_start)
+            .expect("second clip");
+
+        // Seek into the empty gap and request decode: stale frame must be cleared.
+        editor.seek(gap_start - 60_000);
+        editor.request_preview_decode(cx);
+        assert!(editor.preview_image.is_none());
+        assert_eq!(editor.prev_frames_to_drop.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn capcut_quick_edit_ops_work_and_journal(cx: &mut App) {
+    with_clip_editor(cx, |editor| {
+        let clip_id = editor.project.tracks.main.clips[0].id.clone();
+        let orig_end = editor.project.tracks.main.clips[0].end().as_ticks();
+        assert!(orig_end >= 480_000);
+
+        // Q: trim left to playhead
+        editor.seek(120_000);
+        editor.trim_left_to_playhead().expect("trim left");
+        assert_eq!(
+            editor.project.tracks.main.clips[0].start.as_ticks(),
+            120_000
+        );
+
+        // W: trim right to playhead
+        editor.seek(360_000);
+        editor.trim_right_to_playhead().expect("trim right");
+        assert_eq!(
+            editor.project.tracks.main.clips[0].end().as_ticks(),
+            360_000
+        );
+
+        // Nudge right & left
+        editor.nudge_selected(60_000).expect("nudge right");
+        assert_eq!(
+            editor.project.tracks.main.clips[0].start.as_ticks(),
+            180_000
+        );
+
+        // Mute toggle (U)
+        editor.toggle_selected_mute().expect("mute");
+        assert_eq!(editor.project.tracks.main.clips[0].volume, 0.0);
+        editor.toggle_selected_mute().expect("unmute");
+        assert_eq!(editor.project.tracks.main.clips[0].volume, 1.0);
+
+        // Speed step ([ / ])
+        editor.step_selected_speed(true).expect("speed up");
+        assert_eq!(editor.project.tracks.main.clips[0].speed, 1.5);
+        editor.step_selected_speed(false).expect("slow down");
+        assert_eq!(editor.project.tracks.main.clips[0].speed, 1.0);
+
+        // Clear selection & select at playhead (D) & select all (Ctrl+A)
+        editor.clear_selection();
+        assert!(editor.timeline.selection.is_empty());
+        editor.seek(240_000);
+        editor
+            .select_clip_at_playhead()
+            .expect("select at playhead");
+        assert_eq!(editor.timeline.selection, vec![clip_id.clone()]);
+        editor.select_all_clips();
+        assert_eq!(editor.timeline.selection, vec![clip_id]);
+
+        // Reset transform (Alt+R)
+        editor.project.tracks.main.clips[0].transform.x = Some(42.0);
+        editor.reset_selected_transform().expect("reset transform");
+        assert_eq!(editor.project.tracks.main.clips[0].transform.x, None);
+
+        // Track flag toggle
+        editor.toggle_active_track_flag("lock").expect("lock");
+        assert!(editor.project.tracks.main.locked);
+        editor.toggle_active_track_flag("lock").expect("unlock");
+        assert!(!editor.project.tracks.main.locked);
+    });
+}
+
+#[gpui::test]
+fn alt_drag_duplicate_cross_lane_and_nudge_scrub_work(cx: &mut App) {
+    with_clip_editor(cx, |editor| {
+        let main_id = editor.project.tracks.main.id.clone();
+        let clip_id = editor.project.tracks.main.clips[0].id.clone();
+        let overlay_id = editor.add_overlay_track().expect("overlay");
+
+        // Alt+Drag duplicate onto overlay at tick 120_000.
+        let dup_id = editor
+            .duplicate_clip_at(&main_id, &clip_id, &overlay_id, 120_000)
+            .expect("duplicate at");
+        assert_eq!(editor.project.tracks.main.clips.len(), 1);
+        let overlay = editor.project.tracks.find_track(&overlay_id).unwrap();
+        assert_eq!(overlay.clips.len(), 1);
+        assert_eq!(overlay.clips[0].id, dup_id);
+        assert_eq!(overlay.clips[0].start.as_ticks(), 120_000);
+
+        // Cross-lane move back to main track at 900_000.
+        editor
+            .move_clip_to_track(&overlay_id, &dup_id, &main_id, 900_000)
+            .expect("move to main");
+        assert!(
+            editor
+                .project
+                .tracks
+                .find_track(&overlay_id)
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+        assert_eq!(editor.project.tracks.main.clips.len(), 2);
+
+        // Scrub wheel nudge on volume.
+        let target = crate::editor::ScrubTarget::Volume {
+            track: main_id.clone(),
+            clip: clip_id.clone(),
+        };
+        editor.nudge_scrub(&target, -10.0);
+        assert!((editor.project.tracks.main.clips[0].volume - 0.95).abs() < 1e-4);
+    });
+}
+
+#[gpui::test]
+fn detach_audio_creates_linked_audio_clip_and_mutes_video(cx: &mut App) {
+    with_clip_editor(cx, |editor| {
+        editor.assets[0].has_audio = true;
+        let main_id = editor.project.tracks.main.id.clone();
+        let video_id = editor.project.tracks.main.clips[0].id.clone();
+        editor.timeline.select(&video_id);
+
+        let audio_clip_id = editor.detach_audio_from_selected().expect("detach audio");
+        assert_eq!(editor.project.tracks.audio.len(), 1);
+        assert_eq!(editor.project.tracks.audio[0].clips.len(), 1);
+        assert_eq!(editor.project.tracks.audio[0].clips[0].id, audio_clip_id);
+        assert_eq!(editor.project.tracks.main.clips[0].volume, 0.0);
+        let v_link = editor.project.tracks.main.clips[0].link_group_id.clone();
+        let a_link = editor.project.tracks.audio[0].clips[0]
+            .link_group_id
+            .clone();
+        assert!(v_link.is_some());
+        assert_eq!(v_link, a_link);
+
+        // Undo restores original video volume and removes detached audio clip.
+        assert!(editor.undo());
+        assert_eq!(editor.project.tracks.main.clips[0].volume, 1.0);
+        assert!(editor.project.tracks.audio.is_empty());
+        let _ = main_id;
+    });
 }

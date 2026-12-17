@@ -70,6 +70,8 @@ impl RenderOnce for Section {
             .px_2()
             .rounded(radii.sm)
             .text_color(colors.muted_foreground)
+            .cursor_pointer()
+            .hover(move |style| style.bg(colors.panel_elevated))
             .child(
                 div()
                     .flex_none()

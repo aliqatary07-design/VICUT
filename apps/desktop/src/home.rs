@@ -6,6 +6,7 @@
 //! area stays an honest empty state until a recent-projects mechanism
 //! exists in `project_file`/`settings`.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -16,15 +17,20 @@ use crate::components::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, EmptyState, Icon, IconButton, IconName,
     Label, tooltip,
 };
+use crate::settings::RecentProject;
 use crate::theme::ActiveTheme;
 
 /// Requests the home surface sends back to the shell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HomeAction {
     /// Enter the editor, starting a fresh untitled project.
     NewProject,
     /// Open the native project picker.
     OpenProject,
+    /// Open a recent `.vicut` project directly by path.
+    OpenRecent(PathBuf),
+    /// Remove a path from the recent projects list.
+    RemoveRecent(PathBuf),
     /// Return to the preserved editing session.
     ContinueEditing,
     /// Import media into the session bin.
@@ -43,6 +49,7 @@ pub(crate) struct HomeScreen {
     dirty: bool,
     status: SharedString,
     locale: vicut_text::Locale,
+    recent_projects: Vec<RecentProject>,
     on_action: ActionHandler,
 }
 
@@ -53,6 +60,7 @@ impl HomeScreen {
         dirty: bool,
         status: impl Into<SharedString>,
         locale: vicut_text::Locale,
+        recent_projects: Vec<RecentProject>,
         on_action: impl Fn(HomeAction, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
@@ -61,6 +69,7 @@ impl HomeScreen {
             dirty,
             status: status.into(),
             locale,
+            recent_projects,
             on_action: Rc::new(on_action),
         }
     }
@@ -105,7 +114,7 @@ impl RenderOnce for QuickCard {
             .cursor_pointer()
             .tab_index(0)
             .focus(move |style| style.border_color(colors.focus_ring))
-            .hover(move |style| style.bg(colors.panel_elevated))
+            .hover(move |style| style.bg(colors.panel_elevated).border_color(colors.primary))
             .on_click(move |event, window, cx| on_click(event, window, cx))
             .child(
                 div()
@@ -148,12 +157,13 @@ impl RenderOnce for HomeScreen {
         let t = |key: vicut_text::StrKey| vicut_text::translate(key, locale);
         let show_continue = self.has_project || self.dirty;
         // One shared handler; each control clones the Rc and names its action.
+        let action_handler = self.on_action;
         let action = {
-            let on_action = self.on_action;
+            let on_action = action_handler.clone();
             move |action: HomeAction| {
                 let on_action = on_action.clone();
                 move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    on_action(action, window, cx);
+                    on_action(action.clone(), window, cx);
                 }
             }
         };
@@ -340,11 +350,96 @@ impl RenderOnce for HomeScreen {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(t(vicut_text::StrKey::Recent)),
                                     )
-                                    .child(
-                                        EmptyState::new(t(vicut_text::StrKey::NoRecentProjects))
-                                            .icon(Icon::new(IconName::FolderOpen).size(24.0))
-                                            .description(t(vicut_text::StrKey::NoRecentHint)),
-                                    ),
+                                    .when(self.recent_projects.is_empty(), |this| {
+                                        this.child(
+                                            EmptyState::new(t(vicut_text::StrKey::NoRecentProjects))
+                                                .icon(Icon::new(IconName::FolderOpen).size(24.0))
+                                                .description(t(vicut_text::StrKey::NoRecentHint)),
+                                        )
+                                    })
+                                    .when(!self.recent_projects.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(self.recent_projects.into_iter().enumerate().map(
+                                                    |(idx, entry)| {
+                                                        let open_path = PathBuf::from(&entry.path);
+                                                        let exists = open_path.exists();
+                                                        let remove_path = open_path.clone();
+                                                        let open_cb = action_handler.clone();
+                                                        let remove_cb = action_handler.clone();
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .px_2()
+                                                            .py_1p5()
+                                                            .rounded(radii.md)
+                                                            .border_1()
+                                                            .border_color(colors.border)
+                                                            .bg(colors.card)
+                                                            .hover(move |style| style.bg(colors.panel_elevated))
+                                                            .child(
+                                                                div()
+                                                                    .id(("recent-open", idx))
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .cursor_pointer()
+                                                                    .on_click(move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                                                        open_cb(HomeAction::OpenRecent(open_path.clone()), window, cx);
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap_1p5()
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_xs()
+                                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                                    .truncate()
+                                                                                    .child(entry.name),
+                                                                            )
+                                                                            .when(!exists, |this| {
+                                                                                this.child(
+                                                                                    Badge::new(t(vicut_text::StrKey::Missing))
+                                                                                        .variant(BadgeVariant::Destructive),
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.0))
+                                                                            .text_color(colors.muted_foreground)
+                                                                            .truncate()
+                                                                            .child(entry.path),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(("recent-remove-tip", idx))
+                                                                    .tooltip(tooltip(t(vicut_text::StrKey::RemoveRecent)))
+                                                                    .child(
+                                                                        IconButton::new(
+                                                                            ("recent-remove", idx),
+                                                                            IconName::Close,
+                                                                            t(vicut_text::StrKey::RemoveRecent),
+                                                                        )
+                                                                        .on_click(move |_event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                                                            remove_cb(HomeAction::RemoveRecent(remove_path.clone()), window, cx);
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
                     // Quick actions: each card is a real action.

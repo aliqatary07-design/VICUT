@@ -55,7 +55,7 @@ impl RenderOnce for Badge {
             .flex_none()
             .items_center()
             .h(px(20.0))
-            .px(px(6.0))
+            .px(px(7.0))
             .rounded(theme.radii.xs)
             .border_1()
             .border_color(border)

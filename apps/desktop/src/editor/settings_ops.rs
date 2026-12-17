@@ -185,7 +185,7 @@ impl EditorState {
     /// Snapshot the dirty document for crash recovery (best-effort
     /// auxiliary file; failures surface once in the status line).
     pub fn write_recovery_journal(&mut self) {
-        if !self.dirty {
+        if !self.persist_user_state || !self.dirty {
             return;
         }
         let path = self.recovery_path();
@@ -198,6 +198,9 @@ impl EditorState {
     }
 
     pub(super) fn clear_recovery_journal(&self) {
+        if !self.persist_user_state {
+            return;
+        }
         // Best-effort: the journal is auxiliary; a failed delete only
         // means a stale snapshot may be offered next launch, where the
         // saved file (if any) still wins via explicit open.

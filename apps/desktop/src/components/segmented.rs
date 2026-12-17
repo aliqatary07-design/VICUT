@@ -81,6 +81,7 @@ impl RenderOnce for Segmented {
                 } else {
                     transparent_black()
                 })
+                .when(is_active, |this| this.shadow_sm())
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_active {

@@ -1386,21 +1386,40 @@ impl Render for Browser {
                     .into_iter()
                     .enumerate()
                     .map(|(index, item)| {
-                        icon_with_tooltip(
-                            ("browser-rail-tip", index),
-                            item.title(locale),
-                            IconButton::new(
-                                ("browser-rail", index),
-                                item.icon(),
+                        let is_active = item == section;
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .when(is_active, |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.0))
+                                        .top(px(6.0))
+                                        .bottom(px(6.0))
+                                        .w(px(3.0))
+                                        .rounded_r(radii.xs)
+                                        .bg(colors.primary),
+                                )
+                            })
+                            .child(icon_with_tooltip(
+                                ("browser-rail-tip", index),
                                 item.title(locale),
-                            )
-                            .active(item == section)
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _window, cx| {
-                                    this.select_section(item, cx);
-                                },
-                            )),
-                        )
+                                IconButton::new(
+                                    ("browser-rail", index),
+                                    item.icon(),
+                                    item.title(locale),
+                                )
+                                .active(is_active)
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _window, cx| {
+                                        this.select_section(item, cx);
+                                    },
+                                )),
+                            ))
                     }),
             );
 

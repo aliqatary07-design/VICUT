@@ -13,6 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::{self, ThemeMode};
 
+/// One recently opened or saved `.vicut` project entry for the Home launcher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub path: String,
+    pub name: String,
+}
+
+const MAX_RECENT_PROJECTS: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Default project frame rate for new projects (24 / 30 / 60).
@@ -109,6 +118,9 @@ pub struct AppSettings {
     /// Show transient toast notifications.
     #[serde(default = "default_true")]
     pub show_toasts: bool,
+    /// Recently opened or saved `.vicut` projects (most recent first).
+    #[serde(default)]
+    pub recent_projects: Vec<RecentProject>,
 }
 
 fn default_fps() -> u32 {
@@ -200,6 +212,7 @@ impl Default for AppSettings {
             timeline_track_height: default_track_height(),
             follow_playhead: default_true(),
             show_toasts: default_true(),
+            recent_projects: Vec::new(),
         }
     }
 }
@@ -330,6 +343,40 @@ impl AppSettings {
             _ => (30, 1),
         }
     }
+
+    /// Record a `.vicut` project at the front of the recent list (deduped,
+    /// capped at `MAX_RECENT_PROJECTS`).
+    pub fn record_recent_project(&mut self, path: &std::path::Path, name: &str) {
+        let path_str = path.to_string_lossy().to_string();
+        if path_str.trim().is_empty() {
+            return;
+        }
+        let display_name = if name.trim().is_empty() {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Untitled project".to_string())
+        } else {
+            name.trim().to_string()
+        };
+        self.recent_projects.retain(|entry| entry.path != path_str);
+        self.recent_projects.insert(
+            0,
+            RecentProject {
+                path: path_str,
+                name: display_name,
+            },
+        );
+        self.recent_projects.truncate(MAX_RECENT_PROJECTS);
+    }
+
+    /// Remove a project path from the recent list. Returns `true` if removed.
+    pub fn remove_recent_project(&mut self, path: &std::path::Path) -> bool {
+        let path_str = path.to_string_lossy();
+        let before = self.recent_projects.len();
+        self.recent_projects
+            .retain(|entry| entry.path != path_str.as_ref());
+        self.recent_projects.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -420,5 +467,24 @@ mod tests {
         assert_eq!(parsed.timeline_track_height, 48.0);
         assert!(parsed.follow_playhead);
         assert!(parsed.show_toasts);
+        assert!(parsed.recent_projects.is_empty());
+    }
+
+    #[test]
+    fn recent_projects_dedupes_and_caps() {
+        let mut settings = AppSettings::default();
+        for i in 0..10 {
+            let p = PathBuf::from(format!("C:/projects/p{i}.vicut"));
+            settings.record_recent_project(&p, &format!("Project {i}"));
+        }
+        assert_eq!(settings.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(settings.recent_projects[0].name, "Project 9");
+        // Re-recording an existing entry moves it to the front without duplicating.
+        let p5 = PathBuf::from("C:/projects/p5.vicut");
+        settings.record_recent_project(&p5, "Project 5 Renamed");
+        assert_eq!(settings.recent_projects.len(), MAX_RECENT_PROJECTS);
+        assert_eq!(settings.recent_projects[0].name, "Project 5 Renamed");
+        assert!(settings.remove_recent_project(&p5));
+        assert!(!settings.remove_recent_project(&p5));
     }
 }

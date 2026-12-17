@@ -517,6 +517,17 @@ impl EditorState {
         }
     }
 
+    /// Wheel-nudge a scrub target by `delta_steps` (one undoable step).
+    pub fn nudge_scrub(&mut self, target: &ScrubTarget, delta_steps: f64) {
+        let Some(current) = self.scrub_value(target) else {
+            return;
+        };
+        let next = current + delta_steps * Self::scrub_step(target);
+        if let Err(message) = self.apply_scrub_final(target, next) {
+            self.status = message;
+        }
+    }
+
     pub fn begin_scrub(&mut self, target: ScrubTarget, start_x: f32) {
         let track_id = match &target {
             ScrubTarget::Transform { track, .. }
@@ -666,8 +677,18 @@ impl EditorState {
         };
         match mode {
             GizmoMode::Move => {
-                c.transform.x = Some(orig_x + (x - start_x) / scale_x_px.max(0.01));
-                c.transform.y = Some(orig_y + (y - start_y) / scale_y_px.max(0.01));
+                let mut nx = orig_x + (x - start_x) / scale_x_px.max(0.01);
+                let mut ny = orig_y + (y - start_y) / scale_y_px.max(0.01);
+                if !shift {
+                    if nx.abs() < 12.0 {
+                        nx = 0.0;
+                    }
+                    if ny.abs() < 12.0 {
+                        ny = 0.0;
+                    }
+                }
+                c.transform.x = Some(nx);
+                c.transform.y = Some(ny);
             }
             GizmoMode::Scale => {
                 if shift {

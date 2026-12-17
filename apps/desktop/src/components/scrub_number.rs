@@ -18,6 +18,8 @@ pub(crate) fn scrub_number(
 ) -> impl IntoElement {
     let drag_editor = editor.clone();
     let drag_target = target.clone();
+    let wheel_editor = editor.clone();
+    let wheel_target = target.clone();
     let reset_editor = editor.clone();
     let reset_target = target.clone();
     div()
@@ -26,6 +28,23 @@ pub(crate) fn scrub_number(
         .cursor(CursorStyle::ResizeLeftRight)
         .px_1()
         .child(Label::new(value_text).muted())
+        .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, _window, cx| {
+            let dy: f32 = match event.delta {
+                gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                gpui::ScrollDelta::Lines(p) => p.y * 24.0,
+            };
+            if dy.abs() < 0.01 {
+                return;
+            }
+            cx.stop_propagation();
+            let dir = if dy > 0.0 { 1.0 } else { -1.0 };
+            let step = if event.modifiers.shift { 0.2 } else { 1.0 };
+            let target = wheel_target.clone();
+            wheel_editor.update(cx, |e, cx| {
+                e.nudge_scrub(&target, dir * step);
+                cx.notify();
+            });
+        })
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {

@@ -60,13 +60,14 @@ impl RenderOnce for TabStrip {
                 .flex()
                 .items_center()
                 .h_full()
-                .px(px(10.0))
+                .px(px(12.0))
                 .border_b_2()
                 .border_color(if is_active {
                     colors.primary
                 } else {
                     transparent_black()
                 })
+                .when(is_active, |this| this.bg(colors.panel_elevated))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if is_active {

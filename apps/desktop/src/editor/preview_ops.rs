@@ -137,6 +137,11 @@ impl EditorState {
     /// when the current image already matches, or nothing is ready.
     #[must_use]
     pub fn preview_decode_key(&self) -> Option<(i64, u64)> {
+        let frame = self.preview_frame();
+        self.preview_decode_key_for(&frame)
+    }
+
+    pub(super) fn preview_decode_key_for(&self, frame: &PreviewFrame) -> Option<(i64, u64)> {
         if self.preview_decode_pending {
             return None;
         }
@@ -163,14 +168,13 @@ impl EditorState {
         if self.playing {
             // A valid sequential stream feeds this playhead directly from
             // the playback pump; never spawn a competing per-frame decode.
-            let frame = self.preview_frame();
-            if let Some((path, source_tick, _)) = self.stream_candidate(&frame)
+            if let Some((path, source_tick, _)) = self.stream_candidate(frame)
                 && self.stream_is_current(&path, self.timeline.playhead_ticks, source_tick)
             {
                 return None;
             }
         }
-        self.preview_frame()
+        frame
             .layers
             .iter()
             .any(|layer| layer.status == LayerStatus::Ready && layer.path.is_some())
@@ -203,6 +207,19 @@ impl EditorState {
     /// frame indices map linearly to ticks. Everything else (paused
     /// scrubbing, multi-layer, retimed) keeps single-frame decode + LRU
     /// cache.
+    /// Resolve the preview decode path for `original`: if a completed
+    /// proxy exists on disk, return it so playback/scrubbing stays fast;
+    /// export always uses the original asset path.
+    pub(super) fn preview_media_path(&self, original: &Path) -> PathBuf {
+        if let Some(manager) = &self.proxy_manager
+            && let Some(proxy) = manager.proxy_for(original)
+            && proxy.exists()
+        {
+            return proxy;
+        }
+        original.to_path_buf()
+    }
+
     pub(super) fn stream_candidate(&self, frame: &PreviewFrame) -> Option<(PathBuf, i64, f32)> {
         if !self.playing {
             return None;
@@ -221,14 +238,39 @@ impl EditorState {
             .chain(self.project.tracks.audio.iter())
             .flat_map(|t| t.clips.iter())
             .find(|c| c.id == layer.clip_id)?;
+        let t = &layer.transform;
+        let has_transform = t.pos_x != 0.0
+            || t.pos_y != 0.0
+            || (t.scale_x - 1.0).abs() > 1e-5
+            || (t.scale_y - 1.0).abs() > 1e-5
+            || t.rotation_deg != 0.0
+            || t.crop_left != 0.0
+            || t.crop_top != 0.0
+            || t.crop_right != 0.0
+            || t.crop_bottom != 0.0
+            || t.flip_h
+            || t.flip_v
+            || t.corner_radius_px != 0.0
+            || t.shadow.is_some();
         if clip.speed != 1.0
             || clip.time_map != vicut_core::ClipTimeMap::default()
             || clip.multicam.is_some()
             || clip.compound.is_some()
+            || layer.blend != vicut_core::BlendMode::Normal
+            || has_transform
+            || layer.mask.is_some()
+            || layer.chroma.is_some()
+            || layer.lut.is_some()
+            || layer.transition.is_some()
         {
             return None;
         }
-        Some((layer.path.clone()?, layer.source_ticks, layer.opacity))
+        let orig_path = layer.path.as_ref()?;
+        Some((
+            self.preview_media_path(orig_path),
+            layer.source_ticks,
+            layer.opacity,
+        ))
     }
 
     /// True when the open stream still maps 1:1 onto this candidate: same
@@ -280,48 +322,84 @@ impl EditorState {
         offset: [f32; 2],
         grade: vicut_core::ColorGrade,
         adjustment: vicut_core::ColorGrade,
+        cx: &mut Context<Self>,
     ) {
         let media_clip_grade = media_grade(&grade);
-        if !media_clip_grade.is_identity() {
-            vicut_media::apply_color_grade(&mut decoded, &media_clip_grade);
-        }
         let (canvas_w, canvas_h) = self.preview_canvas_size();
         let pass_through = reveal.is_none()
             && offset == [0.0, 0.0]
             && opacity >= 0.999
+            && media_clip_grade.is_identity()
             && adjustment.is_identity();
-        let mut frame = if decoded.width == canvas_w && decoded.height == canvas_h && pass_through {
-            decoded
-        } else {
-            let background = self.preview_background_hex();
-            let mut layer = vicut_media::CompositeLayer::new(&decoded, opacity.clamp(0.0, 1.0), 0);
-            if let Some(rect) = reveal {
-                layer = layer.with_reveal(rect);
+        if decoded.width == canvas_w && decoded.height == canvas_h && pass_through {
+            self.preview_canvas_size = (decoded.width, decoded.height);
+            match Self::decoded_to_image(decoded) {
+                Some(image) => {
+                    if let Some(old) = self.preview_image.replace((tick, self.rev, image)) {
+                        self.prev_frames_to_drop.push(old.2);
+                    }
+                    self.preview_error = None;
+                }
+                None => {
+                    self.status = "Preview frame had unexpected dimensions.".to_string();
+                }
             }
-            layer = layer.with_offset(offset[0], offset[1]);
-            match vicut_media::composite_layers(canvas_w, canvas_h, &background, &[layer]) {
-                Ok(composited) => composited,
-                Err(err) => {
-                    self.status = format!("Preview composite failed: {err}");
+            return;
+        }
+        // Offload CPU grading and compositing off the UI thread so playback stays fluid.
+        let background = self.preview_background_hex();
+        let rev = self.rev;
+        let media_adj = media_grade(&adjustment);
+        let task = cx.background_executor().spawn(async move {
+            if !media_clip_grade.is_identity() {
+                vicut_media::apply_color_grade(&mut decoded, &media_clip_grade);
+            }
+            let mut frame = if decoded.width == canvas_w
+                && decoded.height == canvas_h
+                && reveal.is_none()
+                && offset == [0.0, 0.0]
+                && opacity >= 0.999
+            {
+                decoded
+            } else {
+                let mut layer =
+                    vicut_media::CompositeLayer::new(&decoded, opacity.clamp(0.0, 1.0), 0);
+                if let Some(rect) = reveal {
+                    layer = layer.with_reveal(rect);
+                }
+                layer = layer.with_offset(offset[0], offset[1]);
+                vicut_media::composite_layers(canvas_w, canvas_h, &background, &[layer])
+                    .map_err(|e| format!("Preview composite failed: {e}"))?
+            };
+            if !media_adj.is_identity() {
+                vicut_media::apply_color_grade(&mut frame, &media_adj);
+            }
+            Ok::<vicut_media::DecodedFrame, String>(frame)
+        });
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.rev != rev || this.timeline.playhead_ticks < tick {
                     return;
                 }
-            }
-        };
-        if !adjustment.is_identity() {
-            vicut_media::apply_color_grade(&mut frame, &media_grade(&adjustment));
-        }
-        self.preview_canvas_size = (frame.width, frame.height);
-        match Self::decoded_to_image(frame) {
-            Some(image) => {
-                if let Some(old) = self.preview_image.replace((tick, self.rev, image)) {
-                    self.prev_frames_to_drop.push(old.2);
+                match result {
+                    Ok(frame) => {
+                        this.preview_canvas_size = (frame.width, frame.height);
+                        if let Some(image) = Self::decoded_to_image(frame) {
+                            if let Some(old) = this.preview_image.replace((tick, rev, image)) {
+                                this.prev_frames_to_drop.push(old.2);
+                            }
+                            this.preview_error = None;
+                            cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        this.status = err;
+                    }
                 }
-                self.preview_error = None;
-            }
-            None => {
-                self.status = "Preview frame had unexpected dimensions.".to_string();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     /// Flat background color behind preview layers (gradients use their
@@ -339,15 +417,35 @@ impl EditorState {
     /// Never decodes on the UI thread or inside `render()`; stale results
     /// (playhead/`rev` moved meanwhile) are discarded on arrival.
     pub fn request_preview_decode(&mut self, cx: &mut Context<Self>) {
-        let Some((tick, rev)) = self.preview_decode_key() else {
+        let frame = self.preview_frame();
+        self.request_preview_decode_with(&frame, cx);
+    }
+
+    pub(super) fn request_preview_decode_with(
+        &mut self,
+        frame: &PreviewFrame,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tick, rev)) = self.preview_decode_key_for(frame) else {
+            if !self.preview_decode_pending
+                && self.preview_image.is_some()
+                && !frame
+                    .layers
+                    .iter()
+                    .any(|l| l.status == LayerStatus::Ready && l.path.is_some())
+            {
+                if let Some(old) = self.preview_image.take() {
+                    self.prev_frames_to_drop.push(old.2);
+                }
+                self.preview_error = None;
+            }
             return;
         };
-        let frame = self.preview_frame();
         // Single plain layer while playing: open the sequential stream in
         // the background (the playback pump consumes it from the next
         // frame). This async path only ever single-frame decodes, so it
         // can never race the pump for stream frames.
-        let stream_candidate = self.stream_candidate(&frame);
+        let stream_candidate = self.stream_candidate(frame);
         // Never spawn a second decoder for the same playback: a stream that
         // already exists is either current (preview_decode_key returned
         // None) or about to be replaced by the pump after its own seek.
@@ -369,9 +467,19 @@ impl EditorState {
             .filter(|layer| layer.status == LayerStatus::Ready)
             .filter(|layer| layer.path.is_some())
             .cloned()
+            .map(|mut layer| {
+                if let Some(ref p) = layer.path {
+                    layer.path = Some(self.preview_media_path(p));
+                }
+                layer
+            })
             .collect();
         let adjustment = frame.grade;
         if layers.is_empty() {
+            if let Some(old) = self.preview_image.take() {
+                self.prev_frames_to_drop.push(old.2);
+            }
+            self.preview_error = None;
             return;
         }
         let (canvas_w, canvas_h) = self.preview_canvas_size();

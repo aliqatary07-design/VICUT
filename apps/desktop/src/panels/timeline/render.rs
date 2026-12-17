@@ -49,6 +49,11 @@ pub(crate) fn render_panel(
     } else if !state.playing {
         panel.follow_suspended = false;
     }
+    let razor_hover_tick = if state.timeline.tool == crate::timeline_state::TimelineTool::Razor {
+        panel.hover_tick
+    } else {
+        None
+    };
 
     let (headers, lanes) = lanes::track_columns(
         panel,
@@ -167,11 +172,59 @@ pub(crate) fn render_panel(
                             panel.on_timeline_wheel(event, cx);
                         },
                     ))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|panel, event: &gpui::MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            if panel.editor.read(cx).playing {
+                                panel.follow_suspended = true;
+                            }
+                            let offset = panel.scroll_handle.offset();
+                            panel.pan_anchor = Some((
+                                event.position.x.into(),
+                                event.position.y.into(),
+                                offset.x.into(),
+                                offset.y.into(),
+                            ));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(|panel, _event, _window, cx| {
+                            panel.pan_anchor = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Middle,
+                        cx.listener(|panel, _event, _window, cx| {
+                            panel.pan_anchor = None;
+                            cx.notify();
+                        }),
+                    )
                     .on_mouse_move(cx.listener(
                         |panel, event: &gpui::MouseMoveEvent, _window, cx| {
+                            let x: f32 = event.position.x.into();
+                            let y: f32 = event.position.y.into();
+                            if let Some((sx, sy, ox, oy)) = panel.pan_anchor {
+                                let max_x: f32 = panel.scroll_handle.max_offset().width.into();
+                                let max_y: f32 = panel.scroll_handle.max_offset().height.into();
+                                let nx = (ox + x - sx).clamp(-max_x.max(0.0), 0.0);
+                                let ny = (oy + y - sy).clamp(-max_y.max(0.0), 0.0);
+                                panel.scroll_handle.set_offset(gpui::point(px(nx), px(ny)));
+                                cx.notify();
+                                return;
+                            }
+                            if panel.editor.read(cx).timeline.tool
+                                == crate::timeline_state::TimelineTool::Razor
+                            {
+                                panel.hover_tick = Some(panel.ticks_at_window_x(x, cx));
+                                cx.notify();
+                            } else if panel.hover_tick.is_some() {
+                                panel.hover_tick = None;
+                            }
                             if panel.rubber_start.is_some() {
-                                let x: f32 = event.position.x.into();
-                                let y: f32 = event.position.y.into();
                                 panel.rubber_end = Some((x, y));
                                 cx.notify();
                                 return;
@@ -256,6 +309,19 @@ pub(crate) fn render_panel(
                                         .h(px(row_h))
                                         .w(px(2.0))
                                         .bg(color),
+                                )
+                            })
+                            .when_some(razor_hover_tick, |this, tick| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(RULER_H))
+                                        .bottom(px(0.0))
+                                        .left(px(
+                                            timeline_state::ticks_to_px(tick, px_per_second) as f32
+                                        ))
+                                        .w(px(1.0))
+                                        .bg(colors.destructive.opacity(0.75)),
                                 )
                             })
                             .when_some(snap_line, |this, tick| {

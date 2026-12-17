@@ -44,7 +44,8 @@ impl EmptyState {
 
 impl RenderOnce for EmptyState {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let colors = window.theme().colors;
+        let theme = window.theme();
+        let colors = theme.colors;
 
         div()
             .flex()
@@ -59,8 +60,15 @@ impl RenderOnce for EmptyState {
                 this.child(
                     div()
                         .flex_none()
-                        .text_color(colors.muted_foreground)
-                        .opacity(0.8)
+                        .size(px(44.0))
+                        .rounded(theme.radii.lg)
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.accent_tint)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(colors.primary)
                         .child(icon),
                 )
             })

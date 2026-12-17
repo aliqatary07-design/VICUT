@@ -65,6 +65,10 @@ pub(crate) struct TimelinePanel {
     /// Auto-follow paused by a manual scroll during playback; cleared when
     /// the transport stops (Settings → follow_playhead).
     follow_suspended: bool,
+    /// Middle-mouse pan anchor: `(start_x, start_y, orig_offset_x, orig_offset_y)`.
+    pan_anchor: Option<(f32, f32, f32, f32)>,
+    /// Hovered tick for the Razor tool's live cut preview line.
+    hover_tick: Option<i64>,
     /// Hover preview for library drags over the lanes, refreshed by the lane
     /// column's `can_drop` predicate during prepaint and painted on the
     /// next frame.
@@ -83,6 +87,8 @@ impl TimelinePanel {
             rubber_start: None,
             rubber_end: None,
             follow_suspended: false,
+            pan_anchor: None,
+            hover_tick: None,
             asset_drop_preview: Rc::new(Cell::new(None)),
         }
     }

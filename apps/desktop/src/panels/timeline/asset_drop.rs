@@ -149,21 +149,24 @@ fn apply_drop(
         editor.status = format!("{} {}.", drag.label(), cannot);
         return;
     }
+    let Some(track_id) = timeline_state::all_tracks(&editor.project)
+        .get(target.lane)
+        .map(|track| track.id.clone())
+    else {
+        return;
+    };
     match drag {
         AssetDrag::Asset { asset_id, .. } => {
             editor.seek(target.tick);
             editor.after_playhead_move(cx);
-            // The editor has no place-at(track, tick) API yet, so reuse the
-            // browser's Place action (lane end on the matching track) with
-            // the playhead moved to the drop tick.
-            if let Err(message) = editor.add_clip_for_asset(asset_id) {
+            if let Err(message) = editor.add_clip_for_asset_at(asset_id, &track_id, target.tick) {
                 editor.status = message;
             }
         }
         AssetDrag::TextPreset { kind, .. } => {
             editor.seek(target.tick);
             editor.after_playhead_move(cx);
-            if let Err(message) = editor.insert_text_preset(*kind) {
+            if let Err(message) = editor.insert_text_preset_at(*kind, &track_id, target.tick) {
                 editor.status = message;
             }
         }

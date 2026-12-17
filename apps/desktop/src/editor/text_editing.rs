@@ -293,32 +293,68 @@ impl EditorState {
     /// overlay lane when present, else main), nudged past any clips it
     /// would overlap. One undoable step.
     pub fn insert_text_preset(&mut self, kind: TextPresetKind) -> Result<String, String> {
+        self.place_text_preset(kind, None, None)
+    }
+
+    /// Insert a 3-second text clip from a preset on a specific picture
+    /// `track_id` at `start_ticks`.
+    pub fn insert_text_preset_at(
+        &mut self,
+        kind: TextPresetKind,
+        track_id: &str,
+        start_ticks: i64,
+    ) -> Result<String, String> {
+        self.place_text_preset(kind, Some(track_id), Some(start_ticks))
+    }
+
+    fn place_text_preset(
+        &mut self,
+        kind: TextPresetKind,
+        target_track_id: Option<&str>,
+        start_ticks: Option<i64>,
+    ) -> Result<String, String> {
         let style = match kind {
             TextPresetKind::Title => vicut_core::title_preset("Title text"),
             TextPresetKind::LowerThird => vicut_core::lower_third_preset("Your name — Role"),
             TextPresetKind::Subtitle => vicut_core::subtitle_preset("Subtitle text"),
         };
-        let track_id = self
-            .project
-            .tracks
-            .overlay
-            .first()
-            .map(|track| track.id.clone())
-            .unwrap_or_else(|| self.project.tracks.main.id.clone());
+        let track_id = if let Some(tid) = target_track_id {
+            let track = self
+                .project
+                .tracks
+                .find_track(tid)
+                .ok_or_else(|| format!("unknown track: {tid}"))?;
+            if track.kind == vicut_core::TrackKind::Audio {
+                return Err(format!("Text cannot be placed on {}.", track.name));
+            }
+            tid.to_string()
+        } else {
+            self.project
+                .tracks
+                .overlay
+                .first()
+                .map(|track| track.id.clone())
+                .unwrap_or_else(|| self.project.tracks.main.id.clone())
+        };
         let duration = 360_000;
-        let mut start = self.timeline.playhead_ticks.max(0);
-        if let Some(track) = self.project.tracks.find_track(&track_id) {
-            loop {
-                let conflict = track
-                    .clips
-                    .iter()
-                    .find(|c| start < c.end().as_ticks() && start + duration > c.start.as_ticks());
-                match conflict {
-                    Some(clip) => start = clip.end().as_ticks(),
-                    None => break,
+        let start = if let Some(t) = start_ticks {
+            t.max(0)
+        } else {
+            let mut s = self.timeline.playhead_ticks.max(0);
+            if let Some(track) = self.project.tracks.find_track(&track_id) {
+                loop {
+                    let conflict = track
+                        .clips
+                        .iter()
+                        .find(|c| s < c.end().as_ticks() && s + duration > c.start.as_ticks());
+                    match conflict {
+                        Some(clip) => s = clip.end().as_ticks(),
+                        None => break,
+                    }
                 }
             }
-        }
+            s
+        };
         let clip_id = self.next_id("clip");
         let name: String = style.text.chars().take(24).collect();
         let clip = vicut_core::Clip {

@@ -200,7 +200,7 @@ fn track_header(
 
     let header_track_id = track.id.clone();
     let hover_bg = colors.panel_elevated;
-    let mut header = div()
+    div()
         .flex_none()
         .h(px(row_h))
         .px_2()
@@ -217,22 +217,20 @@ fn track_header(
         .text_xs()
         .opacity(dim)
         .hover(move |style| style.bg(hover_bg))
-        .child(title);
-    if row_h >= 46.0 {
-        header = header.child(controls);
-    }
-    header.on_mouse_down(
-        MouseButton::Right,
-        cx.listener(move |panel, _event: &gpui::MouseDownEvent, _window, cx| {
-            cx.stop_propagation();
-            panel.editor.update(cx, |e, cx| {
-                e.context_menu = Some(crate::editor::ContextMenu::Track {
-                    track: header_track_id.clone(),
+        .child(title)
+        .child(controls)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |panel, _event: &gpui::MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                panel.editor.update(cx, |e, cx| {
+                    e.context_menu = Some(crate::editor::ContextMenu::Track {
+                        track: header_track_id.clone(),
+                    });
+                    cx.notify();
                 });
-                cx.notify();
-            });
-        }),
-    )
+            }),
+        )
 }
 
 /// One track lane: alternating surface, clips positioned by time, and the
@@ -288,7 +286,21 @@ fn track_lane(
                 panel.seek_to_window_x(x, cx);
             }),
         );
+    let view_w: f32 = panel.scroll_handle.bounds().size.width.into();
+    let scroll_x: f32 = panel.scroll_handle.offset().x.into();
+    let cull = view_w > 1.0;
+    let vis_left = (-scroll_x - 200.0).max(0.0);
+    let vis_right = -scroll_x + view_w + 200.0;
+
     for clip in &track.clips {
+        let is_dragging = panel.drag.as_ref().is_some_and(|d| d.clip_id == clip.id);
+        if cull && !is_dragging {
+            let c_left = timeline_state::ticks_to_px(clip.start.as_ticks(), px_per_second) as f32;
+            let c_right = timeline_state::ticks_to_px(clip.end().as_ticks(), px_per_second) as f32;
+            if c_right < vis_left || c_left > vis_right {
+                continue;
+            }
+        }
         lane = lane.child(clip_card(
             panel,
             state,
@@ -425,6 +437,8 @@ fn trim_handle(
                     preview_start: orig_start,
                     preview_end: orig_end,
                     snap_line: None,
+                    copy_on_drop: false,
+                    target_track_id: None,
                 });
                 panel.editor.update(cx, |editor, cx| {
                     editor.timeline.select(&select_id);
@@ -482,12 +496,15 @@ fn clip_card(
             None => this,
         });
 
+    let scroll_x: f32 = panel.scroll_handle.offset().x.into();
+    let sticky_pad = (-scroll_x - left).max(0.0).min((width - 56.0).max(0.0));
     let content = div()
         .relative()
         .flex()
         .items_center()
         .gap(px(3.0))
-        .px(px(5.0))
+        .pl(px(5.0 + sticky_pad))
+        .pr(px(5.0))
         .pt(px(2.0))
         .min_w_0()
         .when(width >= 36.0, |this| {
@@ -506,6 +523,28 @@ fn clip_card(
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .child(clip.name.clone()),
+            )
+        })
+        .when(width >= 76.0 && (clip.speed - 1.0).abs() > 0.01, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .px(px(3.0))
+                    .rounded(radii.xs)
+                    .bg(colors.overlay_scrim)
+                    .text_size(px(9.0))
+                    .child(format!("{:.1}x", clip.speed)),
+            )
+        })
+        .when(width >= 88.0 && clip.volume <= 0.001, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .px(px(3.0))
+                    .rounded(radii.xs)
+                    .bg(colors.overlay_scrim)
+                    .text_size(px(9.0))
+                    .child("0%"),
             )
         })
         .when(width >= 120.0, |this| {
@@ -540,6 +579,11 @@ fn clip_card(
         colors.border
     };
 
+    let fade_in_px = (timeline_state::ticks_to_px(clip.fade_in.as_ticks(), px_per_second) as f32)
+        .min(width * 0.45);
+    let fade_out_px = (timeline_state::ticks_to_px(clip.fade_out.as_ticks(), px_per_second) as f32)
+        .min(width * 0.45);
+
     div()
         .group(group.clone())
         .id(SharedString::from(format!("clip-{clip_id}")))
@@ -551,7 +595,8 @@ fn clip_card(
         .rounded(radii.sm)
         .cursor(cursor)
         .bg(clip_color(colors, clip, &track.kind))
-        .border_1()
+        .when(is_selected, |this| this.border_2())
+        .when(!is_selected, |this| this.border_1())
         .border_color(base_border)
         .shadow_sm()
         .overflow_hidden()
@@ -559,6 +604,28 @@ fn clip_card(
         .text_xs()
         .hover(move |style| style.border_color(hover_border))
         .child(thumbnail_layer)
+        .when(fade_in_px >= 2.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(fade_in_px))
+                    .h(px(3.0))
+                    .bg(colors.primary_foreground.opacity(0.65)),
+            )
+        })
+        .when(fade_out_px >= 2.0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(fade_out_px))
+                    .h(px(3.0))
+                    .bg(colors.primary_foreground.opacity(0.65)),
+            )
+        })
         .child(content)
         .child(waveform_strip(state, clip, width, row_h, colors))
         .child(trim_handle(
@@ -617,6 +684,8 @@ fn clip_card(
                     preview_start: body_start,
                     preview_end: body_end,
                     snap_line: None,
+                    copy_on_drop: event.modifiers.alt,
+                    target_track_id: None,
                 });
                 panel.editor.update(cx, |editor, cx| {
                     editor.timeline.select(&body_id);

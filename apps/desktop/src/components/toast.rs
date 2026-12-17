@@ -92,8 +92,10 @@ impl RenderOnce for ToastStack {
             .children(toasts.into_iter().map(move |toast| {
                 let Toast { id, kind, message } = toast;
                 let dismiss = on_dismiss.clone();
+                let card_dismiss = dismiss.clone();
 
                 div()
+                    .id(SharedString::from(format!("toast-{id}")))
                     .flex()
                     .max_w(px(360.0))
                     .rounded(radii.md)
@@ -103,6 +105,13 @@ impl RenderOnce for ToastStack {
                     .text_color(colors.foreground)
                     .overflow_hidden()
                     .shadow_md()
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(colors.primary))
+                    .on_click(move |_, window, cx| {
+                        if let Some(dismiss) = &card_dismiss {
+                            dismiss(id, window, cx);
+                        }
+                    })
                     .child(div().flex_none().w(px(3.0)).bg(kind.color(colors)))
                     .child(
                         div()

@@ -262,10 +262,13 @@ pub struct EditorState {
     /// the render loop from re-spawning FFmpeg every frame for a frame that
     /// cannot decode, and drives the monitor's error text.
     pub preview_error: Option<(i64, u64, String)>,
-    /// Document snapshot at the last save/open. `dirty` is recomputed
+    /// Snapshot at the last save/open. `dirty` is recomputed
     /// against it on undo/redo, so returning to the saved state clears the
     /// unsaved dot instead of leaving it stuck on.
     saved_snapshot: Option<(Project, DocExtras)>,
+    /// Whether crash-recovery and user-profile persistence are active
+    /// (disabled in isolated unit-test sessions).
+    persist_user_state: bool,
     past: Vec<(Project, DocExtras)>,
     future: Vec<(Project, DocExtras)>,
     id_counter: u64,
@@ -275,7 +278,22 @@ impl EditorState {
     /// Fresh demo document (same shape as the old shell stub, now editable).
     #[must_use]
     pub fn with_demo(cx: &mut Context<Self>) -> Self {
-        let settings = AppSettings::load();
+        Self::build_initial(cx, AppSettings::load(), true)
+    }
+
+    /// Isolated demo document for unit tests: uses default settings and never
+    /// reads or writes `%APPDATA%/VICUT/recovery.json` or `settings.json`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_clean_demo(cx: &mut Context<Self>) -> Self {
+        Self::build_initial(cx, AppSettings::default(), false)
+    }
+
+    fn build_initial(
+        cx: &mut Context<Self>,
+        settings: AppSettings,
+        persist_user_state: bool,
+    ) -> Self {
         let (width, height) = settings.default_dimensions();
         let (fps_num, fps_den) = settings.default_frame_rate();
         let project = Project::new(
@@ -289,21 +307,23 @@ impl EditorState {
         .expect("demo project constants are valid");
         // Crash recovery (Phase 3): a leftover recovery journal from an
         // unsaved session is restored as the working document.
-        let recovery_path = AppSettings::settings_path()
-            .parent()
-            .map(|parent| parent.join("recovery.json"))
-            .unwrap_or_else(|| PathBuf::from("recovery.json"));
         let mut recovered = false;
         let mut extras = DocExtras::default();
         let mut assets: Vec<DesktopAsset> = Vec::new();
         let mut project = project;
-        if let Ok(text) = std::fs::read_to_string(&recovery_path)
-            && let Ok(loaded) = project_file::load_json(&text)
-        {
-            project = loaded.project;
-            extras = loaded.extras;
-            assets = loaded.assets;
-            recovered = true;
+        if persist_user_state {
+            let recovery_path = AppSettings::settings_path()
+                .parent()
+                .map(|parent| parent.join("recovery.json"))
+                .unwrap_or_else(|| PathBuf::from("recovery.json"));
+            if let Ok(text) = std::fs::read_to_string(&recovery_path)
+                && let Ok(loaded) = project_file::load_json(&text)
+            {
+                project = loaded.project;
+                extras = loaded.extras;
+                assets = loaded.assets;
+                recovered = true;
+            }
         }
         let saved_snapshot = if recovered {
             None
@@ -384,6 +404,7 @@ impl EditorState {
             last_autosave: Instant::now(),
             preview_error: None,
             saved_snapshot,
+            persist_user_state,
             past: Vec::new(),
             future: Vec::new(),
             id_counter: 1,
@@ -548,9 +569,16 @@ impl EditorState {
         self.playing = false;
         self.past.clear();
         self.future.clear();
-        self.file_path = path;
+        self.file_path = path.clone();
         self.dirty = false;
         self.clear_recovery_journal();
+        if self.persist_user_state
+            && let Some(opened_path) = path.as_deref()
+        {
+            self.settings
+                .record_recent_project(opened_path, &self.project.name);
+            let _ = self.settings.save();
+        }
         self.status = format!("Opened {}.", self.project.name);
         Ok(())
     }
@@ -639,8 +667,30 @@ impl EditorState {
         self.saved_snapshot = Some((self.project.clone(), self.extras.clone()));
         self.dirty = false;
         self.clear_recovery_journal();
+        if self.persist_user_state {
+            self.settings
+                .record_recent_project(path, &self.project.name);
+            let _ = self.settings.save();
+        }
         self.status = format!("Saved {}.", path.display());
         Ok(())
+    }
+
+    pub fn remove_recent_project(&mut self, path: &Path) {
+        if self.settings.remove_recent_project(path) && self.persist_user_state {
+            let _ = self.settings.save();
+        }
+    }
+
+    /// Live cache diagnostics: `(preview_mb, preview_frames, audio_clips)`.
+    pub fn cache_diagnostics(&self) -> (usize, usize, usize) {
+        let (frame_mb, frame_count) = self
+            .preview_cache
+            .lock()
+            .map(|c| (c.used_bytes() / 1024 / 1024, c.len()))
+            .unwrap_or((0, 0));
+        let audio_chunks = self.audio_cache.lock().map(|c| c.len()).unwrap_or(0);
+        (frame_mb, frame_count, audio_chunks)
     }
 
     // -- media bin ------------------------------------------------------------

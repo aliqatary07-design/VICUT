@@ -14,8 +14,8 @@ use gpui::{AnyElement, Entity, Subscription, Window, div, prelude::*, px};
 use vicut_core::MediaTime;
 
 use crate::components::{
-    Button, ButtonSize, ButtonVariant, IconButton, IconName, Label, MenuItem, MenuList, TabStrip,
-    Toast, ToastKind, ToastStack, tooltip,
+    Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, IconButton, IconName, Label, MenuItem,
+    MenuList, TabStrip, Toast, ToastKind, ToastStack, tooltip,
 };
 use crate::dialogs;
 use crate::editor::EditorState;
@@ -130,7 +130,7 @@ impl Shell {
     /// the processor updates `screen` in place; project, media, and Settings
     /// work goes through the same editor entity the workspace uses.
     fn render_home(&mut self, cx: &mut gpui::Context<Self>) -> AnyElement {
-        let (project_name, has_project, dirty, status, locale) = {
+        let (project_name, has_project, dirty, status, locale, recent_projects) = {
             let editor = self.editor.read(cx);
             (
                 editor.project.name.clone(),
@@ -138,6 +138,7 @@ impl Shell {
                 editor.dirty,
                 editor.status.clone(),
                 editor.settings.locale(),
+                editor.settings.recent_projects.clone(),
             )
         };
         let on_action = cx.processor(|this: &mut Shell, action: HomeAction, _window, cx| {
@@ -167,9 +168,25 @@ impl Shell {
                             cx.notify();
                         });
                     } else {
-                        this.screen = Screen::Editor;
-                        dialogs::open_project_dialog(this.editor.clone(), cx);
+                        let shell = cx.entity();
+                        dialogs::open_project_dialog_with(this.editor.clone(), cx, move |cx| {
+                            let _ = shell.update(cx, |this, cx| {
+                                this.screen = Screen::Editor;
+                                cx.notify();
+                            });
+                        });
                     }
+                }
+                HomeAction::OpenRecent(path) => {
+                    if dialogs::open_project_at(this.editor.clone(), path, cx) {
+                        this.screen = Screen::Editor;
+                    }
+                }
+                HomeAction::RemoveRecent(path) => {
+                    this.editor.update(cx, |editor, cx| {
+                        editor.remove_recent_project(&path);
+                        cx.notify();
+                    });
                 }
                 HomeAction::ContinueEditing => this.screen = Screen::Editor,
                 HomeAction::ImportMedia => {
@@ -185,8 +202,16 @@ impl Shell {
             }
             cx.notify();
         });
-        HomeScreen::new(project_name, has_project, dirty, status, locale, on_action)
-            .into_any_element()
+        HomeScreen::new(
+            project_name,
+            has_project,
+            dirty,
+            status,
+            locale,
+            recent_projects,
+            on_action,
+        )
+        .into_any_element()
     }
 }
 
@@ -345,6 +370,18 @@ fn pane_divider(
         .on_mouse_down(
             gpui::MouseButton::Left,
             move |event: &gpui::MouseDownEvent, _window, cx| {
+                if event.click_count >= 2 {
+                    editor.update(cx, |e, cx| {
+                        match kind {
+                            crate::editor::PaneKind::Browser => e.settings.browser_w = 280.0,
+                            crate::editor::PaneKind::Inspector => e.settings.inspector_w = 320.0,
+                            crate::editor::PaneKind::Timeline => e.settings.timeline_h = 230.0,
+                        }
+                        let _ = e.settings.save();
+                        cx.notify();
+                    });
+                    return;
+                }
                 let (x, y): (f32, f32) = (event.position.x.into(), event.position.y.into());
                 editor.update(cx, |e, cx| {
                     e.begin_pane_resize(kind, x, y);
@@ -426,6 +463,162 @@ fn execute_palette_action(e: &mut EditorState, action: &str) {
             }
         }
         "open_settings" => e.show_settings = true,
+        "trim_left_to_playhead" => {
+            if let Err(message) = e.trim_left_to_playhead() {
+                e.status = message;
+            }
+        }
+        "trim_right_to_playhead" => {
+            if let Err(message) = e.trim_right_to_playhead() {
+                e.status = message;
+            }
+        }
+        "select_at_playhead" => {
+            if let Err(message) = e.select_clip_at_playhead() {
+                e.status = message;
+            }
+        }
+        "toggle_mute_clip" => {
+            if let Err(message) = e.toggle_selected_mute() {
+                e.status = message;
+            }
+        }
+        "toggle_follow_playhead" => {
+            e.settings.follow_playhead = !e.settings.follow_playhead;
+            let _ = e.settings.save();
+        }
+        "zoom_reset" => e
+            .timeline
+            .set_zoom(crate::timeline_state::DEFAULT_PX_PER_SECOND),
+        "zoom_fit" => {
+            let seconds = (e.duration_ticks() as f64 / 120_000.0).max(1.0);
+            e.timeline.set_zoom(800.0 / seconds);
+        }
+        "slow_down_clip" => {
+            if let Err(message) = e.step_selected_speed(false) {
+                e.status = message;
+            }
+        }
+        "speed_up_clip" => {
+            if let Err(message) = e.step_selected_speed(true) {
+                e.status = message;
+            }
+        }
+        "select_all" => e.select_all_clips(),
+        "clear_selection" => e.clear_selection(),
+        "nudge_left" => {
+            let step = -e.project.fps.ticks_per_frame().max(1);
+            if let Err(message) = e.nudge_selected(step) {
+                e.status = message;
+            }
+        }
+        "nudge_right" => {
+            let step = e.project.fps.ticks_per_frame().max(1);
+            if let Err(message) = e.nudge_selected(step) {
+                e.status = message;
+            }
+        }
+        "nudge_left_second" => {
+            if let Err(message) = e.nudge_selected(-120_000) {
+                e.status = message;
+            }
+        }
+        "nudge_right_second" => {
+            if let Err(message) = e.nudge_selected(120_000) {
+                e.status = message;
+            }
+        }
+        "seek_back_5s" => e.seek_by_seconds(-5),
+        "seek_forward_5s" => e.seek_by_seconds(5),
+        "toggle_loop" => e.loop_playback = !e.loop_playback,
+        "insert_text_title" => {
+            if let Err(message) = e.insert_text_preset(crate::editor::TextPresetKind::Title) {
+                e.status = message;
+            }
+        }
+        "apply_cross_dissolve" => {
+            if let Err(message) =
+                e.apply_transition_to_nearest_cut(vicut_core::TransitionType::CrossDissolve)
+            {
+                e.status = message;
+            }
+        }
+        "reset_transform" => {
+            if let Err(message) = e.reset_selected_transform() {
+                e.status = message;
+            }
+        }
+        "add_video_track" => {
+            if let Err(message) = e.add_overlay_track() {
+                e.status = message;
+            }
+        }
+        "add_audio_track" => {
+            if let Err(message) = e.add_audio_track() {
+                e.status = message;
+            }
+        }
+        "toggle_track_lock" => {
+            if let Err(message) = e.toggle_active_track_flag("lock") {
+                e.status = message;
+            }
+        }
+        "toggle_track_solo" => {
+            if let Err(message) = e.toggle_active_track_flag("solo") {
+                e.status = message;
+            }
+        }
+        "toggle_track_visible" => {
+            if let Err(message) = e.toggle_active_track_flag("visible") {
+                e.status = message;
+            }
+        }
+        "toggle_track_mute" => {
+            if let Err(message) = e.toggle_active_track_flag("mute") {
+                e.status = message;
+            }
+        }
+        "browser_media" => {
+            e.settings.left_rail_open = true;
+            e.left_tab = 0;
+        }
+        "browser_text" => {
+            e.settings.left_rail_open = true;
+            e.left_tab = 1;
+        }
+        "browser_transitions" => {
+            e.settings.left_rail_open = true;
+            e.left_tab = 2;
+        }
+        "browser_effects" => {
+            e.settings.left_rail_open = true;
+            e.left_tab = 3;
+        }
+        "browser_audio" => {
+            e.settings.left_rail_open = true;
+            e.left_tab = 4;
+        }
+        "inspector_video" => {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 0;
+        }
+        "inspector_audio" => {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 1;
+        }
+        "inspector_effects" => {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 2;
+        }
+        "inspector_project" => {
+            e.settings.inspector_open = true;
+            e.inspector_tab = 3;
+        }
+        "detach_audio" => {
+            if let Err(message) = e.detach_audio_from_selected() {
+                e.status = message;
+            }
+        }
         _ => {}
     }
 }
@@ -469,6 +662,49 @@ fn palette_commands(e: &EditorState) -> Vec<(String, String, &'static str)> {
         (t(vicut_text::StrKey::Scopes), "toggle_scopes"),
         (t(vicut_text::StrKey::SafeArea), "toggle_safe_area"),
         (t(vicut_text::StrKey::Settings), "open_settings"),
+        (
+            "Trim Start to Playhead".to_string(),
+            "trim_left_to_playhead",
+        ),
+        ("Trim End to Playhead".to_string(), "trim_right_to_playhead"),
+        ("Select Clip at Playhead".to_string(), "select_at_playhead"),
+        ("Mute / Unmute Clip".to_string(), "toggle_mute_clip"),
+        (
+            t(vicut_text::StrKey::FollowPlayhead),
+            "toggle_follow_playhead",
+        ),
+        ("Zoom 100%".to_string(), "zoom_reset"),
+        (t(vicut_text::StrKey::FitTimeline), "zoom_fit"),
+        ("Slow Down Clip".to_string(), "slow_down_clip"),
+        ("Speed Up Clip".to_string(), "speed_up_clip"),
+        ("Select All Clips".to_string(), "select_all"),
+        ("Clear Selection".to_string(), "clear_selection"),
+        ("Nudge Clip Left (1 Frame)".to_string(), "nudge_left"),
+        ("Nudge Clip Right (1 Frame)".to_string(), "nudge_right"),
+        ("Nudge Clip Left (1s)".to_string(), "nudge_left_second"),
+        ("Nudge Clip Right (1s)".to_string(), "nudge_right_second"),
+        ("Jump Back 5s".to_string(), "seek_back_5s"),
+        ("Jump Forward 5s".to_string(), "seek_forward_5s"),
+        (t(vicut_text::StrKey::LoopPlayback), "toggle_loop"),
+        ("Insert Title Text".to_string(), "insert_text_title"),
+        ("Apply Cross Dissolve".to_string(), "apply_cross_dissolve"),
+        ("Reset Clip Transform".to_string(), "reset_transform"),
+        ("Add Video Track".to_string(), "add_video_track"),
+        ("Add Audio Track".to_string(), "add_audio_track"),
+        ("Lock / Unlock Track".to_string(), "toggle_track_lock"),
+        ("Solo Track".to_string(), "toggle_track_solo"),
+        ("Hide / Show Track".to_string(), "toggle_track_visible"),
+        ("Mute / Unmute Track".to_string(), "toggle_track_mute"),
+        ("Browser: Media".to_string(), "browser_media"),
+        ("Browser: Text".to_string(), "browser_text"),
+        ("Browser: Transitions".to_string(), "browser_transitions"),
+        ("Browser: Effects".to_string(), "browser_effects"),
+        ("Browser: Audio".to_string(), "browser_audio"),
+        ("Inspector: Video".to_string(), "inspector_video"),
+        ("Inspector: Audio".to_string(), "inspector_audio"),
+        ("Inspector: Effects".to_string(), "inspector_effects"),
+        ("Inspector: Project".to_string(), "inspector_project"),
+        ("Detach Audio".to_string(), "detach_audio"),
     ];
     raw.into_iter()
         .map(|(label, action)| (label, badge(action), action))
@@ -504,6 +740,7 @@ fn context_menu_panel(
                 MenuItem::new("delete", t(vicut_text::StrKey::Delete)).danger(true),
                 MenuItem::new("ripple-delete", t(vicut_text::StrKey::RippleDelete)).danger(true),
                 MenuItem::new("duplicate", t(vicut_text::StrKey::Duplicate)),
+                MenuItem::new("detach-audio", "Detach Audio"),
                 MenuItem::new("link", t(vicut_text::StrKey::LinkClips)),
                 MenuItem::new("unlink", t(vicut_text::StrKey::UnlinkClips)),
                 MenuItem::new("close", t(vicut_text::StrKey::Close)),
@@ -552,6 +789,10 @@ fn context_menu_panel(
                             (Target::Clip { clip, .. }, "duplicate") => {
                                 e.timeline.select(clip);
                                 e.duplicate_selected().map(|_| ())
+                            }
+                            (Target::Clip { clip, .. }, "detach-audio") => {
+                                e.timeline.select(clip);
+                                e.detach_audio_from_selected().map(|_| ())
                             }
                             (Target::Clip { .. }, "link") => e.link_selected_clips(),
                             (Target::Clip { .. }, "unlink") => e.unlink_selected_clips(),
@@ -825,7 +1066,14 @@ impl Render for Shell {
                             editor.gpu_engine_active
                         ))
                         .muted(),
-                    );
+                    )
+                    .child({
+                        let (frame_mb, frame_count, audio_chunks) = editor.cache_diagnostics();
+                        Label::new(format!(
+                            "Preview Cache: {frame_mb} MB ({frame_count} frames) · Audio Cache: {audio_chunks} clips"
+                        ))
+                        .muted()
+                    });
             }
             2 => {
                 let test_editor = self.editor.clone();
@@ -1289,21 +1537,63 @@ impl Render for Shell {
                                         })
                                         .when(!renaming_project, |this| {
                                             this.child(
-                                                Label::new(format!(
-                                                    "{}{}",
-                                                    editor.project.name,
-                                                    if editor.dirty { " ●" } else { "" }
-                                                ))
-                                                .muted(),
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(radii.sm)
+                                                    .cursor_pointer()
+                                                    .hover(move |style| {
+                                                        style.bg(colors.panel_elevated)
+                                                    })
+                                                    .child(
+                                                        Label::new(editor.project.name.clone())
+                                                            .muted(),
+                                                    )
+                                                    .when(editor.dirty, |this| {
+                                                        this.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(colors.warning),
+                                                        )
+                                                    }),
                                             )
                                         }),
+                                )
+                        })
+                        .child({
+                            let spec_editor = self.editor.clone();
+                            div()
+                                .id("shell-canvas-spec")
+                                .cursor_pointer()
+                                .tooltip(tooltip(editor.t(vicut_text::StrKey::ProjectTab)))
+                                .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                                    spec_editor.update(cx, |e, cx| {
+                                        e.settings.inspector_open = true;
+                                        e.inspector_tab = 3;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Badge::new(format!(
+                                        "{}×{}",
+                                        editor.project.width, editor.project.height
+                                    ))
+                                    .variant(BadgeVariant::Secondary),
                                 )
                         })
                         .child(div().flex_1())
                         .child(
                             div()
                                 .id("undo-tooltip")
-                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Undo)))
+                                .tooltip(tooltip(format!(
+                                    "{} (Ctrl+Z)",
+                                    editor.t(vicut_text::StrKey::Undo)
+                                )))
                                 .child(
                                     IconButton::new(
                                         "shell-undo",
@@ -1324,7 +1614,10 @@ impl Render for Shell {
                         .child(
                             div()
                                 .id("redo-tooltip")
-                                .tooltip(tooltip(editor.t(vicut_text::StrKey::Redo)))
+                                .tooltip(tooltip(format!(
+                                    "{} (Ctrl+Y)",
+                                    editor.t(vicut_text::StrKey::Redo)
+                                )))
                                 .child(
                                     IconButton::new(
                                         "shell-redo",
@@ -1376,12 +1669,34 @@ impl Render for Shell {
                         )
                         .when(editor.export_state.is_some(), |this| {
                             let pct = editor.export_progress_fraction().map_or(0.0, |f| f * 100.0);
+                            let frac = (pct / 100.0).clamp(0.0, 1.0) as f32;
                             this.child(
-                                Label::new(format!(
-                                    "{} {pct:.0}%",
-                                    editor.t(vicut_text::StrKey::Exporting)
-                                ))
-                                .muted(),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .w(px(96.0))
+                                    .child(
+                                        Label::new(format!(
+                                            "{} {pct:.0}%",
+                                            editor.t(vicut_text::StrKey::Exporting)
+                                        ))
+                                        .muted(),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(3.0))
+                                            .rounded_full()
+                                            .bg(colors.muted)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .bg(colors.primary)
+                                                    .w(gpui::relative(frac)),
+                                            ),
+                                    ),
                             )
                             .child(
                                 Button::new(
@@ -1545,6 +1860,16 @@ impl Render for Shell {
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .when(!editor.timeline.selection.is_empty(), |this| {
+                                    this.child(
+                                        Badge::new(format!(
+                                            "{} sel",
+                                            editor.timeline.selection.len()
+                                        ))
+                                        .variant(BadgeVariant::Outline),
+                                    )
+                                    .child("·")
+                                })
                                 .child(duration)
                                 .child("·")
                                 .child(format!(
@@ -1552,7 +1877,9 @@ impl Render for Shell {
                                     editor.project.width, editor.project.height, fps
                                 ))
                                 .child("·")
-                                .child(autosave),
+                                .child(autosave)
+                                .child("·")
+                                .child("Space · S · Ctrl+K"),
                         ),
                 )
             })

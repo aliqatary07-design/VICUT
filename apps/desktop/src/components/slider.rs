@@ -129,6 +129,7 @@ impl RenderOnce for Slider {
         let click_bounds = track_bounds.clone();
         let click_change = self.on_change.clone();
         let drag_change = self.on_change.clone();
+        let wheel_change = self.on_change.clone();
         let drag_id = self.id.clone();
 
         let mut root = div()
@@ -151,7 +152,24 @@ impl RenderOnce for Slider {
         root = root
             .tab_index(0)
             .focus(|style| style.border_color(colors.focus_ring))
+            .hover(move |style| style.border_color(colors.border))
             .cursor_pointer()
+            .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+                let dy: f32 = match event.delta {
+                    gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                    gpui::ScrollDelta::Lines(p) => p.y * 24.0,
+                };
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                cx.stop_propagation();
+                let delta = step.unwrap_or((span / 40.0).max(0.001));
+                let dir = if dy > 0.0 { 1.0 } else { -1.0 };
+                let next = (value + dir * delta).clamp(min, max);
+                if let Some(handler) = wheel_change.as_ref() {
+                    handler(next, window, cx);
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
@@ -206,7 +224,8 @@ impl RenderOnce for Slider {
                     .rounded_full()
                     .bg(colors.primary_foreground)
                     .border_2()
-                    .border_color(colors.primary),
+                    .border_color(colors.primary)
+                    .shadow_sm(),
             );
 
         match self.format_value {

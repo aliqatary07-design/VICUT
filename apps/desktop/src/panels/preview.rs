@@ -185,7 +185,10 @@ fn gizmo_handle(
         .w(px(10.0))
         .h(px(10.0))
         .rounded_full()
+        .border_1()
+        .border_color(gpui::rgb(0x000000))
         .bg(color)
+        .shadow_sm()
         .cursor(cursor)
         .on_mouse_down(
             MouseButton::Left,
@@ -240,11 +243,14 @@ fn play_button(
 ) -> impl IntoElement {
     div()
         .id("preview-play")
-        .tooltip(tooltip(if playing {
-            translate(StrKey::Pause, locale)
-        } else {
-            translate(StrKey::Play, locale)
-        }))
+        .tooltip(tooltip(format!(
+            "{} (Space)",
+            if playing {
+                translate(StrKey::Pause, locale)
+            } else {
+                translate(StrKey::Play, locale)
+            }
+        )))
         .flex()
         .flex_none()
         .items_center()
@@ -252,6 +258,7 @@ fn play_button(
         .w(px(40.0))
         .h(px(40.0))
         .rounded_full()
+        .shadow_sm()
         .bg(colors.primary)
         .cursor_pointer()
         .hover(move |style| style.bg(colors.accent_hover))
@@ -468,6 +475,7 @@ impl Render for Preview {
                 .border_1()
                 .border_color(colors.border)
                 .bg(colors.panel)
+                .shadow_sm()
                 .child(
                     EmptyState::new(title)
                         .icon(Icon::new(icon).size(20.0))
@@ -936,6 +944,32 @@ impl Render for Preview {
                             }
                         }),
                     )
+                    .on_scroll_wheel({
+                        let preview = cx.entity();
+                        move |event: &gpui::ScrollWheelEvent, _, cx| {
+                            if !event.modifiers.control {
+                                return;
+                            }
+                            let dy: f32 = match event.delta {
+                                gpui::ScrollDelta::Pixels(p) => p.y.into(),
+                                gpui::ScrollDelta::Lines(p) => p.y * 24.0,
+                            };
+                            if dy.abs() < 0.01 {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            preview.update(cx, |preview, cx| {
+                                let cur = preview.zoom.index();
+                                let next = if dy < 0.0 {
+                                    (cur + 1).min(MonitorZoom::ALL.len() - 1)
+                                } else {
+                                    cur.saturating_sub(1)
+                                };
+                                preview.zoom = MonitorZoom::from_index(next);
+                                cx.notify();
+                            });
+                        }
+                    })
                     .child(
                         div()
                             .id("preview-fullscreen-tip")
@@ -1026,7 +1060,7 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-start",
                         IconName::SkipStart,
-                        translate(StrKey::GoToStart, locale),
+                        format!("{} (Home)", translate(StrKey::GoToStart, locale)),
                         false,
                         editor.clone(),
                         EditorState::seek_to_start,
@@ -1034,7 +1068,7 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-back",
                         IconName::StepBack,
-                        translate(StrKey::PreviousFrame, locale),
+                        format!("{} (←)", translate(StrKey::PreviousFrame, locale)),
                         false,
                         editor.clone(),
                         |ed| ed.step_frames(-1),
@@ -1043,7 +1077,7 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-fwd",
                         IconName::StepForward,
-                        translate(StrKey::NextFrame, locale),
+                        format!("{} (→)", translate(StrKey::NextFrame, locale)),
                         false,
                         editor.clone(),
                         |ed| ed.step_frames(1),
@@ -1051,10 +1085,32 @@ impl Render for Preview {
                     .child(transport_button(
                         "preview-end",
                         IconName::SkipEnd,
-                        translate(StrKey::GoToEnd, locale),
+                        format!("{} (End)", translate(StrKey::GoToEnd, locale)),
                         false,
                         editor.clone(),
                         EditorState::seek_to_end,
+                    ))
+                    .child(transport_button(
+                        "preview-safe-area",
+                        IconName::Grid,
+                        format!(
+                            "{}: {}",
+                            translate(StrKey::SafeArea, locale),
+                            translate(
+                                if state.settings.safe_area {
+                                    StrKey::On
+                                } else {
+                                    StrKey::Off
+                                },
+                                locale
+                            )
+                        ),
+                        state.settings.safe_area,
+                        editor.clone(),
+                        move |ed| {
+                            ed.settings.safe_area = !ed.settings.safe_area;
+                            let _ = ed.settings.save();
+                        },
                     ))
                     .child(transport_button(
                         "preview-loop",
@@ -1111,22 +1167,62 @@ impl Render for Preview {
                             .child(total_timecode),
                     ),
             )
-            .child(
+            .child({
+                let scrub_bounds: std::rc::Rc<
+                    std::cell::RefCell<Option<gpui::Bounds<gpui::Pixels>>>,
+                > = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let click_bounds = scrub_bounds.clone();
+                let scrub_editor = editor.clone();
                 div()
-                    .flex_none()
-                    .h(px(4.0))
-                    .mx_3()
-                    .my_2()
-                    .rounded_full()
-                    .bg(colors.muted)
+                    .on_children_prepainted(move |bounds, _, _| {
+                        if let Some(first) = bounds.first() {
+                            *scrub_bounds.borrow_mut() = Some(first.clone());
+                        }
+                    })
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |event: &gpui::MouseDownEvent, _window, cx| {
+                            if duration <= 0 {
+                                return;
+                            }
+                            let Some(bounds) = click_bounds.borrow().as_ref().cloned() else {
+                                return;
+                            };
+                            let left: f32 = bounds.origin.x.into();
+                            let width: f32 = bounds.size.width.into();
+                            if width <= 1.0 {
+                                return;
+                            }
+                            let x: f32 = event.position.x.into();
+                            let frac = ((x - left) / width).clamp(0.0, 1.0) as f64;
+                            let target = (frac * duration as f64).round() as i64;
+                            scrub_editor.update(cx, |ed, ecx| {
+                                ed.seek(target);
+                                ed.request_preview_decode(ecx);
+                                ed.after_playhead_move(ecx);
+                                ecx.notify();
+                            });
+                        },
+                    )
                     .child(
                         div()
-                            .h_full()
+                            .flex_none()
+                            .h(px(4.0))
                             .rounded_full()
-                            .bg(colors.primary)
-                            .w(relative(progress as f32)),
-                    ),
-            )
+                            .bg(colors.muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(colors.primary)
+                                    .w(relative(progress as f32)),
+                            ),
+                    )
+            })
             .when(state.settings.scopes_enabled, |this| {
                 match &state.scopes_image_cache {
                     Some((_, image)) => this.child(
