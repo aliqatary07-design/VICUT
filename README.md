@@ -1,75 +1,110 @@
-# VICUT
+<div align="center">
+  <img src="brand/VICUT-Icon-White.svg" alt="VICUT Icon" width="96" height="96" />
+  <h1>VICUT</h1>
+  <p><strong>Native Rust Non-Linear Video Editor — Fast, GPU-Composited, MENA-First.</strong></p>
+  <p>
+    Built with pure <strong>Rust</strong>, <strong>GPUI 0.2.2</strong>, <strong>wgpu</strong>, <strong>Media Foundation</strong>, <strong>Symphonia</strong>, and <strong>cpal</strong>.<br />
+    No Electron. No WebView. Zero web runtime overhead.
+  </p>
 
-A fast, lightweight, native video editor built with **Rust** and **GPUI**.
+  <p>
+    <a href="https://github.com/aliqatary07-design/VICUT/actions/workflows/build-desktop.yml"><img src="https://github.com/aliqatary07-design/VICUT/actions/workflows/build-desktop.yml/badge.svg" alt="Build Desktop" /></a>
+    <img src="https://img.shields.io/badge/Rust-2024%20Edition-09090B?style=flat&logo=rust&logoColor=white" alt="Rust 2024" />
+    <img src="https://img.shields.io/badge/UI-GPUI%200.2.2-4F46E5?style=flat" alt="GPUI 0.2.2" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-F59E0B?style=flat" alt="License: PolyForm Noncommercial 1.0.0" /></a>
+    <a href="https://t.me/VICUT_OFFICIAL"><img src="https://img.shields.io/badge/Telegram-VICUT__OFFICIAL-2AABEE?style=flat&logo=telegram&logoColor=white" alt="Telegram" /></a>
+  </p>
+</div>
 
-VICUT pairs a pure-Rust editing core with a native desktop app, a headless
-CLI, and a self-contained media engine (probing, decoding, thumbnails,
-waveforms, audio playback, and MP4 export via FFmpeg). No Electron, no
-webview — just Rust.
+---
 
-[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue?style=flat)](LICENSE)
-[![Telegram](https://img.shields.io/badge/Telegram-VICUT_OFFICIAL-2AABEE?style=flat&logo=telegram&logoColor=white)](https://t.me/VICUT_OFFICIAL)
+## Key Capabilities
 
-## Workspace
+- **Native Decode & Hardware Encode (Windows):** Primary video decoding via Windows Media Foundation (`IMFSourceReader` + D3D11VA) with `symphonia` audio demuxing, plus `IMFSinkWriter` H.264 hardware encoder discovery (`NVENC` / `QSV` / `AMF` / Software) and MP4 output.
+- **GPU Compositing & Color Pipeline (`vicut-gpu`):** `wgpu`/WGSL compositor parity-tested against a CPU reference oracle — layer transforms, drop shadows, blend modes, transitions, masks, chroma key, `.cube` 3D LUTs, tonal grading (`Exposure`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Vibrance`, `Tint`), and real-time RGB/Luma scopes.
+- **Sample-Accurate Audio & DSP (`vicut-audio`):** Lock-free `cpal` output driven by an atomic `MasterClock`, 3-band biquad EQ, compressor + noise gate, sidechain ducking, equal-power fades, and live ITU-R BS.1770-4 LUFS loudness metering.
+- **MENA-First Bilingual Experience (`vicut-text`):** Full English / Arabic (`EN` / `AR`) workspace with CLDR 6-form Arabic pluralization, contextual Arabic letter shaping + `Lam-Alef` ligatures + transparent harakat, and `SRT` / `VTT` / `ASS` subtitle round-trip.
+- **Interchange & Portable Packaging (`vicut-export`):** Sequential `RenderQueue`, Final Cut Pro XML 1.10 (`FCPXML`), OpenTimelineIO (`.otio`), and self-contained `.vicutpack` project bundles.
+- **Direct-Manipulation Desktop Editor (`apps/desktop`):** Launcher home screen, drag-to-timeline, snapping, J/L clip linking, audio detachment, keyframe lanes, canvas gizmos, command palette (`Ctrl+K`), and live diagnostics.
 
-| Crate / app | What it is |
+---
+
+## Workspace Architecture
+
+| Crate / App | Role |
 |---|---|
-| `crates/core` (`vicut-core`) | Shared project model: tracks, clips, keyframes, time maps, transitions, captions, validation — pure data + rules, no I/O. |
-| `crates/media` (`vicut-media`) | Media engine: ffprobe/ffmpeg discovery, probing, frame/audio decode, thumbnails, waveforms, preview compositing, and the MP4 export pipeline. 100% pure Rust; FFmpeg runs as a child process. |
-| `crates/cli` (`vicut`) | Headless CLI: `validate`, `inspect`, `export` (real MP4), `render-plan`, and `edl` commands over `.vicut` project files. |
-| `apps/desktop` (`vicut-desktop`) | Native GPUI editor: bin, timeline (drag/trim/snap), inspector, decoded multi-layer preview monitor, audio playback, and MP4 export. |
+| [`apps/desktop`](apps/desktop) (`vicut-desktop`) | Native GPUI desktop editor (`EditorState` + launcher, browser, preview monitor, timeline, inspector, export sheet). |
+| [`crates/core`](crates/core) (`vicut-core`) | Pure timeline model: tracks, clips, keyframes, time maps, transitions, captions, shortcuts, validation (no I/O). |
+| [`crates/engine-api`](crates/engine-api) (`vicut-engine-api`) | Locked V2 contracts (`VideoFrame` BGRA, `AudioBuffer`, `CanvasSize`, `Revision`, `Compositor`, `VideoDecoder`, `AudioDecoder`). |
+| [`crates/media`](crates/media) (`vicut-media`) | Media Foundation + Symphonia decoders, seek index, thumbnails, waveforms, proxy manager, and FFmpeg fallback/export. |
+| [`crates/gpu`](crates/gpu) (`vicut-gpu`) | `wgpu`/WGSL compositor, CPU `ReferenceCompositor` golden oracle, `.cube` LUTs, and scopes. |
+| [`crates/audio`](crates/audio) (`vicut-audio`) | `MasterClock`, `cpal` SPSC ring-buffer engine, resampler, 3-band EQ, dynamics, ducking, and BS.1770 LUFS meter. |
+| [`crates/text`](crates/text) (`vicut-text`) | Bilingual `EN`/`AR` string table, CLDR pluralization, Arabic contextual shaping, and `ASS` subtitle round-trip. |
+| [`crates/export`](crates/export) (`vicut-export`) | `ExportJob` state machine, `RenderQueue`, MF `IMFSinkWriter` H.264 encoder, `FCPXML`/`OTIO` interchange, and `.vicutpack`. |
+| [`crates/cli`](crates/cli) (`vicut`) | Headless CLI: `validate`, `inspect`, `export`, `render-plan`, and `edl` over `.vicut` project files. |
+| [`crates/plugin`](crates/plugin) (`vicut-plugin`) | Plugin manifest and sandbox boundary. |
 
-## Build & run
+---
 
-Prerequisites: a Rust toolchain (`stable`), and FFmpeg available at runtime
-(see below).
+## Brand Identity
 
-```sh
-# Desktop app (Windows: use the MSVC toolchain; Linux/macOS: default)
-cargo run -p vicut-desktop
+VICUT uses a strict 5-color studio palette (Obsidian Dark default + White Light mode):
 
-# Headless CLI
-cargo run -p vicut-cli -- --help
-cargo run -p vicut-cli -- validate path/to/project.vicut
-cargo run -p vicut-cli -- export path/to/project.vicut -o out.mp4
+| Token | Hex | Role |
+|---|---|---|
+| **Indigo** | `#4F46E5` | Primary accent, active selection, video clips |
+| **Obsidian** | `#09090B` | Base dark canvas (`#111114` elevated panels) |
+| **White** | `#FFFFFF` | Contrast text and light-mode base |
+| **Gold** | `#F59E0B` | Pro accent, snap indicator, text/grade highlights |
+| **Red** | `#EF4444` | Playhead, REC indicator, destructive actions |
 
-# Tests
-cargo test -p vicut-core -p vicut-media -p vicut-cli -p vicut-desktop
-```
+Brand SVG marks live in [`brand/`](brand/).
 
-On Windows, build with the MSVC target so `link.exe` is available:
+---
+
+## Build, Test & CLI
+
+Prerequisites: Rust toolchain (`stable`, edition 2024). On Windows, use the MSVC target for `vicut-desktop` release builds.
 
 ```powershell
+# Run workspace unit & integration tests
+cargo test -p vicut-core -p vicut-engine-api -p vicut-audio -p vicut-export -p vicut-text -p vicut-gpu -p vicut-media -p vicut-cli -p vicut-desktop
+
+# Strict zero-warning check
+$env:RUSTFLAGS="-D warnings"
+cargo check -p vicut-desktop
+
+# Run the desktop editor
+cargo run -p vicut-desktop
+
+# Build release binary (Windows MSVC)
 rustup default stable-x86_64-pc-windows-msvc
 cargo build --release -p vicut-desktop
 ```
 
-Prebuilt Windows binaries are produced by the
-[Build Desktop](.github/workflows/build-desktop.yml) GitHub Actions workflow
-on every push to `main` — download `vicut-desktop.exe` from the workflow
-run's artifacts.
+Headless CLI examples:
 
-### FFmpeg at runtime
+```sh
+cargo run -p vicut-cli -- --help
+cargo run -p vicut-cli -- validate path/to/project.vicut
+cargo run -p vicut-cli -- inspect path/to/project.vicut
+cargo run -p vicut-cli -- export path/to/project.vicut -o out.mp4
+```
 
-VICUT's media engine shells out to `ffmpeg`/`ffprobe`. Discovery order:
-`$VICUT_FFMPEG` / `$VICUT_FFPROBE` environment variables → next to the
-executable → `PATH` → dev fallback (`tools/ffmpeg/` at the workspace root,
-a gitignored local sidecar copy).
-For a release build, simply place `ffmpeg.exe` next to `vicut-desktop.exe`
-(or anywhere on `PATH`) and preview, thumbnails, waveforms, audio, and MP4
-export all work.
+Prebuilt Windows artifacts (`vicut-desktop.exe`) are published by the [Build Desktop](.github/workflows/build-desktop.yml) GitHub Actions workflow on every push to `main`.
+
+### Runtime Media Backends & FFmpeg Fallback
+
+Standard playback uses native **Media Foundation** + **Symphonia** + **cpal** with zero external subprocesses. For exotic codecs, thumbnails, or legacy filter-graph export, VICUT discovers `ffmpeg`/`ffprobe` in this order:
+`VICUT_FFMPEG` / `VICUT_FFPROBE` env vars -> executable sibling -> `tools/ffmpeg/` (dev fallback) -> `PATH`.
+
+---
 
 ## Community
 
 Join the official VICUT community on Telegram:
-[t.me/VICUT_OFFICIAL](https://t.me/VICUT_OFFICIAL) — project updates,
-discussion, and support.
+[t.me/VICUT_OFFICIAL](https://t.me/VICUT_OFFICIAL) — updates, discussion, and support.
 
 ## License
 
-VICUT is **source-available under the PolyForm Noncommercial License 1.0.0**
-— see [LICENSE](LICENSE) (`Copyright 2026 Ali Qatary (VICUT)`). You may use,
-study, modify, and share VICUT for any noncommercial purpose, including
-personal, educational, research, and charitable use. Commercial use — selling
-VICUT or using it in a commercial product or service — is not permitted
-without a separate license from the licensor.
+VICUT is **source-available under the PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE) (`Copyright 2026 Ali Qatary (VICUT)`). Noncommercial personal, educational, research, and charitable use is permitted; commercial use requires a separate license from the licensor.
