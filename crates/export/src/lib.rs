@@ -14,6 +14,11 @@
 
 use vicut_engine_api::{CanvasSize, EngineError, EngineResult, Revision};
 
+pub mod interchange;
+pub mod queue;
+pub use interchange::{to_fcpxml, to_otio_json};
+pub use queue::{QueuedExport, RenderQueue};
+
 /// Lifecycle of one export job.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExportJobState {

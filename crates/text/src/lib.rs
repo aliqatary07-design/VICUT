@@ -20,8 +20,10 @@
 
 use vicut_core::{TextStyle, validate_text_style};
 
+pub mod captions;
 pub mod plural;
 pub mod shaping;
+pub use captions::{parse_ass, serialize_ass, shape_caption_text};
 pub use plural::{CountNoun, PluralCategory, format_count, plural_category};
 pub use shaping::{is_arabic_mark, shape_arabic};
 

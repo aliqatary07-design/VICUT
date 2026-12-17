@@ -224,6 +224,10 @@ pub struct EditorState {
     /// Live audio output (vicut-audio cpal engine, MasterClock-synced);
     /// inert with no output device.
     pub audio_engine: DesktopAudioEngine,
+    /// Real-time integrated loudness (LUFS) updated as playback chunks mix.
+    pub audio_lufs: Option<f32>,
+    /// Running K-weighted loudness meter reset on stop/seek.
+    pub lufs_meter: vicut_audio::dsp::LufsMeter,
     /// Decoded-PCM memo shared with background mix tasks.
     pub audio_cache: Arc<Mutex<AudioCache>>,
     /// Playback generation: bumped on every stop/restart so mixes decoded
@@ -386,6 +390,8 @@ impl EditorState {
             export_output_path: None,
             export_outcome: None,
             audio_engine: DesktopAudioEngine::new(),
+            audio_lufs: None,
+            lufs_meter: vicut_audio::dsp::LufsMeter::new(48_000.0),
             audio_cache: Arc::new(Mutex::new(AudioCache::new(AUDIO_CACHE_BYTES))),
             audio_gen: 0,
             audio_chunk_start: i64::MIN,

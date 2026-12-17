@@ -585,6 +585,7 @@ fn transition_section(
 }
 
 pub(crate) fn audio_tab(
+    state: &crate::editor::EditorState,
     host: &SectionHost,
     project: &vicut_core::Project,
     selected: Option<&SelectedClip>,
@@ -593,6 +594,32 @@ pub(crate) fn audio_tab(
     let locale = host.locale;
     let editor = host.editor.clone();
     let mut column = div().flex().flex_col().gap_2();
+    let lufs_text = match state.audio_lufs {
+        Some(v) => format!("{v:.1} LUFS"),
+        None => "-- LUFS".to_string(),
+    };
+    column = column.child(
+        host.section(
+            "audio-loudness",
+            "Loudness (BS.1770)",
+            insp_row(&theme)
+                .child(field_label("Integrated"))
+                .child(Label::new(lufs_text).muted()),
+        ),
+    );
+    let lufs_text = match state.audio_lufs {
+        Some(v) => format!("{v:.1} LUFS"),
+        None => "-- LUFS".to_string(),
+    };
+    column = column.child(
+        host.section(
+            "audio-loudness",
+            "Loudness (BS.1770)",
+            insp_row(&theme)
+                .child(field_label("Integrated"))
+                .child(Label::new(lufs_text).muted()),
+        ),
+    );
     column = column.child(host.section(
         "audio-tracks",
         translate(StrKey::Tracks, locale),

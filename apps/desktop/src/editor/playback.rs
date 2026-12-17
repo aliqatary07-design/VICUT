@@ -415,6 +415,8 @@ impl EditorState {
                                 if skip_samples > 0 {
                                     samples.drain(..skip_samples);
                                 }
+                                editor.lufs_meter.push_stereo(&samples);
+                                editor.audio_lufs = Some(editor.lufs_meter.integrated_lufs());
                                 if editor.audio_engine.play_samples_at(
                                     samples,
                                     AUDIO_SAMPLE_RATE,
@@ -447,6 +449,8 @@ impl EditorState {
                         }
                         match result {
                             Ok(samples) if !samples.is_empty() => {
+                                editor.lufs_meter.push_stereo(&samples);
+                                editor.audio_lufs = Some(editor.lufs_meter.integrated_lufs());
                                 if editor
                                     .audio_engine
                                     .append_samples(samples, AUDIO_SAMPLE_RATE, 2)
@@ -544,6 +548,8 @@ impl EditorState {
         self.video_stream = None;
         self.video_stream_key = None;
         self.audio_engine.stop();
+        self.lufs_meter = vicut_audio::dsp::LufsMeter::new(AUDIO_SAMPLE_RATE as f32);
+        self.audio_lufs = None;
     }
 
     /// True when playback is running but no animation-frame pump arrived

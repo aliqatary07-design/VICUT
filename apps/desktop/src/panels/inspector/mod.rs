@@ -101,7 +101,7 @@ impl Render for Inspector {
         };
 
         let content = match tab {
-            1 => clip::audio_tab(&host, project, selected.as_ref()),
+            1 => clip::audio_tab(state, &host, project, selected.as_ref()),
             2 => effects::tab(state, project, &host, selected.as_ref()),
             3 => tracks::project_tab(project, &host),
             _ => clip::video_tab(state, project, &host, selected.as_ref()),
