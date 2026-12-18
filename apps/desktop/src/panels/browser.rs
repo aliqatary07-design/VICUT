@@ -1090,11 +1090,34 @@ enum GradePreset {
     Vivid,
     Warm,
     Cool,
+    Cinematic,
+    Vintage,
+    FadedFilm,
+    Noir,
+    SoftPastel,
+    GoldenHour,
+    Arctic,
+    Drama,
+    CleanNatural,
     Reset,
 }
 
 impl GradePreset {
-    const ALL: [Self; 4] = [Self::Vivid, Self::Warm, Self::Cool, Self::Reset];
+    const ALL: [Self; 13] = [
+        Self::Vivid,
+        Self::Warm,
+        Self::Cool,
+        Self::Cinematic,
+        Self::Vintage,
+        Self::FadedFilm,
+        Self::Noir,
+        Self::SoftPastel,
+        Self::GoldenHour,
+        Self::Arctic,
+        Self::Drama,
+        Self::CleanNatural,
+        Self::Reset,
+    ];
 
     fn label(self, locale: vicut_text::Locale) -> &'static str {
         use vicut_text::StrKey;
@@ -1102,6 +1125,15 @@ impl GradePreset {
             Self::Vivid => vicut_text::translate(StrKey::Vivid, locale),
             Self::Warm => vicut_text::translate(StrKey::WarmPreset, locale),
             Self::Cool => vicut_text::translate(StrKey::CoolPreset, locale),
+            Self::Cinematic => vicut_text::translate(StrKey::CinematicPreset, locale),
+            Self::Vintage => vicut_text::translate(StrKey::VintagePreset, locale),
+            Self::FadedFilm => vicut_text::translate(StrKey::FadedPreset, locale),
+            Self::Noir => vicut_text::translate(StrKey::NoirPreset, locale),
+            Self::SoftPastel => vicut_text::translate(StrKey::PastelPreset, locale),
+            Self::GoldenHour => vicut_text::translate(StrKey::GoldenHourPreset, locale),
+            Self::Arctic => vicut_text::translate(StrKey::ArcticPreset, locale),
+            Self::Drama => vicut_text::translate(StrKey::DramaPreset, locale),
+            Self::CleanNatural => vicut_text::translate(StrKey::NaturalPreset, locale),
             Self::Reset => vicut_text::translate(StrKey::ResetGrade, locale),
         }
     }
@@ -1112,6 +1144,15 @@ impl GradePreset {
             Self::Vivid => vicut_text::translate(StrKey::PunchySaturation, locale),
             Self::Warm => vicut_text::translate(StrKey::GoldenTemperature, locale),
             Self::Cool => vicut_text::translate(StrKey::BlueTemperature, locale),
+            Self::Cinematic => vicut_text::translate(StrKey::CinematicDesc, locale),
+            Self::Vintage => vicut_text::translate(StrKey::VintageDesc, locale),
+            Self::FadedFilm => vicut_text::translate(StrKey::FadedDesc, locale),
+            Self::Noir => vicut_text::translate(StrKey::NoirDesc, locale),
+            Self::SoftPastel => vicut_text::translate(StrKey::PastelDesc, locale),
+            Self::GoldenHour => vicut_text::translate(StrKey::GoldenHourDesc, locale),
+            Self::Arctic => vicut_text::translate(StrKey::ArcticDesc, locale),
+            Self::Drama => vicut_text::translate(StrKey::DramaDesc, locale),
+            Self::CleanNatural => vicut_text::translate(StrKey::NaturalDesc, locale),
             Self::Reset => vicut_text::translate(StrKey::BackToNeutral, locale),
         }
     }
@@ -1130,6 +1171,73 @@ impl GradePreset {
             },
             Self::Cool => ColorGrade {
                 temperature: -0.5,
+                ..ColorGrade::default()
+            },
+            Self::Cinematic => ColorGrade {
+                exposure: -0.05,
+                contrast: 1.18,
+                saturation: 0.82,
+                temperature: -0.15,
+                highlights: -0.1,
+                ..ColorGrade::default()
+            },
+            Self::Vintage => ColorGrade {
+                brightness: 1.03,
+                contrast: 0.92,
+                saturation: 0.78,
+                temperature: 0.35,
+                blacks: 0.25,
+                ..ColorGrade::default()
+            },
+            Self::FadedFilm => ColorGrade {
+                brightness: 1.02,
+                contrast: 0.88,
+                saturation: 0.85,
+                whites: -0.1,
+                blacks: 0.35,
+                ..ColorGrade::default()
+            },
+            Self::Noir => ColorGrade {
+                exposure: -0.1,
+                contrast: 1.25,
+                saturation: 0.0,
+                ..ColorGrade::default()
+            },
+            Self::SoftPastel => ColorGrade {
+                brightness: 1.06,
+                contrast: 0.88,
+                saturation: 0.9,
+                temperature: 0.1,
+                shadows: 0.15,
+                ..ColorGrade::default()
+            },
+            Self::GoldenHour => ColorGrade {
+                exposure: 0.1,
+                saturation: 1.15,
+                temperature: 0.5,
+                vibrance: 0.2,
+                ..ColorGrade::default()
+            },
+            Self::Arctic => ColorGrade {
+                brightness: 1.05,
+                contrast: 1.05,
+                saturation: 0.95,
+                temperature: -0.45,
+                tint: -0.15,
+                ..ColorGrade::default()
+            },
+            Self::Drama => ColorGrade {
+                exposure: -0.15,
+                contrast: 1.3,
+                saturation: 1.1,
+                highlights: -0.2,
+                shadows: -0.15,
+                ..ColorGrade::default()
+            },
+            Self::CleanNatural => ColorGrade {
+                contrast: 1.03,
+                saturation: 1.05,
+                vibrance: 0.15,
                 ..ColorGrade::default()
             },
             Self::Reset => ColorGrade::default(),
