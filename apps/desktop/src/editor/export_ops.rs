@@ -8,6 +8,7 @@ pub(crate) struct ExportState {
     processed_ticks: Arc<AtomicI64>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
+    encoder_note: Arc<Mutex<Option<String>>>,
     total_ticks: i64,
     output_path: PathBuf,
 }
@@ -39,17 +40,35 @@ impl EditorState {
         let processed = Arc::new(AtomicI64::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+        let encoder_note: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let requested_encoder = self.settings.export_encoder.clone();
         let total_ticks = spec.total_duration_ticks;
         self.export_state = Some(ExportState {
             cancel: Arc::clone(&cancel),
             processed_ticks: Arc::clone(&processed),
             done: Arc::clone(&done),
             result: Arc::clone(&result),
+            encoder_note: Arc::clone(&encoder_note),
             total_ticks,
             output_path: output.to_path_buf(),
         });
         self.status = format!("Exporting MP4 to {}…", output.display());
         std::thread::spawn(move || {
+            let mut spec = spec;
+            // Resolve on this background thread (ffmpeg probe spawn);
+            // the note reaches the poller through `encoder_note`.
+            if matches!(
+                requested_encoder.trim().to_ascii_lowercase().as_str(),
+                "auto" | "nvenc" | "qsv" | "amf"
+            ) {
+                let available = vicut_media::available_hw_video_encoders(&bins);
+                let (resolved, note) =
+                    vicut_media::resolve_export_video_codec(&requested_encoder, &available);
+                spec.settings.video_codec = resolved;
+                if let Ok(mut slot) = encoder_note.lock() {
+                    *slot = note;
+                }
+            }
             let outcome = vicut_media::run_export(&bins, &spec, &cancel, |progress| {
                 processed.store(progress.processed_ticks, Ordering::Relaxed);
             });
@@ -105,10 +124,21 @@ impl EditorState {
                                 Some(Err(message)) => Err(message.clone()),
                                 None => Err("unknown error".to_string()),
                             });
+                            let encoder_note = handle
+                                .encoder_note
+                                .lock()
+                                .ok()
+                                .and_then(|mut slot| slot.take());
                             editor.status = match outcome {
-                                Some(Ok(())) => {
-                                    format!("Exported MP4 to {}.", handle.output_path.display())
-                                }
+                                Some(Ok(())) => match &encoder_note {
+                                    Some(note) => format!(
+                                        "Exported MP4 to {}. ({note})",
+                                        handle.output_path.display()
+                                    ),
+                                    None => {
+                                        format!("Exported MP4 to {}.", handle.output_path.display())
+                                    }
+                                },
                                 Some(Err(message)) if message == "cancelled" => {
                                     "MP4 export cancelled.".to_string()
                                 }

@@ -82,18 +82,22 @@ pub fn scale_bgra_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Ve
     else {
         return Vec::new();
     };
-    let (swf, shf) = (f64::from(sw), f64::from(sh));
+    let (swf, shf) = (sw as f32, sh as f32);
+    let x_step = swf / dw as f32;
+    let y_step = shf / dh as f32;
     let mut out = vec![0u8; dest_bytes];
     for dy in 0..dh {
-        let sy = ((f64::from(dy) + 0.5) * shf / f64::from(dh) - 0.5).clamp(0.0, shf - 1.0);
+        let sy = ((dy as f32 + 0.5) * y_step - 0.5).clamp(0.0, shf - 1.0);
         let y0 = sy.floor() as u32;
         let y1 = (y0 + 1).min(sh - 1);
-        let fy = (sy - f64::from(y0)) as f32;
+        let fy = sy - y0 as f32;
+        let mut sx_raw = 0.5 * x_step - 0.5;
         for dx in 0..dw {
-            let sx = ((f64::from(dx) + 0.5) * swf / f64::from(dw) - 0.5).clamp(0.0, swf - 1.0);
+            let sx = sx_raw.clamp(0.0, swf - 1.0);
+            sx_raw += x_step;
             let x0 = sx.floor() as u32;
             let x1 = (x0 + 1).min(sw - 1);
-            let fx = (sx - f64::from(x0)) as f32;
+            let fx = sx - x0 as f32;
             let i00 = ((y0 as usize) * (sw as usize) + x0 as usize) * 4;
             let i10 = ((y0 as usize) * (sw as usize) + x1 as usize) * 4;
             let i01 = ((y1 as usize) * (sw as usize) + x0 as usize) * 4;
@@ -172,6 +176,7 @@ mod imp {
         out_height: u32,
         index: Option<crate::seek_index::SeekIndex>,
         last_frame: Option<VideoFrame>,
+        last_pts: Option<MediaTime>,
         eof: bool,
         // Kept alive for the reader's lifetime (D3D11 path only).
         _device: Option<ID3D11Device>,
@@ -260,6 +265,7 @@ mod imp {
             // served as this seek's result (decode_at's past-EOF path
             // reads last_frame).
             self.last_frame = None;
+            self.last_pts = None;
             self.eof = false;
             Ok(())
         }
@@ -275,7 +281,10 @@ mod imp {
         }
 
         /// Read one frame, following media-type changes. `Ok(None)` at EOF.
-        fn read_next(&mut self) -> EngineResult<Option<VideoFrame>> {
+        /// `retain_last` keeps the raw frame for `decode_at`'s past-EOF
+        /// hold; streaming passes `false` to skip the full-frame clone
+        /// (its `pts` is still tracked in `last_pts` for `duration`).
+        fn read_next(&mut self, retain_last: bool) -> EngineResult<Option<VideoFrame>> {
             if self.eof {
                 return Ok(None);
             }
@@ -313,7 +322,10 @@ mod imp {
                     self.eof = true;
                 }
                 let frame = self.sample_to_frame(&sample, timestamp)?;
-                self.last_frame = Some(frame.clone());
+                self.last_pts = Some(frame.pts);
+                if retain_last {
+                    self.last_frame = Some(frame.clone());
+                }
                 return Ok(Some(self.finish(frame)));
             }
             Err(backend(
@@ -550,25 +562,52 @@ mod imp {
             let native_type = unsafe { reader.GetCurrentMediaType(STREAM_INDEX) }
                 .map_err(|e| backend(format!("GetCurrentMediaType failed: {e}")))?;
             let (native_w, native_h) = frame_size(&native_type)?;
-            let output_type = unsafe { MFCreateMediaType() }
-                .map_err(|e| backend(format!("MFCreateMediaType failed: {e}")))?;
-            unsafe {
-                output_type
-                    .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                    .map_err(|e| backend(format!("SetGUID(MF_MT_MAJOR_TYPE) failed: {e}")))?;
-                output_type
-                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                    .map_err(|e| backend(format!("SetGUID(MF_MT_SUBTYPE) failed: {e}")))?;
-                output_type
-                    .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-                    .map_err(|e| backend(format!("SetUINT32(MF_MT_INTERLACE_MODE) failed: {e}")))?;
-                let packed_native = (u64::from(native_w) << 32) | u64::from(native_h);
-                output_type
-                    .SetUINT64(&MF_MT_FRAME_SIZE, packed_native)
-                    .map_err(|e| backend(format!("SetUINT64(MF_MT_FRAME_SIZE) failed: {e}")))?;
-                reader
-                    .SetCurrentMediaType(STREAM_INDEX, None, &output_type)
-                    .map_err(|e| backend(format!("SetCurrentMediaType(RGB32) failed: {e}")))?;
+            // Prefer asking MF for the preview-scaled size directly so
+            // the decoder/D3D path downscales instead of expanding a
+            // full-res RGB32 frame for a CPU pass. Codecs that reject a
+            // non-native output size fall back (visibly, via the note
+            // below) to native output + the existing CPU downscale.
+            let (want_w, want_h) =
+                crate::decode::scaled_dims(native_w, native_h, options.max_width);
+            let request_rgb32 = |w: u32, h: u32| -> EngineResult<()> {
+                let output_type = unsafe { MFCreateMediaType() }
+                    .map_err(|e| backend(format!("MFCreateMediaType failed: {e}")))?;
+                unsafe {
+                    output_type
+                        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| backend(format!("SetGUID(MF_MT_MAJOR_TYPE) failed: {e}")))?;
+                    output_type
+                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                        .map_err(|e| backend(format!("SetGUID(MF_MT_SUBTYPE) failed: {e}")))?;
+                    output_type
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                        .map_err(|e| {
+                            backend(format!("SetUINT32(MF_MT_INTERLACE_MODE) failed: {e}"))
+                        })?;
+                    let packed = (u64::from(w) << 32) | u64::from(h);
+                    output_type
+                        .SetUINT64(&MF_MT_FRAME_SIZE, packed)
+                        .map_err(|e| backend(format!("SetUINT64(MF_MT_FRAME_SIZE) failed: {e}")))?;
+                    reader
+                        .SetCurrentMediaType(STREAM_INDEX, None, &output_type)
+                        .map_err(|e| backend(format!("SetCurrentMediaType(RGB32) failed: {e}")))?;
+                }
+                Ok(())
+            };
+            let mut scaled_note: Option<String> = None;
+            if (want_w, want_h) == (native_w, native_h) {
+                request_rgb32(native_w, native_h)?;
+            } else {
+                match request_rgb32(want_w, want_h) {
+                    Ok(()) => {}
+                    Err(scaled_err) => {
+                        scaled_note = Some(format!(
+                            "scaled MF output unavailable ({scaled_err}); \
+                             full-res decode with CPU downscale"
+                        ));
+                        request_rgb32(native_w, native_h)?;
+                    }
+                }
             }
             let current_type = unsafe { reader.GetCurrentMediaType(STREAM_INDEX) }
                 .map_err(|e| backend(format!("GetCurrentMediaType failed: {e}")))?;
@@ -578,6 +617,11 @@ mod imp {
                 crate::decode::scaled_dims(width, height, options.max_width);
 
             let (index, index_note) = build_video_seek_index(path);
+            let note = match (scaled_note, index_note) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (only, None) => only,
+                (None, only) => only,
+            };
             Ok((
                 Inner {
                     reader,
@@ -588,13 +632,14 @@ mod imp {
                     out_height,
                     index,
                     last_frame: None,
+                    last_pts: None,
                     eof: false,
                     _device: if hardware { device } else { None },
                     _context: if hardware { context } else { None },
                     _manager: if hardware { manager } else { None },
                 },
                 hardware,
-                index_note,
+                note,
             ))
         }
 
@@ -634,7 +679,7 @@ mod imp {
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            inner.read_next()
+            inner.read_next(false)
         }
     }
 
@@ -656,7 +701,7 @@ mod imp {
             let mut best: Option<VideoFrame> = None;
             let mut overshoot: Option<VideoFrame> = None;
             for _ in 0..MAX_FORWARD_READS {
-                match inner.read_next()? {
+                match inner.read_next(true)? {
                     None => break,
                     Some(frame) => {
                         if frame.pts.as_ticks() <= target {
@@ -694,6 +739,9 @@ mod imp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(index) = &inner.index {
                 return index.duration();
+            }
+            if let Some(pts) = inner.last_pts {
+                return pts;
             }
             match &inner.last_frame {
                 Some(frame) => frame.pts,
@@ -1107,6 +1155,23 @@ mod tests {
                 // legitimate environment outcome; the AutoFrameSource
                 // fallback covers it in the app. Not a failure here.
             }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+        // Scaled-output open: MF may accept the smaller RGB32 size or
+        // fall back (surfaced in decode_note) to CPU downscale; either
+        // way the served frame must be exactly the scaled size.
+        let scaled_options = MfOptions {
+            max_width: Some(160),
+            ..MfOptions::default()
+        };
+        match MediaFoundationDecoder::with_options(&path, scaled_options) {
+            Ok(decoder) => {
+                assert_eq!(decoder.size(), (160, 120));
+                let frame = decoder.decode_at(MediaTime(30_000)).unwrap();
+                assert_eq!((frame.width, frame.height), (160, 120));
+                assert_eq!(frame.bgra.len(), 160 * 120 * 4);
+            }
+            Err(vicut_engine_api::EngineError::BackendFailure(_)) => {}
             Err(other) => panic!("unexpected error: {other}"),
         }
         let _ = std::fs::remove_file(&path);

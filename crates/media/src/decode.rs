@@ -146,7 +146,7 @@ fn decode_frame_with_info(
 
     let seconds = format!("{:.6}", ticks_to_seconds(tick));
     let filter = format!("scale={w}:{h},format=bgra");
-    let mut args = os_args(&["-nostdin", "-v", "error", "-threads", "2"]);
+    let mut args = os_args(&["-nostdin", "-v", "error"]);
     if hw_accel {
         args.extend(os_args(&["-hwaccel", "auto"]));
     }
@@ -257,7 +257,7 @@ impl VideoPlaybackStream {
         let start_sec = format!("{:.6}", ticks_to_seconds(start_tick.max(0)));
         let fps = format!("{}/{}", config.fps_num.max(1), config.fps_den.max(1));
         let filter = format!("scale={w}:{h}:flags=fast_bilinear,fps={fps}");
-        let mut args = os_args(&["-nostdin", "-hide_banner", "-v", "error", "-threads", "2"]);
+        let mut args = os_args(&["-nostdin", "-hide_banner", "-v", "error"]);
         if config.hw_accel {
             args.extend(os_args(&["-hwaccel", "auto"]));
         }
@@ -303,10 +303,11 @@ impl VideoPlaybackStream {
             loop {
                 match stdout.read_exact(&mut buf) {
                     Ok(()) => {
+                        let taken = std::mem::replace(&mut buf, vec![0u8; frame_bytes]);
                         let frame = DecodedFrame {
                             width: w,
                             height: h,
-                            bgra: buf.clone(),
+                            bgra: taken,
                         };
                         if tx.send(frame).is_err() {
                             break; // receiver dropped (stream closed)
@@ -439,8 +440,8 @@ impl FrameKey {
 #[derive(Debug)]
 pub struct FrameCache {
     capacity: usize,
-    frames: HashMap<FrameKey, DecodedFrame>,
-    recency: VecDeque<FrameKey>,
+    frames: HashMap<FrameKey, (DecodedFrame, u64)>,
+    seq: u64,
 }
 
 impl FrameCache {
@@ -448,7 +449,7 @@ impl FrameCache {
         FrameCache {
             capacity,
             frames: HashMap::new(),
-            recency: VecDeque::new(),
+            seq: 0,
         }
     }
 
@@ -465,11 +466,14 @@ impl FrameCache {
     }
 
     pub fn get(&mut self, key: &FrameKey) -> Option<&DecodedFrame> {
-        if self.frames.contains_key(key) {
-            self.touch(key);
-            self.frames.get(key)
-        } else {
-            None
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        match self.frames.get_mut(key) {
+            Some(entry) => {
+                entry.1 = seq;
+                Some(&entry.0)
+            }
+            None => None,
         }
     }
 
@@ -477,17 +481,20 @@ impl FrameCache {
         if self.capacity == 0 {
             return;
         }
-        let is_new = !self.frames.contains_key(&key);
-        self.frames.insert(key.clone(), frame);
-        self.touch(&key);
-        if is_new {
-            while self.frames.len() > self.capacity {
-                match self.recency.pop_front() {
-                    Some(oldest) => {
-                        self.frames.remove(&oldest);
-                    }
-                    None => break,
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        self.frames.insert(key, (frame, seq));
+        while self.frames.len() > self.capacity {
+            let oldest = self
+                .frames
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(oldest) => {
+                    self.frames.remove(&oldest);
                 }
+                None => break,
             }
         }
     }
@@ -495,19 +502,10 @@ impl FrameCache {
     /// Drop every cached frame for one file (e.g. after it is replaced).
     pub fn invalidate_path(&mut self, path: &Path) {
         self.frames.retain(|k, _| k.path != path);
-        self.recency.retain(|k| k.path != path);
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
-        self.recency.clear();
-    }
-
-    fn touch(&mut self, key: &FrameKey) {
-        if let Some(pos) = self.recency.iter().position(|k| k == key) {
-            self.recency.remove(pos);
-        }
-        self.recency.push_back(key.clone());
     }
 }
 
@@ -1039,8 +1037,8 @@ pub fn open_playback_stream(
 pub struct BoundedFrameCache {
     budget_bytes: usize,
     used_bytes: usize,
-    frames: HashMap<FrameKey, DecodedFrame>,
-    recency: VecDeque<FrameKey>,
+    frames: HashMap<FrameKey, (DecodedFrame, u64)>,
+    seq: u64,
 }
 
 impl BoundedFrameCache {
@@ -1049,7 +1047,7 @@ impl BoundedFrameCache {
             budget_bytes,
             used_bytes: 0,
             frames: HashMap::new(),
-            recency: VecDeque::new(),
+            seq: 0,
         }
     }
 
@@ -1066,11 +1064,14 @@ impl BoundedFrameCache {
     }
 
     pub fn get(&mut self, key: &FrameKey) -> Option<&DecodedFrame> {
-        if self.frames.contains_key(key) {
-            self.touch(key);
-            self.frames.get(key)
-        } else {
-            None
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        match self.frames.get_mut(key) {
+            Some(entry) => {
+                entry.1 = seq;
+                Some(&entry.0)
+            }
+            None => None,
         }
     }
 
@@ -1079,21 +1080,26 @@ impl BoundedFrameCache {
         if self.budget_bytes == 0 || bytes > self.budget_bytes {
             // Never stored — and drop any stale entry under this key so
             // a replaced oversized frame cannot resurrect old pixels.
-            if let Some(old) = self.frames.remove(&key) {
+            if let Some((old, _)) = self.frames.remove(&key) {
                 self.used_bytes -= old.byte_len();
-                self.recency.retain(|k| k != &key);
             }
             return;
         }
-        if let Some(old) = self.frames.insert(key.clone(), frame) {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some((old, _)) = self.frames.insert(key, (frame, seq)) {
             self.used_bytes -= old.byte_len();
         }
         self.used_bytes += bytes;
-        self.touch(&key);
         while self.used_bytes > self.budget_bytes {
-            match self.recency.pop_front() {
+            let oldest = self
+                .frames
+                .iter()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(k, _)| k.clone());
+            match oldest {
                 Some(oldest) => {
-                    if let Some(evicted) = self.frames.remove(&oldest) {
+                    if let Some((evicted, _)) = self.frames.remove(&oldest) {
                         self.used_bytes -= evicted.byte_len();
                     }
                 }
@@ -1105,15 +1111,11 @@ impl BoundedFrameCache {
     /// Drop every cached frame for one file (e.g. after it is replaced).
     pub fn invalidate_path(&mut self, path: &Path) {
         self.frames.retain(|k, _| k.path != path);
-        self.recency.retain(|k| k.path != path);
-        self.used_bytes = self.frames.values().map(DecodedFrame::byte_len).sum();
-    }
-
-    fn touch(&mut self, key: &FrameKey) {
-        if let Some(pos) = self.recency.iter().position(|k| k == key) {
-            self.recency.remove(pos);
-        }
-        self.recency.push_back(key.clone());
+        self.used_bytes = self
+            .frames
+            .values()
+            .map(|(frame, _)| frame.byte_len())
+            .sum();
     }
 }
 

@@ -62,6 +62,11 @@ pub struct AppSettings {
     /// Settings → Engine ("Active GPU").
     #[serde(default = "default_gpu_accel")]
     pub gpu_accel: String,
+    /// Export video encoder: "auto" (probed hardware, else libx264),
+    /// "libx264", "nvenc", "qsv", or "amf". Hardware requests that the
+    /// local ffmpeg build lacks fall back to libx264 with a visible note.
+    #[serde(default = "default_hw")]
+    pub export_encoder: String,
     /// Live video scopes panel (histogram / waveform / vectorscope)
     /// under the preview monitor.
     #[serde(default)]
@@ -194,6 +199,7 @@ impl Default for AppSettings {
             decode_engine: default_decode_engine(),
             proxy_disk_cap_mb: default_proxy_cap_mb(),
             gpu_accel: default_gpu_accel(),
+            export_encoder: default_hw(),
             scopes_enabled: false,
             ffmpeg_path: String::new(),
             text_font_path: String::new(),

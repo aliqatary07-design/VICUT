@@ -96,7 +96,7 @@ fn decode_audio_pcm_inner(
         ));
     }
     let rate = sample_rate.to_string();
-    let mut args = os_args(&["-nostdin", "-v", "error", "-threads", "2"]);
+    let mut args = os_args(&["-nostdin", "-v", "error"]);
     if let Some(start) = start_ticks {
         let seconds = format!("{:.6}", crate::ticks_to_seconds(start));
         args.extend(os_args(&["-ss", &seconds]));

@@ -49,7 +49,7 @@ pub fn waveform_peaks(
         return Ok(Vec::new());
     }
     let rate = WAVEFORM_SAMPLE_RATE.to_string();
-    let mut args = os_args(&["-nostdin", "-v", "error", "-threads", "2", "-i"]);
+    let mut args = os_args(&["-nostdin", "-v", "error", "-i"]);
     push_path(&mut args, path);
     if let Some(ticks) = duration_ticks {
         let seconds = format!("{:.6}", ticks_to_seconds(ticks.max(0)));

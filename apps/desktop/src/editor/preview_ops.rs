@@ -509,7 +509,12 @@ impl EditorState {
         };
         let cache = Arc::clone(&self.preview_cache);
         self.preview_decode_pending = true;
-        let max_w = self.settings.preview_max_width(self.project.width);
+        // Decode width derived from the longest-edge cap so portrait
+        // projects do not decode ~1.8x the pixels the canvas displays.
+        let longest = self.project.width.max(self.project.height).max(1);
+        let edge_cap = self.settings.preview_max_width(longest);
+        let max_w = ((u64::from(edge_cap) * u64::from(self.project.width)) / u64::from(longest))
+            .clamp(2, u64::from(u32::MAX)) as u32;
         let fps_num = self.project.fps.numerator;
         let fps_den = self.project.fps.denominator;
         let stream_hw_accel = self.settings.hw_accel != "off";
@@ -652,11 +657,18 @@ impl EditorState {
                 String,
             > = (|| -> Result<_, vicut_engine_api::EngineError> {
                 let mut bg_bytes = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
-                for px in bg_bytes.chunks_exact_mut(4) {
-                    px[0] = bg_b;
-                    px[1] = bg_g;
-                    px[2] = bg_r;
-                    px[3] = 255;
+                if bg_r == 0 && bg_g == 0 && bg_b == 0 {
+                    // Black matte: buffer is already zeroed; set alpha only.
+                    for px in bg_bytes.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                } else {
+                    for px in bg_bytes.chunks_exact_mut(4) {
+                        px[0] = bg_b;
+                        px[1] = bg_g;
+                        px[2] = bg_r;
+                        px[3] = 255;
+                    }
                 }
                 let bg_frame = vicut_engine_api::VideoFrame::new(
                     canvas_w,
@@ -669,12 +681,12 @@ impl EditorState {
                     vicut_core::BlendMode::Normal,
                     1.0,
                 )?];
-                for (frame, layer) in decoded_frames.iter().zip(&served) {
+                for (frame, layer) in decoded_frames.into_iter().zip(served.iter()) {
                     let video = vicut_engine_api::VideoFrame::new(
                         frame.width,
                         frame.height,
                         vicut_core::MediaTime(layer.source_ticks),
-                        frame.bgra.clone(),
+                        frame.bgra,
                     )?;
                     let mut engine_layer =
                         vicut_engine_api::CompositeLayer::new(video, layer.blend, layer.opacity)?;

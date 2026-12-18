@@ -1030,6 +1030,19 @@ impl Render for Shell {
                     ))
                     .child(step_row(
                         editor.settings.locale(),
+                        editor.t(vicut_text::StrKey::ExportEncoder),
+                        settings.export_encoder.clone(),
+                        ("settings-step", 13),
+                        self.editor.clone(),
+                        |e| {
+                            e.settings.export_encoder = cycle_string(
+                                &e.settings.export_encoder,
+                                &["auto", "libx264", "nvenc", "qsv", "amf"],
+                            );
+                        },
+                    ))
+                    .child(step_row(
+                        editor.settings.locale(),
                         editor.t(vicut_text::StrKey::Scopes),
                         if settings.scopes_enabled {
                             editor.t(vicut_text::StrKey::On).to_string()

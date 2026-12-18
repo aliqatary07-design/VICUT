@@ -160,6 +160,12 @@ fn map_video_codec(codec: &str) -> Result<String> {
         "hevc" | "h265" | "x265" | "libx265" => Ok("libx265".to_string()),
         "vp9" | "libvpx-vp9" => Ok("libvpx-vp9".to_string()),
         "av1" | "libaom-av1" => Ok("libaom-av1".to_string()),
+        "nvenc" => Ok("h264_nvenc".to_string()),
+        "qsv" => Ok("h264_qsv".to_string()),
+        "amf" => Ok("h264_amf".to_string()),
+        hw @ ("h264_nvenc" | "hevc_nvenc" | "h264_qsv" | "hevc_qsv" | "h264_amf" | "hevc_amf") => {
+            Ok(hw.to_string())
+        }
         other if other.starts_with("lib") => Ok(other.to_string()),
         other => anyhow::bail!("unknown video codec: {other} (expected h264, hevc, vp9, av1)"),
     }

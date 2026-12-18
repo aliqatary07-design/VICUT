@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::ColorGrade;
 use crate::TICKS_PER_SECOND;
 use crate::error::{MediaError, bounded_stderr};
+use crate::probe::{MediaInfo, probe_media};
 use crate::process::MediaBinaries;
 use crate::ticks_to_seconds;
 
@@ -611,8 +612,26 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
     // (each lavfi input consumes several argv slots).
     let mut input_index: usize = 0;
 
+    // Single opaque full-timeline segment with no overlays: the segment
+    // chain can feed [vout] directly, skipping the full-res lavfi canvas
+    // plus a scale/pad/overlay round-trip per frame.
+    let single_fast = spec.video_segments.len() == 1
+        && spec.text_overlays.is_empty()
+        && spec.video_segments[0].opacity == 1.0
+        && spec.video_segments[0].transition_in.is_none()
+        && spec.video_segments[0].transition_out.is_none()
+        && spec.video_segments[0].timeline_start_ticks == 0
+        && spec.video_segments[0].duration_ticks == spec.total_duration_ticks;
+
     let mut video_inputs: Vec<usize> = Vec::with_capacity(spec.video_segments.len());
     for seg in &spec.video_segments {
+        // Input seeking: ffmpeg lands on the keyframe at/before
+        // source_in and discards to the exact timestamp itself,
+        // instead of decoding the whole file prefix for `trim`.
+        if seg.source_in_ticks > 0 {
+            args.push("-ss".to_string());
+            args.push(fmt_secs(seg.source_in_ticks));
+        }
         args.push("-i".to_string());
         args.push(path_arg(&seg.path));
         video_inputs.push(input_index);
@@ -620,20 +639,26 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
     }
     let mut audio_inputs: Vec<usize> = Vec::with_capacity(spec.audio_segments.len());
     for seg in &spec.audio_segments {
+        if seg.source_in_ticks > 0 {
+            args.push("-ss".to_string());
+            args.push(fmt_secs(seg.source_in_ticks));
+        }
         args.push("-i".to_string());
         args.push(path_arg(&seg.path));
         audio_inputs.push(input_index);
         input_index += 1;
     }
     let canvas_index = input_index;
-    input_index += 1;
-    args.push("-f".to_string());
-    args.push("lavfi".to_string());
-    args.push("-i".to_string());
-    args.push(format!(
-        "color=c={background}:s={}x{}:r={rate}:d={total_secs}",
-        st.width, st.height
-    ));
+    if !single_fast {
+        input_index += 1;
+        args.push("-f".to_string());
+        args.push("lavfi".to_string());
+        args.push("-i".to_string());
+        args.push(format!(
+            "color=c={background}:s={}x{}:r={rate}:d={total_secs}",
+            st.width, st.height
+        ));
+    }
     let silence_index = if spec.audio_segments.is_empty() {
         let idx = input_index;
         input_index += 1;
@@ -651,20 +676,19 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
     let _ = input_index;
 
     let mut graph: Vec<String> = Vec::new();
-    graph.push(format!("[{canvas_index}:v]setpts=PTS-STARTPTS[canvas]"));
+    if !single_fast {
+        graph.push(format!("[{canvas_index}:v]setpts=PTS-STARTPTS[canvas]"));
+    }
 
     // ---- video segments (processed in input order, composited in z order)
     for (i, seg) in spec.video_segments.iter().enumerate() {
         let idx = video_inputs[i];
-        let src_end_secs = fmt_secs_f64(
-            (seg.source_in_ticks as f64 + seg.duration_ticks as f64 * seg.speed)
-                / TICKS_PER_SECOND as f64,
-        );
+        let src_end_secs =
+            fmt_secs_f64(seg.duration_ticks as f64 * seg.speed / TICKS_PER_SECOND as f64);
         let mut chain = format!(
-            "[{idx}:v]trim=start={}:end={src_end_secs},setpts=(PTS-STARTPTS)/{}+{}/TB,\
-             scale={}:{}:force_original_aspect_ratio=decrease,\
+            "[{idx}:v]trim=start=0:end={src_end_secs},setpts=(PTS-STARTPTS)/{}+{}/TB,\
+             scale={}:{}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
              pad={}:{}:(ow-iw)/2:(oh-ih)/2,fps={rate},format=rgba",
-            fmt_secs(seg.source_in_ticks),
             fmt_num(seg.speed),
             fmt_secs(seg.timeline_start_ticks),
             st.width,
@@ -753,7 +777,12 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
                 fmt_num(seg.opacity as f64)
             ));
         }
-        chain.push_str(&format!("[vseg{i}]"));
+        if single_fast {
+            chain = chain.replace(",format=rgba", ",format=yuv420p");
+            chain.push_str("[vout]");
+        } else {
+            chain.push_str(&format!("[vseg{i}]"));
+        }
         graph.push(chain);
     }
 
@@ -822,7 +851,9 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
         }
     }
     tail.push_str("[vout]");
-    if order.is_empty() {
+    if single_fast {
+        // The segment chain already terminated at [vout] above.
+    } else if order.is_empty() {
         graph.push(format!("[canvas]{tail}"));
     } else {
         let mut prev = "canvas".to_string();
@@ -845,18 +876,17 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
     // ---- audio segments
     for (i, seg) in spec.audio_segments.iter().enumerate() {
         let idx = audio_inputs[i];
-        let src_end_secs = fmt_secs_f64(
-            (seg.source_in_ticks as f64 + seg.duration_ticks as f64 * seg.speed)
-                / TICKS_PER_SECOND as f64,
-        );
-        let mut chain = format!(
-            "[{idx}:a]atrim=start={}:end={src_end_secs},asetpts=PTS-STARTPTS",
-            fmt_secs(seg.source_in_ticks)
-        );
-        for factor in atempo_factors(seg.speed) {
-            chain.push_str(&format!(",atempo={}", fmt_num(factor)));
+        let src_end_secs =
+            fmt_secs_f64(seg.duration_ticks as f64 * seg.speed / TICKS_PER_SECOND as f64);
+        let mut chain = format!("[{idx}:a]atrim=start=0:end={src_end_secs},asetpts=PTS-STARTPTS");
+        if seg.speed != 1.0 {
+            for factor in atempo_factors(seg.speed) {
+                chain.push_str(&format!(",atempo={}", fmt_num(factor)));
+            }
         }
-        chain.push_str(&format!(",volume={}", fmt_num(seg.volume as f64)));
+        if seg.volume != 1.0 {
+            chain.push_str(&format!(",volume={}", fmt_num(seg.volume as f64)));
+        }
         let fade_in = seg.fade_in_ticks.min(seg.duration_ticks);
         if fade_in > 0 {
             chain.push_str(&format!(",afade=t=in:st=0:d={}", fmt_secs(fade_in)));
@@ -871,7 +901,9 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
             ));
         }
         let delay_ms = (seg.timeline_start_ticks * 1_000 + TICKS_PER_SECOND / 2) / TICKS_PER_SECOND;
-        chain.push_str(&format!(",adelay={delay_ms}:all=1"));
+        if delay_ms > 0 {
+            chain.push_str(&format!(",adelay={delay_ms}:all=1"));
+        }
         chain.push_str(&format!("[aud{i}]"));
         graph.push(chain);
     }
@@ -905,7 +937,56 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
     args.push("[aout]".to_string());
     args.push("-c:v".to_string());
     args.push(st.video_codec.clone());
-    if st.video_codec.contains("264") || st.video_codec.contains("265") {
+    // Hardware encoders take different quality/speed vocabularies than
+    // libx264: map the shared preset/crf settings onto each family's
+    // closest equivalent (speed name and CRF are user-facing settings;
+    // the translation stays here, next to argv construction).
+    let codec_lower = st.video_codec.to_ascii_lowercase();
+    if codec_lower == "h264_nvenc" || codec_lower == "hevc_nvenc" {
+        let nvenc_preset = match st.preset.as_str() {
+            "ultrafast" => "p1",
+            "superfast" | "veryfast" => "p2",
+            "faster" | "fast" => "p3",
+            "slow" => "p6",
+            "slower" | "veryslow" => "p7",
+            other if other.starts_with('p') => other,
+            _ => "p4",
+        };
+        args.push("-preset".to_string());
+        args.push(nvenc_preset.to_string());
+        args.push("-rc".to_string());
+        args.push("vbr".to_string());
+        args.push("-cq".to_string());
+        args.push(st.crf.to_string());
+        args.push("-b:v".to_string());
+        args.push("0".to_string());
+    } else if codec_lower == "h264_qsv" || codec_lower == "hevc_qsv" {
+        let qsv_preset = match st.preset.as_str() {
+            "ultrafast" | "superfast" | "veryfast" => "veryfast",
+            "faster" | "fast" => "fast",
+            "slow" | "slower" | "veryslow" => "slow",
+            "medium" => "medium",
+            other => other,
+        };
+        args.push("-preset".to_string());
+        args.push(qsv_preset.to_string());
+        args.push("-global_quality".to_string());
+        args.push(st.crf.to_string());
+    } else if codec_lower == "h264_amf" || codec_lower == "hevc_amf" {
+        let amf_quality = match st.preset.as_str() {
+            "ultrafast" | "superfast" | "veryfast" | "faster" => "speed",
+            "slow" | "slower" | "veryslow" => "quality",
+            _ => "balanced",
+        };
+        args.push("-quality".to_string());
+        args.push(amf_quality.to_string());
+        args.push("-rc".to_string());
+        args.push("cqp".to_string());
+        args.push("-qp_i".to_string());
+        args.push(st.crf.to_string());
+        args.push("-qp_p".to_string());
+        args.push(st.crf.to_string());
+    } else if st.video_codec.contains("264") || st.video_codec.contains("265") {
         args.push("-preset".to_string());
         args.push(st.preset.clone());
         args.push("-crf".to_string());
@@ -991,6 +1072,251 @@ enum ExportTick {
     End,
 }
 
+/// H.264 hardware encoders probed in `ffmpeg -encoders` output, in
+/// preference order for the `"auto"` export-encoder setting.
+pub const HW_VIDEO_ENCODERS: [&str; 3] = ["h264_nvenc", "h264_qsv", "h264_amf"];
+
+fn wants_hw_resolution(codec: &str) -> bool {
+    matches!(
+        codec.trim().to_ascii_lowercase().as_str(),
+        "auto"
+            | "nvenc"
+            | "qsv"
+            | "amf"
+            | "h264_nvenc"
+            | "hevc_nvenc"
+            | "h264_qsv"
+            | "hevc_qsv"
+            | "h264_amf"
+            | "hevc_amf"
+    )
+}
+
+/// Hardware encoders actually present in this ffmpeg build. An empty
+/// result (probe failure included) resolves to libx264 with a note at
+/// the call site — never a silent substitution.
+#[must_use]
+pub fn available_hw_video_encoders(bins: &MediaBinaries) -> Vec<String> {
+    match bins.ffmpeg_stdout(&crate::process::os_args(&["-hide_banner", "-encoders"])) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out);
+            [
+                "h264_nvenc",
+                "hevc_nvenc",
+                "h264_qsv",
+                "hevc_qsv",
+                "h264_amf",
+                "hevc_amf",
+            ]
+            .iter()
+            .filter(|name| text.split_whitespace().any(|token| token == **name))
+            .map(|name| (*name).to_string())
+            .collect()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Resolve a requested export encoder (`"auto"`, `"nvenc"`, explicit
+/// ffmpeg names, or a software codec passed through unchanged) against
+/// the probed hardware encoders. Returns the concrete ffmpeg encoder
+/// name plus an optional human-readable note (auto choice or fallback
+/// reason) for the caller to surface — the fallback is never silent.
+#[must_use]
+pub fn resolve_export_video_codec(
+    requested: &str,
+    available_hw: &[String],
+) -> (String, Option<String>) {
+    let has = |name: &str| available_hw.iter().any(|a| a == name);
+    let fallback = |candidate: &str| {
+        (
+            "libx264".to_string(),
+            Some(format!(
+                "{candidate} unavailable in this ffmpeg build; fell back to libx264"
+            )),
+        )
+    };
+    match requested.trim().to_ascii_lowercase().as_str() {
+        "auto" => match HW_VIDEO_ENCODERS.iter().find(|name| has(name)) {
+            Some(hw) => ((*hw).to_string(), Some(format!("auto encoder: {hw}"))),
+            None => (
+                "libx264".to_string(),
+                Some("auto encoder: no hardware encoder in this ffmpeg build; libx264".to_string()),
+            ),
+        },
+        "nvenc" | "qsv" | "amf" => {
+            let candidate = match requested.trim().to_ascii_lowercase().as_str() {
+                "nvenc" => "h264_nvenc",
+                "qsv" => "h264_qsv",
+                _ => "h264_amf",
+            };
+            if has(candidate) {
+                (candidate.to_string(), None)
+            } else {
+                fallback(candidate)
+            }
+        }
+        hw @ ("h264_nvenc" | "hevc_nvenc" | "h264_qsv" | "hevc_qsv" | "h264_amf" | "hevc_amf") => {
+            if has(hw) {
+                (hw.to_string(), None)
+            } else {
+                fallback(hw)
+            }
+        }
+        _ => (requested.to_string(), None),
+    }
+}
+
+/// Spec-only gate for the stream-copy fast path: a single untouched
+/// full-timeline segment that needs no compositing work. Returns false
+/// without spawning any probe — the caller only probes the source when
+/// this passes, so ordinary exports pay nothing.
+fn stream_copy_shape(spec: &ExportSpec) -> bool {
+    if spec.video_segments.len() != 1 || !spec.text_overlays.is_empty() {
+        return false;
+    }
+    // Copy only targets the software-encode path; an effective hardware
+    // encoder is already fast, and re-encoding was explicitly requested.
+    if !spec.settings.video_codec.eq_ignore_ascii_case("libx264") {
+        return false;
+    }
+    let seg = &spec.video_segments[0];
+    // source_in > 0 is excluded: input-seek + copy can only land on a
+    // keyframe, so the cut would be inaccurate.
+    seg.source_in_ticks == 0
+        && seg.timeline_start_ticks == 0
+        && seg.duration_ticks == spec.total_duration_ticks
+        && seg.speed == 1.0
+        && seg.opacity == 1.0
+        && seg.fade_in_ticks == 0
+        && seg.fade_out_ticks == 0
+        && seg.transition_in.is_none()
+        && seg.transition_out.is_none()
+        && seg.grade.as_ref().is_none_or(|g| g.is_identity())
+}
+
+/// Build stream-copy argv when `info` proves the source already matches
+/// the requested output exactly (h264, same dimensions/frame rate, no
+/// rotation, covers the full duration). Audio is copied only when it is
+/// already AAC at the requested sample rate; otherwise just the audio is
+/// re-encoded. With no audio segment, generated silence fills the track.
+/// Returns `None` for any mismatch so the caller falls through to the
+/// normal re-encode path.
+fn build_stream_copy_args(
+    spec: &ExportSpec,
+    info: &MediaInfo,
+    target_path: &Path,
+) -> Option<Vec<String>> {
+    if !stream_copy_shape(spec) {
+        return None;
+    }
+    let st = &spec.settings;
+    let seg = &spec.video_segments[0];
+    let codec_ok = info
+        .video_codec
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("h264"));
+    // 50 ms tolerance for the probed duration (container rounding).
+    let duration_ok = info.duration_ticks > 0
+        && info.duration_ticks >= spec.total_duration_ticks - TICKS_PER_SECOND / 20;
+    let fps_ok = info.fps_num > 0
+        && info.fps_den > 0
+        && u64::from(info.fps_num) * u64::from(st.fps_den)
+            == u64::from(st.fps_num) * u64::from(info.fps_den);
+    if !info.has_video
+        || !codec_ok
+        || info.width != st.width
+        || info.height != st.height
+        || !fps_ok
+        || info.rotation != 0
+        || !duration_ok
+    {
+        return None;
+    }
+
+    enum AudioMode {
+        Copy,
+        Encode,
+        Silence,
+    }
+    let audio_mode = match spec.audio_segments.len() {
+        0 => AudioMode::Silence,
+        1 => {
+            let a = &spec.audio_segments[0];
+            let matches = a.path == seg.path
+                && a.source_in_ticks == 0
+                && a.timeline_start_ticks == 0
+                && a.duration_ticks == spec.total_duration_ticks
+                && a.speed == 1.0
+                && a.volume == 1.0
+                && a.fade_in_ticks == 0
+                && a.fade_out_ticks == 0;
+            if !matches || !info.has_audio {
+                return None;
+            }
+            let aac_ok = info
+                .audio_codec
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("aac"))
+                && info.sample_rate == st.sample_rate;
+            if aac_ok {
+                AudioMode::Copy
+            } else {
+                AudioMode::Encode
+            }
+        }
+        _ => return None,
+    };
+
+    let total_secs = fmt_secs(spec.total_duration_ticks);
+    let mut args: Vec<String> = Vec::new();
+    args.push("-i".to_string());
+    args.push(path_arg(&seg.path));
+    if matches!(audio_mode, AudioMode::Silence) {
+        args.push("-f".to_string());
+        args.push("lavfi".to_string());
+        args.push("-i".to_string());
+        args.push(format!(
+            "anullsrc=channel_layout=stereo:sample_rate={}:d={total_secs}",
+            st.sample_rate
+        ));
+    }
+    args.push("-map".to_string());
+    args.push("0:v:0".to_string());
+    args.push("-map".to_string());
+    match audio_mode {
+        AudioMode::Silence => args.push("1:a".to_string()),
+        _ => args.push("0:a:0".to_string()),
+    }
+    args.push("-c:v".to_string());
+    args.push("copy".to_string());
+    match audio_mode {
+        AudioMode::Copy => {
+            args.push("-c:a".to_string());
+            args.push("copy".to_string());
+        }
+        AudioMode::Encode | AudioMode::Silence => {
+            args.push("-c:a".to_string());
+            args.push(st.audio_codec.clone());
+            if st.audio_bitrate_kbps > 0 {
+                args.push("-b:a".to_string());
+                args.push(format!("{}k", st.audio_bitrate_kbps));
+            }
+            args.push("-ar".to_string());
+            args.push(st.sample_rate.to_string());
+        }
+    }
+    args.push("-t".to_string());
+    args.push(total_secs);
+    args.push("-movflags".to_string());
+    args.push("+faststart".to_string());
+    args.push("-progress".to_string());
+    args.push("pipe:2".to_string());
+    args.push("-nostats".to_string());
+    args.push(path_arg(target_path));
+    Some(args)
+}
+
 /// Render `spec` to `spec.output_path` via a child ffmpeg process.
 ///
 /// Writes `<output stem>.tmp.mp4` beside the destination and atomically
@@ -1003,8 +1329,53 @@ pub fn run_export(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(ExportProgress),
 ) -> Result<(), MediaError> {
-    let temp = temp_path_for(&spec.output_path);
-    let built = build_export_args(spec, &temp)?;
+    // Resolve "auto"/hardware encoder requests against this ffmpeg build
+    // before spawning it; software requests skip the probe entirely. The
+    // choice (or libx264 fallback) is logged, never silent.
+    let resolved_spec;
+    let effective_spec = if wants_hw_resolution(&spec.settings.video_codec) {
+        let available = available_hw_video_encoders(bins);
+        let (resolved, note) = resolve_export_video_codec(&spec.settings.video_codec, &available);
+        if let Some(note) = &note {
+            eprintln!("export encoder: {note}");
+        }
+        if resolved != spec.settings.video_codec {
+            resolved_spec = {
+                let mut cloned = spec.clone();
+                cloned.settings.video_codec = resolved;
+                cloned
+            };
+            &resolved_spec
+        } else {
+            spec
+        }
+    } else {
+        spec
+    };
+    let temp = temp_path_for(&effective_spec.output_path);
+    // Stream-copy fast path: when the single source segment already is
+    // the exact output (codec/size/frame rate), copy packets instead of
+    // decode+encode. Probe failures are logged and fall through to the
+    // normal re-encode path — never a silent wrong result.
+    let built = if stream_copy_shape(effective_spec) {
+        let _background = validate_spec(effective_spec)?;
+        let seg_path = effective_spec.video_segments[0].path.clone();
+        match probe_media(bins, &seg_path) {
+            Ok(info) => match build_stream_copy_args(effective_spec, &info, &temp) {
+                Some(copied) => {
+                    eprintln!("stream-copy: source h264 copied (re-encode skipped)");
+                    copied
+                }
+                None => build_export_args(effective_spec, &temp)?,
+            },
+            Err(e) => {
+                eprintln!("stream-copy probe failed ({e}); using re-encode path");
+                build_export_args(effective_spec, &temp)?
+            }
+        }
+    } else {
+        build_export_args(effective_spec, &temp)?
+    };
     if let Some(parent) = temp.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -1294,8 +1665,15 @@ mod tests {
         let mut s = spec();
         s.video_segments[0].speed = 2.0;
         s.video_segments[0].source_in_ticks = sec(1);
-        let g = graph_of(&build_export_args(&s, Path::new("out.mp4")).unwrap()).to_string();
-        assert!(g.contains("[0:v]trim=start=1:end=5"), "{g}");
+        let args = build_export_args(&s, Path::new("out.mp4")).unwrap();
+        let g = graph_of(&args).to_string();
+        // Input seeking (-ss before -i) replaces decode-and-discard trim.
+        assert!(g.contains("[0:v]trim=start=0:end=4"), "{g}");
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "-ss" && w[1] == "1" && w[2] == "-i"),
+            "input seek missing: {args:?}"
+        );
         assert!(g.contains("setpts=(PTS-STARTPTS)/2+0/TB"), "{g}");
 
         let mut s = spec();
@@ -1306,6 +1684,19 @@ mod tests {
         assert!(g.contains("fade=t=in:st=0:d=0.5"), "{g}");
         assert!(g.contains("fade=t=out:st=1.5:d=0.5"), "{g}");
         assert!(g.contains("colorchannelmixer=aa=0.5"), "{g}");
+
+        // Single full-timeline opaque segment: no canvas, no overlay.
+        let mut s = spec();
+        s.video_segments.truncate(1);
+        s.video_segments[0].duration_ticks = s.total_duration_ticks;
+        let args = build_export_args(&s, Path::new("out.mp4")).unwrap();
+        let g = graph_of(&args).to_string();
+        assert!(!g.contains("overlay"), "{g}");
+        assert!(g.contains("format=yuv420p[vout]"), "{g}");
+        assert!(
+            !args.iter().any(|a| a.starts_with("color=c=")),
+            "canvas input should be skipped: {args:?}"
+        );
     }
 
     #[test]
@@ -1582,6 +1973,52 @@ mod tests {
             assert!(!preset.label().is_empty());
         }
         assert_eq!(ExportPreset::default(), ExportPreset::MatchProject);
+
+        // Hardware encoder argv vocabularies (preset/crf translated).
+        for (codec, needles) in [
+            ("h264_nvenc", vec!["-preset p2", "-rc vbr", "-cq 20"]),
+            ("h264_qsv", vec!["-preset veryfast", "-global_quality 20"]),
+            ("h264_amf", vec!["-quality speed", "-rc cqp", "-qp_i 20"]),
+        ] {
+            let mut sp = spec();
+            sp.settings.video_codec = codec.to_string();
+            sp.settings.preset = "veryfast".to_string();
+            let joined = build_export_args(&sp, Path::new("out.mp4"))
+                .unwrap()
+                .join(" ");
+            for needle in needles {
+                assert!(
+                    joined.contains(needle),
+                    "{codec} missing {needle} in {joined}"
+                );
+            }
+        }
+
+        // Encoder resolution: auto picks nvenc>qsv>amf, unavailable
+        // hardware falls back to libx264 with a note, software passes through.
+        let avail = |names: &[&str]| names.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            resolve_export_video_codec("auto", &avail(&["h264_amf", "h264_nvenc"])).0,
+            "h264_nvenc"
+        );
+        assert_eq!(
+            resolve_export_video_codec("auto", &avail(&["h264_amf"])).0,
+            "h264_amf"
+        );
+        let (codec, note) = resolve_export_video_codec("auto", &avail(&[]));
+        assert_eq!(codec, "libx264");
+        assert!(note.expect("fallback note").contains("libx264"));
+        let (codec, note) = resolve_export_video_codec("h264_qsv", &avail(&["h264_nvenc"]));
+        assert_eq!(codec, "libx264");
+        assert!(note.expect("fallback note").contains("h264_qsv"));
+        assert_eq!(
+            resolve_export_video_codec("nvenc", &avail(&["h264_nvenc"])),
+            ("h264_nvenc".to_string(), None)
+        );
+        assert_eq!(
+            resolve_export_video_codec("libx264", &avail(&[])),
+            ("libx264".to_string(), None)
+        );
     }
 
     #[test]
@@ -1740,5 +2177,140 @@ mod tests {
         assert!(joined.contains("rh=0.14:gh=0.14:bh=0.14"), "{joined}");
         assert!(joined.contains("curves=master="), "{joined}");
         assert!(joined.contains("vibrance=intensity=0.6"), "{joined}");
+    }
+
+    fn single_spec() -> ExportSpec {
+        ExportSpec {
+            total_duration_ticks: sec(4),
+            background_hex: "#000000".to_string(),
+            settings: settings(),
+            video_segments: vec![video("a.mp4", 0, 4)],
+            audio_segments: vec![audio("a.mp4", 0, 4)],
+            text_overlays: Vec::new(),
+            output_path: PathBuf::from("out.mp4"),
+        }
+    }
+
+    fn matching_info() -> MediaInfo {
+        MediaInfo {
+            duration_ticks: sec(4),
+            width: 64,
+            height: 48,
+            fps_num: 10,
+            fps_den: 1,
+            rotation: 0,
+            video_codec: Some("h264".to_string()),
+            audio_codec: Some("aac".to_string()),
+            has_video: true,
+            has_audio: true,
+            channels: 2,
+            sample_rate: 48_000,
+        }
+    }
+
+    #[test]
+    fn stream_copy_copies_matching_h264_and_aac() {
+        let args = build_stream_copy_args(&single_spec(), &matching_info(), Path::new("out.mp4"))
+            .expect("matching source must be copy-eligible");
+        let joined = args.join(" ");
+        for needle in ["-map 0:v:0", "-map 0:a:0", "-c:v copy", "-c:a copy"] {
+            assert!(joined.contains(needle), "missing {needle} in {joined}");
+        }
+        assert!(!args.iter().any(|a| a == "-filter_complex"), "{joined}");
+        assert!(!args.iter().any(|a| a == "-pix_fmt"), "{joined}");
+        assert!(!args.iter().any(|a| a == "-ss"), "{joined}");
+    }
+
+    #[test]
+    fn stream_copy_reencodes_only_non_aac_audio() {
+        let mut info = matching_info();
+        info.audio_codec = Some("mp3".to_string());
+        let args = build_stream_copy_args(&single_spec(), &info, Path::new("out.mp4"))
+            .expect("video copy stays eligible when only audio re-encodes");
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:v copy"), "{joined}");
+        assert!(joined.contains("-c:a aac"), "{joined}");
+        assert!(joined.contains("-ar 48000"), "{joined}");
+        assert!(!joined.contains("-c:a copy"), "{joined}");
+    }
+
+    #[test]
+    fn stream_copy_uses_silence_without_audio_segment() {
+        let mut sp = single_spec();
+        sp.audio_segments.clear();
+        let mut info = matching_info();
+        info.has_audio = false;
+        info.audio_codec = None;
+        let args = build_stream_copy_args(&sp, &info, Path::new("out.mp4"))
+            .expect("silent source must be copy-eligible");
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("anullsrc=channel_layout=stereo"),
+            "{joined}"
+        );
+        assert!(joined.contains("-map 1:a"), "{joined}");
+        assert!(joined.contains("-c:v copy"), "{joined}");
+    }
+
+    #[test]
+    fn stream_copy_rejects_mismatched_sources_and_specs() {
+        let target = Path::new("out.mp4");
+        // hevc source
+        let mut info = matching_info();
+        info.video_codec = Some("hevc".to_string());
+        assert!(build_stream_copy_args(&single_spec(), &info, target).is_none());
+        // fps mismatch
+        let mut info = matching_info();
+        info.fps_num = 30;
+        assert!(build_stream_copy_args(&single_spec(), &info, target).is_none());
+        // rotation
+        let mut info = matching_info();
+        info.rotation = 90;
+        assert!(build_stream_copy_args(&single_spec(), &info, target).is_none());
+        // trimmed source (source_in > 0) can never be exact with copy
+        let mut sp = single_spec();
+        sp.video_segments[0].source_in_ticks = sec(1);
+        assert!(build_stream_copy_args(&sp, &matching_info(), target).is_none());
+        // non-identity grade needs re-encode
+        let mut sp = single_spec();
+        sp.video_segments[0].grade = Some(ColorGrade {
+            brightness: 1.2,
+            ..Default::default()
+        });
+        assert!(build_stream_copy_args(&sp, &matching_info(), target).is_none());
+        // hardware encoder request skips copy
+        let mut sp = single_spec();
+        sp.settings.video_codec = "h264_nvenc".to_string();
+        assert!(build_stream_copy_args(&sp, &matching_info(), target).is_none());
+    }
+
+    #[test]
+    fn end_to_end_stream_copy_export_probes_h264_aac() {
+        let bins = match MediaBinaries::discover() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let dir = std::env::temp_dir().join(format!("vicut_copy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        gen_clip(&bins.ffmpeg, "blue", 440, 2, "64x48", &src);
+        let out = dir.join("copy.mp4");
+        let sp = ExportSpec {
+            total_duration_ticks: sec(2),
+            background_hex: "#000000".to_string(),
+            settings: settings(),
+            video_segments: vec![video(src.to_str().unwrap(), 0, 2)],
+            audio_segments: vec![audio(src.to_str().unwrap(), 0, 2)],
+            text_overlays: Vec::new(),
+            output_path: out.clone(),
+        };
+        let cancel = AtomicBool::new(false);
+        run_export(&bins, &sp, &cancel, |_| {}).expect("stream-copy export should succeed");
+        let info = probe_media(&bins, &out).expect("probe stream-copy output");
+        assert_eq!(info.video_codec.as_deref(), Some("h264"), "{info:?}");
+        assert_eq!(info.audio_codec.as_deref(), Some("aac"), "{info:?}");
+        assert_eq!((info.width, info.height), (64, 48), "{info:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
