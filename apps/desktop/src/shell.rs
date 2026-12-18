@@ -1086,6 +1086,14 @@ impl Render for Shell {
                             "Preview Cache: {frame_mb} MB ({frame_count} frames) · Audio Cache: {audio_chunks} clips"
                         ))
                         .muted()
+                    })
+                    .child({
+                        let (frames_in, skipped, holds, restarts) =
+                            editor.playback_diagnostics();
+                        Label::new(format!(
+                            "Playback Stream: {frames_in} frames in · {skipped} skipped · {holds} holds · {restarts} restarts"
+                        ))
+                        .muted()
                     });
             }
             2 => {

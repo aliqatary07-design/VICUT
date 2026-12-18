@@ -286,6 +286,13 @@ pub struct EditorState {
     past: Vec<(Project, DocExtras)>,
     future: Vec<(Project, DocExtras)>,
     id_counter: u64,
+    /// Playback diagnostics counters (Settings, Engine tab): stream
+    /// frames received, frames skipped by the catch-up drop loop,
+    /// buffer-underrun holds, and video-stream reopenings.
+    diag_frames_presented: u64,
+    diag_frames_skipped: u64,
+    diag_buffer_underruns: u64,
+    diag_stream_restarts: u64,
 }
 
 impl EditorState {
@@ -432,6 +439,10 @@ impl EditorState {
             past: Vec::new(),
             future: Vec::new(),
             id_counter: 1,
+            diag_frames_presented: 0,
+            diag_frames_skipped: 0,
+            diag_buffer_underruns: 0,
+            diag_stream_restarts: 0,
         }
     }
 
@@ -743,6 +754,18 @@ impl EditorState {
             .unwrap_or((0, 0));
         let audio_chunks = self.audio_cache.lock().map(|c| c.len()).unwrap_or(0);
         (frame_mb, frame_count, audio_chunks)
+    }
+
+    /// Playback-stream counters for the Settings, Engine tab readout:
+    /// `(frames in, frames skipped, underrun holds, stream restarts)`.
+    #[must_use]
+    pub fn playback_diagnostics(&self) -> (u64, u64, u64, u64) {
+        (
+            self.diag_frames_presented,
+            self.diag_frames_skipped,
+            self.diag_buffer_underruns,
+            self.diag_stream_restarts,
+        )
     }
 
     // -- media bin ------------------------------------------------------------

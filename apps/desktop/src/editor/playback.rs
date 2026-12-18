@@ -654,6 +654,7 @@ impl EditorState {
         };
         let target = stream_frame_index(key.tick, tick, self.project.fps.ticks_per_frame());
         let mut restart = false;
+        let mut skipped_frames: u64 = 0;
         let mut stream_error: Option<String> = None;
         let popped = {
             let Ok(mut state) = state_arc.lock() else {
@@ -683,6 +684,7 @@ impl EditorState {
                     state.next_index += 1;
                     skipped += 1;
                 }
+                skipped_frames = u64::try_from(skipped).unwrap_or(u64::MAX);
                 let next = if state.next_index == target {
                     state.stream.try_next_frame()
                 } else {
@@ -699,7 +701,11 @@ impl EditorState {
                 next
             }
         };
+        if skipped_frames > 0 {
+            self.diag_frames_skipped = self.diag_frames_skipped.saturating_add(skipped_frames);
+        }
         if restart {
+            self.diag_stream_restarts = self.diag_stream_restarts.saturating_add(1);
             self.video_stream = None;
             self.video_stream_key = None;
             // Start the replacement immediately instead of waiting a tick.
@@ -715,6 +721,7 @@ impl EditorState {
             // drop the dead stream, and reopen through the single-frame
             // decode path (which names its own engine in any error).
             self.status = format!("Video stream failed: {error}");
+            self.diag_stream_restarts = self.diag_stream_restarts.saturating_add(1);
             self.video_stream = None;
             self.video_stream_key = None;
             if !self.preview_decode_pending {
@@ -726,6 +733,7 @@ impl EditorState {
             // Buffer underrun (ffmpeg still starting or slower than real
             // time): hold the previous frame. Spawning a per-frame ffmpeg
             // here is exactly what used to turn a hitch into stutter.
+            self.diag_buffer_underruns = self.diag_buffer_underruns.saturating_add(1);
             return;
         };
         let layer_view = frame

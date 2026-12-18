@@ -324,6 +324,7 @@ impl EditorState {
         adjustment: vicut_core::ColorGrade,
         cx: &mut Context<Self>,
     ) {
+        self.diag_frames_presented = self.diag_frames_presented.saturating_add(1);
         let media_clip_grade = media_grade(&grade);
         let (canvas_w, canvas_h) = self.preview_canvas_size();
         let pass_through = reveal.is_none()
