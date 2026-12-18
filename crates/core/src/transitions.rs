@@ -22,7 +22,7 @@ use crate::time::MediaTime;
 /// | Fade           | `fade`         | 1       | alpha fade (`fade=t=in/out:alpha=1`)         |
 /// | Wipe           | `wipe`         | 2       | animated `crop` reveal by progress expr      |
 /// | Slide          | `slide`        | 3       | `overlay` offset expressions by direction    |
-/// | Zoom           | `zoom`         | 4       | alpha fade placeholder — scale/crop expr in PR-A2 |
+/// | Zoom           | `zoom`         | 4       | animated scale exprs (in 0.7→1.0 pad, out 1.0→1.3 crop) + offset alpha fades matching engine alpha 0.2 floor |
 /// | Blur           | `blur`         | 5       | alpha fade placeholder — `gblur` sigma expr in PR-A3 |
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TransitionType {

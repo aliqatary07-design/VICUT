@@ -744,23 +744,51 @@ pub fn build_export_args(spec: &ExportSpec, target_path: &Path) -> Result<Vec<St
                 // Slide positions are applied on the overlay step; the
                 // segment itself only needs a clean alpha.
                 TransitionKind::Slide => {}
-                TransitionKind::CrossDissolve
-                | TransitionKind::Fade
-                | TransitionKind::Zoom
-                | TransitionKind::Blur => chain.push_str(&format!(
-                    ",fade=t=in:st={}:d={duration}:alpha=1",
-                    fmt_secs(seg.timeline_start_ticks)
-                )),
+                // Zoom mirrors the preview engine exactly: scale grows
+                // 0.7→1.0 around the centre (transparent pad) while
+                // alpha runs 0.2→1. The alpha floor is a fade shifted
+                // earlier by window/4 with duration ×1.25, which lands
+                // on 0.2 at the window start and 1.0 at its end.
+                TransitionKind::Zoom => {
+                    let fade_st = (seg.timeline_start_ticks - window / 4).max(0);
+                    chain.push_str(&format!(
+                        ",scale=w='iw*(0.7+0.3*{progress})':h='ih*(0.7+0.3*{progress})':eval=frame:flags=fast_bilinear,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fade=t=in:st={}:d={}:alpha=1",
+                        st.width,
+                        st.height,
+                        fmt_secs(fade_st),
+                        fmt_secs(window * 5 / 4)
+                    ));
+                }
+                TransitionKind::CrossDissolve | TransitionKind::Fade | TransitionKind::Blur => {
+                    chain.push_str(&format!(
+                        ",fade=t=in:st={}:d={duration}:alpha=1",
+                        fmt_secs(seg.timeline_start_ticks)
+                    ))
+                }
             }
         }
         if let Some(transition) = &seg.transition_out {
             let window = transition.duration_ticks.clamp(1, seg.duration_ticks);
             let (duration, _) = transition_progress(seg.timeline_start_ticks, window);
             match transition.kind {
-                TransitionKind::CrossDissolve
-                | TransitionKind::Fade
-                | TransitionKind::Zoom
-                | TransitionKind::Blur => {
+                // Outgoing zoom mirrors the incoming one: scale grows
+                // 1.0→1.3 (centre-cropped back to canvas) while alpha
+                // runs 1→0.2 (fade stretched ×1.25 lands on 0.2 exactly
+                // at the segment end).
+                TransitionKind::Zoom => {
+                    let start = (seg.timeline_start_ticks + seg.duration_ticks - window).max(0);
+                    let (_, progress) = transition_progress(start, window);
+                    chain.push_str(&format!(
+                        ",scale=w='iw*(1+0.3*{progress})':h='ih*(1+0.3*{progress})':eval=frame:flags=fast_bilinear,crop=w={}:h={}:x='(iw-{})/2':y='(ih-{})/2',fade=t=out:st={}:d={}:alpha=1",
+                        st.width,
+                        st.height,
+                        st.width,
+                        st.height,
+                        fmt_secs(start),
+                        fmt_secs(window * 5 / 4)
+                    ));
+                }
+                TransitionKind::CrossDissolve | TransitionKind::Fade | TransitionKind::Blur => {
                     let start = (seg.timeline_start_ticks + seg.duration_ticks - window).max(0);
                     chain.push_str(&format!(
                         ",fade=t=out:st={}:d={duration}:alpha=1",
@@ -2019,6 +2047,42 @@ mod tests {
             resolve_export_video_codec("libx264", &avail(&[])),
             ("libx264".to_string(), None)
         );
+    }
+
+    #[test]
+    fn zoom_export_uses_scale_and_offset_fades() {
+        let mut sp = spec();
+        let zoom = |dur: i64| ExportTransition {
+            kind: TransitionKind::Zoom,
+            direction: TransitionDirection::Left,
+            duration_ticks: dur,
+        };
+        sp.video_segments[0].transition_out = Some(zoom(sec(1)));
+        sp.video_segments[1].transition_in = Some(zoom(sec(1)));
+        let args = build_export_args(&sp, Path::new("out.mp4")).unwrap();
+        let g = graph_of(&args);
+        // Incoming: centre scale 0.7→1.0 over the window starting at t=2,
+        // transparent pad, alpha floor 0.2 via a fade shifted 0.25s early
+        // and stretched ×1.25.
+        assert!(
+            g.contains("scale=w='iw*(0.7+0.3*clip((t-2)/1,0,1))'"),
+            "{g}"
+        );
+        assert!(
+            g.contains("pad=64:48:(ow-iw)/2:(oh-ih)/2:color=0x00000000"),
+            "{g}"
+        );
+        assert!(g.contains("fade=t=in:st=1.75:d=1.25:alpha=1"), "{g}");
+        // Outgoing: centre scale 1.0→1.3 cropped back to canvas, alpha
+        // lands on 0.2 at the segment end (t=2).
+        assert!(g.contains("scale=w='iw*(1+0.3*clip((t-1)/1,0,1))'"), "{g}");
+        assert!(
+            g.contains("crop=w=64:h=48:x='(iw-64)/2':y='(ih-48)/2'"),
+            "{g}"
+        );
+        assert!(g.contains("fade=t=out:st=1:d=1.25:alpha=1"), "{g}");
+        // The old plain-fade placeholder for a 1s zoom-in is gone.
+        assert!(!g.contains("fade=t=in:st=2:d=1:alpha=1"), "{g}");
     }
 
     #[test]
