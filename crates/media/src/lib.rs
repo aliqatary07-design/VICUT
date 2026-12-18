@@ -60,7 +60,8 @@ pub use error::MediaError;
 pub use export::{
     ExportAudioSegment, ExportPreset, ExportProgress, ExportSettings, ExportSpec,
     ExportTextOverlay, ExportTransition, ExportVideoSegment, TransitionDirection, TransitionKind,
-    build_export_args, default_font_path, run_export,
+    available_hw_video_encoders, build_export_args, default_font_path, resolve_export_video_codec,
+    run_export,
 };
 pub use grade::{ColorGrade, apply_color_grade};
 pub use mf_video::{MediaFoundationDecoder, MfOptions, MfVideoStream, scale_bgra_bilinear};
