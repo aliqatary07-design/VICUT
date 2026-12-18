@@ -222,3 +222,118 @@ background jobs keyed by a generation token, bounded memory, and no work in
 - [ ] Optional cloud sync adapter behind a trait (no hard dependency)
 - [ ] Acceptance: opening a project on another machine with relinked media
       reproduces the exact render plan hash
+
+## Milestone 8 — Creator Suite: every transition, animation and text option
+
+Benchmarked against CapCut, Premiere Pro and Kdenlive. Rule of the house:
+one parametric transition definition evaluated in three places — the wgpu
+preview shader, the CPU reference compositor (parity tests), and the ffmpeg
+export graph — so preview and export always match. New transition kinds land
+in `vicut-core` (`TransitionType`), mirrored in `vicut-engine-api`
+`LayerTransition`, implemented in `crates/gpu/src/shaders.rs` + `reference.rs`,
+and mapped to ffmpeg `xfade`/custom graph segments in `vicut-media` export.
+Every kind that cannot be mirrored exactly is rejected at the model layer,
+never silently approximated.
+
+### 8A — Transition catalog (all of them, in three tiers)
+
+Tier 1 — parametric, shader + reference + xfade export (ship first):
+- [ ] Cross dissolve / fade, dip to black, dip to white, fade through color
+- [ ] Wipe: linear (4 directions + angle), soft-edge/feathered wipe
+- [ ] Push/slide (both clips move), cover/reveal variants
+- [ ] Zoom in/out (center + corner origin), zoom blur
+- [ ] Spin (rotate + scale), swing, bounce-in edge
+- [ ] Iris: circle, diamond, star; barn doors; clock sweep; fan/blinds
+- [ ] Radial dissolve, pixelize/dissolve noise (seeded hash, deterministic)
+- [ ] Blur dissolve (exists), defocus-in, lens-blur radial
+- [ ] Glitch: RGB split, slice shift, block scramble (seeded, deterministic)
+- [ ] Flash: white flash, black flash; strobe
+- [ ] Page peel (simple curl approximation: rotating wedge reveal)
+- [ ] Gradient wipe (grayscale gradient map from an image or built-in ramp)
+- [ ] Morph-cut style: short cross-dissolve + audio alignment window preset
+
+Tier 2 — shader-only parametric (export via custom filter chain, no xfade):
+- [ ] Shake (decaying sine offset), jitter, chromatic aberration zoom
+- [ ] Light leak / film burn overlay blend (additive gradient sweep)
+- [ ] 3D cube flip and page curl (true geometric) — preview wgpu + export
+      `xfade` is NOT enough, so these require a custom export graph slice;
+      ship only with pixel-parity tests, otherwise keep Tier 3.
+
+Tier 3 — explicitly out (documented, rejected honestly):
+- [ ] Optical-flow morph, AI scene-aware blends, 360/VR transitions
+
+Cross-cutting for every kind:
+- [ ] Per-transition easing curve (linear/ease-in/out/cubic-bezier), duration
+      handles on the timeline cut, direction/origin controls in Inspector
+- [ ] Audio crossfade curve paired with the video transition (equal-power /
+      equal-gain / linear), J/L-cut offsets in ticks
+- [ ] Browser Transitions tab rebuilt as a searchable catalog with animated
+      thumbnails (rendered by the reference compositor once, cached)
+
+### 8B — Text: free movement and rich overlays (CapCut-style)
+
+- [ ] Free drag on the preview monitor: click-drag moves the selected text
+      clip anywhere (fractional canvas coords), corner handles scale,
+      rotation handle rotates — all writing keyframable position/scale/
+      rotation props, with snap to center/thirds/safe areas
+- [ ] Text gizmo during playback: drag creates/moves X/Y keyframes instead of
+      mutating the static anchor (toggle "keyframe on drag")
+- [ ] Rich text: font family/weight/size, letter-spacing, line-height,
+      outline width+color, shadow (offset/blur/opacity), highlight/background
+      box, per-line alignment — preview paints it, export drawtext mirrors it
+- [ ] Curved/path text (arc angle + radius) for titles
+- [ ] Auto-captions: Whisper engine (`crates/media-intelligence`) wired to a
+      Caption track on the timeline, word-by-word highlight optional,
+      SRT/VTT/ASS import/export round-trip
+- [ ] Title template gallery (lower-third, opener, end-card, big-impact,
+      minimal) built on the rich-text model — templates, not hardcoded text
+
+### 8C — Animation presets (in / out / loop), one click
+
+Presets are keyframe generators over the existing `AnimProp` lane
+(opacity/scale/pos/rotation) + grade — no new evaluator:
+- [ ] Entrances: fade, slide (4 dirs), zoom-pop, bounce, elastic, blur-in,
+      spin-in, typewriter (per-character opacity via text clip split),
+      glitch-in, swing
+- [ ] Exits: the same catalog reversed
+- [ ] Loops/idle: pulse, float, shake, wobble, wave (continuous, stoppable)
+- [ ] Each preset: easing choice, duration, and "apply to all selected"
+- [ ] Speed ramps + freeze frame + reverse UI on `ClipTimeMap` (model and
+      evaluator already shipped; wire timeline curve editor + presets:
+      smooth ramp in/out, heartbeat, jump-cut freeze)
+- [ ] Effect-parameter keyframe lane (today only motion props keyframe):
+      exposure/blur/vignette amounts become animatable
+
+### 8D — Layers that feel comfortable (Premiere/Kdenlive ergonomics)
+
+- [ ] Unlimited tracks via settings (`max_video_tracks`/`max_audio_tracks`),
+      add/remove/reorder tracks, track height + collapse
+- [ ] Per-track lock, hide (preview+export), mute/solo (audio), target track
+      for paste/insert edits
+- [ ] Linked A/V selection as one unit (move/trim together, unlink), group/
+      ungroup clips, nest/compound as a single clip (ops exist, UI polish)
+- [ ] Adjustment layer: an effect/grade carrier clip affecting everything
+      below it (model: transparent clip with grade — render-plan support)
+- [ ] Layer styling: opacity, blend modes (normal/multiply/screen/overlay/
+      soft-light/add) in preview shader + export blend filters
+- [ ] Eyedropper color pick for chroma/mask colors from the monitor
+
+### 8E — Cutting options parity
+
+- [ ] Ripple/roll/slip/slide trim with keyboard modifiers + live preview
+      (Phase 3 shipped the modes; modifier UX + drag preview remain)
+- [ ] Blade-all-tracks, blade-at-playhead shortcuts, split-to-fill gap
+- [ ] Insert/overwrite edits from source monitor (three-point editing),
+      source patching per track
+- [ ] Multicam-lite: angle switching on a synced group (cut-only, no auto-sync)
+
+### Acceptance for Milestone 8
+
+- [ ] Every Tier-1 transition renders pixel-identical (within tolerance) in
+      preview reference, wgpu preview, and ffmpeg export for a fixed
+      synthetic two-clip render plan (parity test per kind)
+- [ ] Text drag on the monitor at 1080p keeps 60 fps preview (no work in
+      `render()` beyond the existing poller pattern)
+- [ ] A 3-minute talking-head + titles + captions + transitions short made
+      entirely in VICUT matches a CapCut reference export shot-for-shot
+      (manual gate, recorded in the release notes)
