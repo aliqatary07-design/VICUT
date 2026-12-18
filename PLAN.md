@@ -223,117 +223,167 @@ background jobs keyed by a generation token, bounded memory, and no work in
 - [ ] Acceptance: opening a project on another machine with relinked media
       reproduces the exact render plan hash
 
-## Milestone 8 — Creator Suite: every transition, animation and text option
+## Milestone 8 — Creator Suite: transitions, text, animation, layers
 
-Benchmarked against CapCut, Premiere Pro and Kdenlive. Rule of the house:
-one parametric transition definition evaluated in three places — the wgpu
-preview shader, the CPU reference compositor (parity tests), and the ffmpeg
-export graph — so preview and export always match. New transition kinds land
-in `vicut-core` (`TransitionType`), mirrored in `vicut-engine-api`
-`LayerTransition`, implemented in `crates/gpu/src/shaders.rs` + `reference.rs`,
-and mapped to ffmpeg `xfade`/custom graph segments in `vicut-media` export.
-Every kind that cannot be mirrored exactly is rejected at the model layer,
-never silently approximated.
+Benchmarked against CapCut / Premiere Pro / Kdenlive. Revised after a
+code-level review of the first draft — corrections that reshape the plan:
 
-### 8A — Transition catalog (all of them, in three tiers)
+1. Export does NOT use `xfade`. Transitions are per-segment filter chains
+   with time expressions (`clip((t-st)/dur,0,1)`), and today Zoom/Blur
+   export as plain alpha fades while the preview really zooms/blurs —
+   parity is already broken there. Fixing that is Phase 1, before any new
+   kind ships.
+2. Blend modes already exist end-to-end in `vicut-engine-api` +
+   `crates/gpu` (7 modes, uniform `u[65]`, parity-tested) — the desktop
+   hardcodes `BlendMode::Normal` (`preview_model.rs`) and export overlays
+   normally. This is wiring work, not new engine work.
+3. Shader uniforms are a fixed `[f32; 80]` with free slots (24–27, 67–79):
+   new transition params (softness, origin, seed) fit without a layout
+   break. Kind ids are matched in `wgpu_compositor.rs`, `reference.rs`,
+   and slug maps in core `project_io.rs`, CLI and `crates/plugin` — every
+   new kind touches all of them (checklist per kind below).
+4. `drawtext` has no letter-spacing and no text-on-path. Rich text must be
+   scoped to what export can mirror (outline, shadow, box, line spacing,
+   alignment); the rest is deferred behind a rasterization decision, not
+   silently preview-only.
+5. Speed ramps/freeze/reverse evaluate in preview (`ClipTimeMap`,
+   `preview_model.rs`) but export uses constant `speed` + input seeking.
+   UI curve editing is blocked on a media-crate export project (Phase 9).
+6. An adjustment layer needs a post-composite pass; the wgpu preview draws
+   per-layer quads with no accumulated target, so it is an architecture
+   spike (Phase 10 decision gate), not a routine feature.
+7. Typewriter-by-clip-splitting destroys undo granularity (one preset =
+   many clips). It needs a `reveal` field on the text model instead —
+   sequenced in Phase 6, not a preset hack.
 
-Tier 1 — parametric, shader + reference + xfade export (ship first):
-- [ ] Cross dissolve / fade, dip to black, dip to white, fade through color
-- [ ] Wipe: linear (4 directions + angle), soft-edge/feathered wipe
-- [ ] Push/slide (both clips move), cover/reveal variants
-- [ ] Zoom in/out (center + corner origin), zoom blur
-- [ ] Spin (rotate + scale), swing, bounce-in edge
-- [ ] Iris: circle, diamond, star; barn doors; clock sweep; fan/blinds
-- [ ] Radial dissolve, pixelize/dissolve noise (seeded hash, deterministic)
-- [ ] Blur dissolve (exists), defocus-in, lens-blur radial
-- [ ] Glitch: RGB split, slice shift, block scramble (seeded, deterministic)
-- [ ] Flash: white flash, black flash; strobe
-- [ ] Page peel (simple curl approximation: rotating wedge reveal)
-- [ ] Gradient wipe (grayscale gradient map from an image or built-in ramp)
-- [ ] Morph-cut style: short cross-dissolve + audio alignment window preset
+### Phase 0 — Transition registry + parity harness (foundation)
 
-Tier 2 — shader-only parametric (export via custom filter chain, no xfade):
-- [ ] Shake (decaying sine offset), jitter, chromatic aberration zoom
-- [ ] Light leak / film burn overlay blend (additive gradient sweep)
-- [ ] 3D cube flip and page curl (true geometric) — preview wgpu + export
-      `xfade` is NOT enough, so these require a custom export graph slice;
-      ship only with pixel-parity tests, otherwise keep Tier 3.
+- [ ] One kind-registry table in `vicut-core` docs: slug (project_io, CLI,
+      plugin maps), shader id, export strategy per kind. Exhaustive
+      matches already compiler-guide new variants — keep them exhaustive.
+- [ ] GPU parity tests per kind: 16×16 synthetic layers at progress
+      0.25/0.5/0.75 asserted against the reference compositor.
+- [ ] Media export tests per kind: graph-string asserts on the
+      time-expression form + one end-to-end probe per batch.
+- Gate: existing 6 kinds pass the new harness unchanged.
 
-Tier 3 — explicitly out (documented, rejected honestly):
-- [ ] Optical-flow morph, AI scene-aware blends, 360/VR transitions
+### Phase 1 — Export parity fixes for existing kinds
 
-Cross-cutting for every kind:
-- [ ] Per-transition easing curve (linear/ease-in/out/cubic-bezier), duration
-      handles on the timeline cut, direction/origin controls in Inspector
-- [ ] Audio crossfade curve paired with the video transition (equal-power /
-      equal-gain / linear), J/L-cut offsets in ticks
-- [ ] Browser Transitions tab rebuilt as a searchable catalog with animated
-      thumbnails (rendered by the reference compositor once, cached)
+- [ ] Zoom: export `scale`/`crop` expression driven by the same progress
+      expression (preview zooms around center today).
+- [ ] Blur: export `gblur` with sigma mapped from progress (preview box
+      blur radius `progress*12` in reference.rs — mirror the mapping).
+- [ ] Wipe/Slide/CrossDissolve/Fade: keep, covered by harness asserts.
+- Gate: gpu + media suites green; e2e export still probes correctly.
 
-### 8B — Text: free movement and rich overlays (CapCut-style)
+### Phase 2 — Tier-1 kinds batch A (cheap shader + cheap export)
 
-- [ ] Free drag on the preview monitor: click-drag moves the selected text
-      clip anywhere (fractional canvas coords), corner handles scale,
-      rotation handle rotates — all writing keyframable position/scale/
-      rotation props, with snap to center/thirds/safe areas
-- [ ] Text gizmo during playback: drag creates/moves X/Y keyframes instead of
-      mutating the static anchor (toggle "keyframe on drag")
-- [ ] Rich text: font family/weight/size, letter-spacing, line-height,
-      outline width+color, shadow (offset/blur/opacity), highlight/background
-      box, per-line alignment — preview paints it, export drawtext mirrors it
-- [ ] Curved/path text (arc angle + radius) for titles
-- [ ] Auto-captions: Whisper engine (`crates/media-intelligence`) wired to a
-      Caption track on the timeline, word-by-word highlight optional,
-      SRT/VTT/ASS import/export round-trip
-- [ ] Title template gallery (lower-third, opener, end-card, big-impact,
-      minimal) built on the rich-text model — templates, not hardcoded text
+Per kind: core enum + 3 slug maps + shader branch + reference branch +
+export chain + gpu parity test + media test + browser catalog + StrKeys.
+~150–250 lines across ~7 files each; ship in small PRs, one kind per PR.
 
-### 8C — Animation presets (in / out / loop), one click
+- [ ] Dip to black / dip to white / fade-through-color (needs a color
+      field on `ClipTransition`, serde-defaulted for old projects)
+- [ ] Push (both clips translate), Cover/Reveal direction variants
+- [ ] Iris circle, Iris diamond; Barn doors; Clock sweep; Blinds (5–9 slats)
+- [ ] Feathered wipe (softness in free uniform slot 67)
+- [ ] Page peel wedge (2.5D approximation — labelled as such in UI)
 
-Presets are keyframe generators over the existing `AnimProp` lane
-(opacity/scale/pos/rotation) + grade — no new evaluator:
-- [ ] Entrances: fade, slide (4 dirs), zoom-pop, bounce, elastic, blur-in,
-      spin-in, typewriter (per-character opacity via text clip split),
-      glitch-in, swing
-- [ ] Exits: the same catalog reversed
-- [ ] Loops/idle: pulse, float, shake, wobble, wave (continuous, stoppable)
-- [ ] Each preset: easing choice, duration, and "apply to all selected"
-- [ ] Speed ramps + freeze frame + reverse UI on `ClipTimeMap` (model and
-      evaluator already shipped; wire timeline curve editor + presets:
-      smooth ramp in/out, heartbeat, jump-cut freeze)
-- [ ] Effect-parameter keyframe lane (today only motion props keyframe):
-      exposure/blur/vignette amounts become animatable
+### Phase 3 — Tier-1 kinds batch B (deterministic hash effects)
 
-### 8D — Layers that feel comfortable (Premiere/Kdenlive ergonomics)
+One documented integer-hash formula in `vicut-engine-api`, mirrored in
+WGSL and in the export expression (or `geq` filter), parity-tested:
+- [ ] Pixelize dissolve, Radial dissolve, Gradient wipe (built-in ramps)
+- [ ] Glitch: RGB split, slice shift, block scramble (seeded)
+- [ ] Flash white / flash black / strobe
+- [ ] Shake-in (decaying sine offset; also exported as overlay x/y expr)
 
-- [ ] Unlimited tracks via settings (`max_video_tracks`/`max_audio_tracks`),
-      add/remove/reorder tracks, track height + collapse
-- [ ] Per-track lock, hide (preview+export), mute/solo (audio), target track
-      for paste/insert edits
-- [ ] Linked A/V selection as one unit (move/trim together, unlink), group/
-      ungroup clips, nest/compound as a single clip (ops exist, UI polish)
-- [ ] Adjustment layer: an effect/grade carrier clip affecting everything
-      below it (model: transparent clip with grade — render-plan support)
-- [ ] Layer styling: opacity, blend modes (normal/multiply/screen/overlay/
-      soft-light/add) in preview shader + export blend filters
-- [ ] Eyedropper color pick for chroma/mask colors from the monitor
+### Phase 4 — Text free movement on the monitor
 
-### 8E — Cutting options parity
+- [ ] Preview paint publishes painted text rects into editor state
+      (hit-test data, no layout work inside `render()` beyond paint)
+- [ ] Drag body = move (fractional canvas coords, snap to center/thirds/
+      safe-area), corner handle = scale, top handle = rotate; writes the
+      existing keyframable transform props; "keyframe on drag" toggle
+- [ ] Export: static positions already work via drawtext; keyframed ones
+      generate piecewise-linear `x=`/`y=` expressions from the lane
+- Gate: monitor drag at 1080p holds preview fps (desktop CI + manual)
 
-- [ ] Ripple/roll/slip/slide trim with keyboard modifiers + live preview
-      (Phase 3 shipped the modes; modifier UX + drag preview remain)
-- [ ] Blade-all-tracks, blade-at-playhead shortcuts, split-to-fill gap
-- [ ] Insert/overwrite edits from source monitor (three-point editing),
-      source patching per track
-- [ ] Multicam-lite: angle switching on a synced group (cut-only, no auto-sync)
+### Phase 5 — Rich text, exportable subset only
+
+- [ ] Model fields on core text content (serde-defaulted): outline
+      width/color, shadow offset/blur/color, tracking→NO (deferred),
+      line spacing, alignment, font weight via font-file selection
+- [ ] Preview paint and export drawtext (`borderw`, `shadowx/y`,
+      `line_spacing`, `box`) updated in the same PR; visual-diff check on
+      a synthetic title card
+- [ ] Template gallery (lower-third/opener/end-card/minimal) on this model
+- Deferred (documented rejection): letter-spacing, curved/path text —
+      revisit only with a text-rasterization export path
+
+### Phase 6 — Animation preset generators
+
+- [ ] Motion-only first: fade/slide×4/zoom-pop/bounce/elastic/spin-in +
+      exits reversed + loops (pulse/float/shake) — generators over the
+      existing `AnimProp` lane, one undo step per application
+- [ ] Typewriter via new `reveal_chars_per_sec` text field (preview paint
+      reveals; export emits capped per-char drawtext enable windows) —
+      only after the field exists in core + tests
+- [ ] Blur-in/out entrances wait for Phase 8 (effect-param keyframes)
+
+### Phase 7 — Layers comfort (quick wins first)
+
+- [ ] Track lock/hide/mute/solo persisted on `Track`; hidden tracks skip
+      preview AND export (render-plan level, both or neither)
+- [ ] Add/remove/reorder tracks + settings caps (`max_video_tracks`,
+      `max_audio_tracks`); audit hardcoded V1/V2/A1/A2 assumptions
+- [ ] Blend mode UI wiring (engine done): per-clip blend picker feeding
+      the existing uniform; export via `blend=all_mode=` per segment
+- [ ] Eyedropper: pick chroma/mask color from the current preview frame
+- [ ] Linked A/V + group/ungroup UI polish (ops exist in timeline_ops)
+
+### Phase 8 — Effect stack wiring + effect-param keyframes
+
+Prerequisite for blur-in presets and most CapCut looks. Today preview
+applies grade/mask/chroma/LUT only; Blur/Sharpen/Vignette/Grain/HSL/
+Curves/Wheels exist as core data with no runtime.
+- [ ] `preview_model` maps clip effects → engine params (new uniform
+      slots), reference + WGSL implement, export filters (`gblur`,
+      `unsharp`, `vignette`, `noise`, `hue`-family, `curves`, LUT)
+- [ ] Inspector: effect list per clip (add/enable/reorder/remove,
+      amount stepper) — the stack UI CapCut users expect
+- [ ] Effect amounts join the keyframe lane (evaluate in preview_model)
+
+### Phase 9 — Speed ramps/freeze/reverse export (media project)
+
+- [ ] Integrate `ClipTimeMap` ramps to source windows in render-plan;
+      export via piecewise `setpts` expressions; disable input-seeking
+      for ramped segments (decode-discard instead), keep it otherwise
+- [ ] Tests: ramped e2e export duration/content probes; freeze frame
+      holds the exact source frame in output
+- [ ] Only then: timeline curve editor + ramp presets UI
+
+### Phase 10 — Adjustment layer (decision gate)
+
+- [ ] Spike: can the wgpu compositor accumulate to an offscreen target
+      and post-grade it without breaking the GPUI pass structure?
+      Export side is easy (grade at z-point); preview is the blocker.
+      Go/no-go recorded here before any UI work.
+
+### Phase 11 — Whisper auto-captions on the timeline
+
+Engine exists (`crates/media-intelligence` jobs); core caption cues +
+styles exist (`crates/core/src/captions.rs`). Missing wiring only:
+- [ ] Settings: model path/download (opt-in, settings-first), language
+- [ ] Desktop background job → cues materialized as caption text clips
+- [ ] SRT/VTT/ASS import/export round-trip tests
 
 ### Acceptance for Milestone 8
 
-- [ ] Every Tier-1 transition renders pixel-identical (within tolerance) in
-      preview reference, wgpu preview, and ffmpeg export for a fixed
-      synthetic two-clip render plan (parity test per kind)
-- [ ] Text drag on the monitor at 1080p keeps 60 fps preview (no work in
-      `render()` beyond the existing poller pattern)
-- [ ] A 3-minute talking-head + titles + captions + transitions short made
-      entirely in VICUT matches a CapCut reference export shot-for-shot
-      (manual gate, recorded in the release notes)
+- [ ] Every shipped transition kind has gpu parity + media graph tests;
+      Zoom/Blur parity fixed in Phase 1 is the regression canary
+- [ ] No preview-only feature ships: anything drawtext/ffmpeg cannot
+      mirror is deferred in writing (Phase 5 list), never silent
+- [ ] A 3-minute talking-head short with titles, captions, transitions
+      and a grade built entirely in VICUT, exported and spot-checked
+      frame-by-frame against the preview (manual gate)
