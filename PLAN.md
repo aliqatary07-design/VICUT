@@ -387,3 +387,85 @@ styles exist (`crates/core/src/captions.rs`). Missing wiring only:
 - [ ] A 3-minute talking-head short with titles, captions, transitions
       and a grade built entirely in VICUT, exported and spot-checked
       frame-by-frame against the preview (manual gate)
+
+### Execution sequence — PR backlog (do in order, one PR per commit)
+
+Rules for every PR: `rustfmt --edition 2024` on touched files;
+`cargo test -p vicut-core -p vicut-media -p vicut-gpu -p vicut-engine-api`
+(run the subset the PR touches, all four if unsure) plus
+`cargo check -p vicut-desktop --tests`; waits for CI green on `main`
+before the next PR starts; commit `type(scope): summary`. Desktop work
+lands on `main` directly (solo repo) — no long-lived branches, so
+`browser.rs`/`inspector` merge conflicts cannot accumulate.
+
+Wave A — foundation (blocks everything transition-shaped):
+1. PR-A1 `test(gpu)`: parity harness (16×16 layers, progress .25/.5/.75)
+   + registry doc table for the existing 6 kinds. Gate: harness green
+   unchanged. (Phase 0)
+2. PR-A2 `fix(media)`: Zoom export scale/crop expression (Phase 1).
+3. PR-A3 `fix(media)`: Blur export `gblur` sigma mirroring preview
+   `progress*12` (Phase 1). Gate: e2e export probe test green.
+
+Wave B — transitions (after A; one kind per PR, ~150–250 lines, ~7 files:
+core enum, project_io/CLI/plugin slug maps, `wgpu_compositor.rs` id +
+branch, `reference.rs` branch, `export.rs` chain, gpu parity test,
+media graph test, browser catalog row + StrKeys EN/AR):
+4. PR-B0 `feat(core)`: `color` field on `ClipTransition` (serde-defaulted
+   `#RRGGBB`) — prerequisite for dip-to-color kinds. Test: old project
+   JSON loads with default.
+5. PR-B1 dip-to-black; PR-B2 dip-to-white; PR-B3 fade-through-color.
+6. PR-B4 Push; PR-B5 Cover; PR-B6 Reveal.
+7. PR-B7 Iris circle; PR-B8 Iris diamond; PR-B9 Barn doors;
+   PR-B10 Clock; PR-B11 Blinds (slat count via free uniform slot 67).
+8. PR-B12 feathered Wipe (softness slot 67 — coordinate with B11 slot
+   use per kind, slots are per-kind params, no conflict).
+9. PR-B13 page-peel wedge, UI-labelled "approximate".
+10. PR-C1..C6 hash batch (Phase 3), only after the integer-hash formula
+    lands in PR-C0 `feat(engine-api)` with Rust unit vectors both WGSL
+    and export expressions are tested against: Pixelize, Radial,
+    Gradient (builtin ramps), Glitch (RGB/slice/block, ONE PR with
+    kind subtypes sharing the seed path), Flash (3 variants, 1 PR),
+    Shake-in (overlay x/y expression, no shader hash needed).
+
+Wave C — text & animation (independent of B after A; run after B or
+interleave one C PR between B PRs — never more than one in flight):
+11. PR-D1 `feat(desktop)`: text paint publishes hit rects (Phase 4).
+12. PR-D2 drag move/scale/rotate + snap + keyframe-on-drag toggle.
+13. PR-D3 export piecewise-linear drawtext x/y for keyframed text.
+14. PR-E1 rich-text exportable subset: core fields → preview paint →
+    drawtext in ONE PR + title-card visual diff (Phase 5).
+15. PR-E2 template gallery on the Phase-5 model.
+16. PR-F1 motion preset generators (entrances/exits/loops, one undo
+    step each) (Phase 6). PR-F2 `reveal_chars_per_sec` core field +
+    preview; PR-F3 export per-char enable windows (capped count).
+
+Wave D — layers quick wins (independent; any time after A):
+17. PR-G1 track lock/hide/mute/solo persisted + render-plan skip in
+    BOTH preview and export (Phase 7).
+18. PR-G2 add/remove/reorder tracks + `max_*_tracks` settings caps;
+    audit V1/V2/A1/A2 literals (grep-gated in PR description).
+19. PR-G3 blend picker UI + export `blend=all_mode=` (engine exists).
+20. PR-G4 eyedropper + linked A/V group UI polish.
+
+Wave E — big projects (each is a mini-milestone, do last in this order):
+21. PR-H1 (Phase 8a) effects→engine params: uniform slots + reference +
+    WGSL for Blur/Sharpen/Vignette/Grain. PR-H2 (8b) export filters
+    (`gblur`/`unsharp`/`vignette`/`noise`) + parity tests. PR-H3 (8c)
+    inspector stack UI. PR-H4 (8d) HSL/Curves/Wheels runtime (preview+
+    export) and effect-amount keyframes — only after H1–H3 green;
+    unblocks blur-in presets (Phase 6 remainder).
+22. PR-I1 (Phase 9a) media: ClipTimeMap windows → piecewise `setpts`,
+    input-seek disabled for ramped segments. PR-I2 (9b) render-plan
+    integration + e2e duration/freeze-frame probes. PR-I3 (9c) curve
+    editor UI + ramp presets.
+23. Phase 10 gate: PR-J0 docs-only spike verdict (go/no-go on wgpu
+    offscreen accumulation) recorded here; implementation PRs only if
+    go. Phase 11: PR-K1 settings (opt-in model path) + bg job wiring;
+    PR-K2 cue materialization + SRT/VTT/ASS round-trip tests.
+
+Dependency summary: A → B → (C ∥ D ∥ H1) → E2/F3 after H4 → I3 after
+I2; J0 anytime (docs), K after C (uses caption text clips). Total:
+~38 PRs; Waves A+B ≈ 16 PRs is the full transition catalog, C
++D ≈ 11 PRs, E ≈ 11 PRs. Stop-rule: any PR that cannot pass BOTH its
+gpu parity test and its media graph test does not ship — the kind is
+deferred in writing (Phase 5 precedent), never preview-only.
