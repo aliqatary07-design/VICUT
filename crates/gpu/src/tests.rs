@@ -211,6 +211,67 @@ fn parity_transitions() {
     }
 }
 
+/// Patterned frame (per-pixel gradient) so spatial transitions
+/// (wipe/slide/zoom/blur) are actually exercised — solid colors
+/// cannot distinguish a positioned reveal from a plain fade.
+fn patterned(w: u32, h: u32, base: u8) -> VideoFrame {
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            px.extend_from_slice(&[
+                base.wrapping_add((x * 16) as u8),
+                base.wrapping_add((y * 16) as u8),
+                base.wrapping_add(((x + y) * 8) as u8),
+                255,
+            ]);
+        }
+    }
+    VideoFrame::new(w, h, MediaTime::ZERO, px).unwrap()
+}
+
+/// PR-A1 registry sweep: every shipped transition kind (core
+/// `TransitionType::ALL`) at progress 0.25/0.5/0.75 on patterned
+/// 16x16 layers must match between reference and wgpu within ±1.
+/// Wipe/Slide additionally sweep all four directions at 0.5.
+#[test]
+fn parity_transitions_progress_sweep() {
+    for kind in TransitionType::ALL {
+        for progress in [0.25f32, 0.5, 0.75] {
+            let layers = vec![
+                layer(patterned(16, 16, 30), BlendMode::Normal, 1.0),
+                layer(patterned(16, 16, 90), BlendMode::Normal, 1.0)
+                    .with_transition(LayerTransition {
+                        kind,
+                        direction: TransitionDirection::Left,
+                        progress,
+                    })
+                    .unwrap(),
+            ];
+            assert_parity(&layers, 16, 16);
+        }
+    }
+    for kind in [TransitionType::Wipe, TransitionType::Slide] {
+        for direction in [
+            TransitionDirection::Left,
+            TransitionDirection::Right,
+            TransitionDirection::Up,
+            TransitionDirection::Down,
+        ] {
+            let layers = vec![
+                layer(patterned(16, 16, 30), BlendMode::Normal, 1.0),
+                layer(patterned(16, 16, 90), BlendMode::Normal, 1.0)
+                    .with_transition(LayerTransition {
+                        kind,
+                        direction,
+                        progress: 0.5,
+                    })
+                    .unwrap(),
+            ];
+            assert_parity(&layers, 16, 16);
+        }
+    }
+}
+
 #[test]
 fn reference_transform_places_layer() {
     // 2x1 [red, blue] layer at pos (1,0) on a 4x1 canvas:

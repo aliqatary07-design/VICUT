@@ -9,6 +9,21 @@ use crate::project::{Clip, Track, ValidationError};
 use crate::time::MediaTime;
 
 /// Transition blend / geometry.
+///
+/// Registry (Phase 0, PR-A1) — every shipped kind must appear here with
+/// its project-file slug, its wgpu shader id (uniform `u[61]` in
+/// `crates/gpu/src/wgpu_compositor.rs`), and its export strategy
+/// (`crates/media/src/export.rs`). A kind without a gpu-parity test and
+/// a media graph test does not ship (Milestone 8 stop-rule).
+///
+/// | Kind           | Slug           | Shader id | Export strategy today                        |
+/// |----------------|----------------|-----------|----------------------------------------------|
+/// | CrossDissolve  | `cross-dissolve` | 0       | alpha fade (`fade=t=in/out:alpha=1`)         |
+/// | Fade           | `fade`         | 1       | alpha fade (`fade=t=in/out:alpha=1`)         |
+/// | Wipe           | `wipe`         | 2       | animated `crop` reveal by progress expr      |
+/// | Slide          | `slide`        | 3       | `overlay` offset expressions by direction    |
+/// | Zoom           | `zoom`         | 4       | alpha fade placeholder — scale/crop expr in PR-A2 |
+/// | Blur           | `blur`         | 5       | alpha fade placeholder — `gblur` sigma expr in PR-A3 |
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TransitionType {
     #[default]
@@ -18,6 +33,19 @@ pub enum TransitionType {
     Slide,
     Zoom,
     Blur,
+}
+
+impl TransitionType {
+    /// Every shipped kind, in registry order (parity/catalog tests
+    /// iterate this so a new kind cannot be forgotten silently).
+    pub const ALL: [Self; 6] = [
+        Self::CrossDissolve,
+        Self::Fade,
+        Self::Wipe,
+        Self::Slide,
+        Self::Zoom,
+        Self::Blur,
+    ];
 }
 
 /// Wipe/slide reveal direction (absent = Left).
